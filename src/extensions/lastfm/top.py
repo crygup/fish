@@ -360,35 +360,34 @@ class Top(Cog):
         artist: str,
         username: str,
     ) -> list[dict[str, Any]]:
-        semaphore = asyncio.Semaphore(5)
-
         async def enrich(track: dict[str, Any]) -> dict[str, Any]:
             name = str(track.get("name") or "").strip()
             if not name:
                 return track
-            async with semaphore:
-                try:
-                    response = await self.bot.lfm_get(
-                        {
-                            "method": "track.getInfo",
-                            "artist": artist,
-                            "track": name,
-                            "username": username,
-                        }
-                    )
-                except Exception:
-                    enriched = dict(track)
-                    enriched["playcount"] = 0
-                    return enriched
-            info = response.get("track", {}) if isinstance(response, dict) else {}
+            response = await self.bot.lfm_get(
+                {
+                    "method": "track.getInfo",
+                    "artist": artist,
+                    "track": name,
+                    "username": username,
+                }
+            )
+            info = response.get("track")
             if not isinstance(info, dict):
-                info = {}
+                raise commands.BadArgument(
+                    "Last.fm did not return all the play counts. Please try again shortly."
+                )
             enriched = dict(track)
             enriched["playcount"] = info.get("userplaycount", 0)
             enriched["url"] = info.get("url") or enriched.get("url")
             return enriched
 
-        return list(await asyncio.gather(*(enrich(track) for track in tracks)))
+        # Don't enqueue an entire album ahead of other people's requests.
+        results = []
+        for start in range(0, len(tracks), 5):
+            batch = tracks[start : start + 5]
+            results.extend(await asyncio.gather(*(enrich(track) for track in batch)))
+        return results
 
     async def _show_album_tracks(
         self,

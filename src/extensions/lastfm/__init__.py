@@ -23,7 +23,9 @@ from utils.credentials import decrypt_credential
 from utils.google import google_json
 
 from .charts import Charts, search_spotify, search_spotify_data
+from .discovery import MusicDiscovery
 from .lyrics import Lyrics
+from .streaks import Streaks
 from .top import Top
 from .topster import Topster
 
@@ -148,7 +150,7 @@ class LastfmInfoView(discord.ui.LayoutView):
         self.add_item(discord.ui.Container(*first, accent_color=ctx.bot.embedcolor))
 
 
-class Lastfm(Lyrics, Top, Charts, Topster):
+class Lastfm(Lyrics, Top, Charts, Topster, MusicDiscovery, Streaks):
     """Last.fm integration"""
 
     emoji = lfm_emoji
@@ -156,6 +158,20 @@ class Lastfm(Lyrics, Top, Charts, Topster):
     def __init__(self, bot: Fishie):
         super().__init__()
         self.bot = bot
+
+    async def cog_load(self) -> None:
+        await super().cog_load()
+        self.bot.tree.add_command(app_commands.ContextMenu(
+            name="Identify song",
+            callback=self.identify_message,
+            allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
+            allowed_contexts=app_commands.AppCommandContext(
+                guild=True, dm_channel=True, private_channel=True
+            ),
+        ))
+
+    def cog_unload(self) -> None:
+        self.bot.tree.remove_command("Identify song", type=discord.AppCommandType.message)
 
     async def _lastfm_account(self, user_id: int) -> tuple[str, str]:
         row = await self.bot.pool.fetchrow(
@@ -285,7 +301,7 @@ class Lastfm(Lyrics, Top, Charts, Topster):
                     "Use `fish accounts` to connect it."
                 )
 
-            data = {"method": "user.getrecenttracks", "user": lfm_user}
+            data = {"method": "user.getrecenttracks", "user": lfm_user, "limit": 1}
 
             response = await self.bot.lfm_get(data)
             tracks = response.get("recenttracks", {}).get("track")
@@ -299,13 +315,13 @@ class Lastfm(Lyrics, Top, Charts, Topster):
             thumbnail_url = _lastfm_image(lt)
 
             tData = (
-                {"method": "track.getInfo", "mbid": lt["mbid"], "user": lfm_user}
+                {"method": "track.getInfo", "mbid": lt["mbid"], "username": lfm_user}
                 if lt.get("mbid")
                 else {
                     "method": "track.getInfo",
                     "artist": lt["artist"]["#text"],
                     "track": lt["name"],
-                    "user": lfm_user,
+                    "username": lfm_user,
                 }
             )
 
@@ -627,19 +643,21 @@ class Lastfm(Lyrics, Top, Charts, Topster):
         title: str,
         artist: str | None = None,
     ) -> list[tuple[discord.PartialEmoji, str]]:
-        spotify_url, itunes_url, youtube_url = await asyncio.gather(
+        lookups = (
             self._spotify_link(ctx, mode, title, artist),
             self._itunes_link(ctx, mode, title, artist),
             self._youtube_link(ctx, mode, title, artist),
         )
-        links: list[tuple[discord.PartialEmoji, str]] = []
-        if spotify_url:
-            links.append((spotify, spotify_url))
-        if itunes_url:
-            links.append((apple_music, itunes_url))
-        if youtube_url:
-            links.append((youtube, youtube_url))
-        return links
+        # A slow provider shouldn't discard the other services' links.
+        urls = await asyncio.gather(
+            *(asyncio.wait_for(lookup, timeout=4) for lookup in lookups),
+            return_exceptions=True,
+        )
+        return [
+            (emoji, url)
+            for emoji, url in zip((spotify, apple_music, youtube), urls)
+            if isinstance(url, str) and url
+        ]
 
     async def _resolve_cover(
         self,

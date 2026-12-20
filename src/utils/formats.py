@@ -1,6 +1,19 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Optional, Sequence
+
+VOICE_ACTIVITIES = (
+    ("screen_share", "Screen sharing"),
+    ("mute", "Muted"),
+    ("deafen", "Deafened"),
+)
+
+
+def voice_duration(value: timedelta) -> str:
+    minutes, seconds = divmod(max(0, int(value.total_seconds())), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:,}h {minutes}m" if hours else f"{minutes}m {seconds}s"
 
 
 class plural:

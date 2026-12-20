@@ -85,7 +85,7 @@ async def chart_cmd(
             "Use `fish accounts` to connect it."
         )
 
-    data = {"method": "user.getrecenttracks", "user": lfm_user}
+    data = {"method": "user.getrecenttracks", "user": lfm_user, "limit": 1}
     image_task = asyncio.create_task(
         make_image(
             ctx,
