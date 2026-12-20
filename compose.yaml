@@ -39,9 +39,9 @@ services:
       retries: 20
     restart: unless-stopped
 
-  migrate:
+  setup:
     build: .
-    command: ["python", "manage.py", "migrate"]
+    command: ["python", "manage.py", "setup"]
     environment: &fishie-env
       DATABASE_URL: postgresql://fishie:${POSTGRES_PASSWORD}@postgres/fishie
       FISHIE_CONFIG: /run/secrets/config.toml
@@ -54,6 +54,9 @@ services:
     restart: "no"
 
   fishie:
+    mem_limit: ${FISHIE_MEMORY_LIMIT:-4g}
+    cpus: ${FISHIE_CPU_LIMIT:-4}
+    pids_limit: ${FISHIE_PID_LIMIT:-512}
     build: .
     environment:
       <<: *fishie-env
@@ -73,7 +76,7 @@ services:
     ports:
       - "127.0.0.1:8001:8001"
     depends_on:
-      migrate:
+      setup:
         condition: service_completed_successfully
       bgutil-pot-provider:
         condition: service_healthy

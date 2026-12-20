@@ -876,6 +876,8 @@ class HelpLayoutView(discord.ui.LayoutView):
             discord.ui.Separator(),
             discord.ui.TextDisplay(f"**Usage**\n`{command_usage(self.ctx, command)}`"),
         ]
+        if slash := command.extras.get("slash_usage"):
+            items.append(discord.ui.TextDisplay(f"**Slash command**\n`{slash}`"))
         permissions = _required_permissions(command)
         if permissions:
             items.extend(

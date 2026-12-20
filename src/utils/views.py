@@ -1,12 +1,46 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import discord
 from discord.interactions import Interaction
 
 if TYPE_CHECKING:
     from extensions.context import Context
+
+
+class MessageCard(discord.ui.LayoutView):
+    """A compact Components V2 response, with room for inline controls."""
+
+    def __init__(
+        self,
+        ctx: Context,
+        title: str,
+        body: str,
+        *,
+        footer: str = "",
+        timeout: float | None = None,
+    ) -> None:
+        super().__init__(timeout=timeout)
+        self.container = discord.ui.Container(
+            discord.ui.TextDisplay(f"## {title}"),
+            discord.ui.TextDisplay(body),
+            accent_color=ctx.embedcolor,
+        )
+        if footer:
+            self.container.add_item(discord.ui.Separator())
+            self.container.add_item(discord.ui.TextDisplay(f"-# {footer}"))
+        self.add_item(self.container)
+
+
+def notice_kwargs(ctx: Context, message: str) -> dict[str, Any]:
+    """Keep validation and interaction notices in the command's chosen style."""
+    command = getattr(ctx, "command", None)
+    root = getattr(command, "root_parent", None) or command
+    title = getattr(root, "extras", {}).get("notice_title")
+    if title:
+        return {"view": MessageCard(ctx, title, message)}
+    return {"content": message}
 
 
 class AuthorView(discord.ui.View):

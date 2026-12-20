@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-import os
 import hashlib
 import hmac
+import os
 from pathlib import Path
+from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -84,4 +85,44 @@ def decrypt_credential(value: str | None) -> str | None:
             .decode("utf-8")
         )
     except InvalidToken as error:
-        raise RuntimeError("Stored OAuth credential could not be decrypted") from error
+        raise RuntimeError("Stored credential could not be decrypted") from error
+
+
+async def encrypt_logger_credentials(connection: Any) -> int:
+    """Upgrade live and restorable webhook credentials together, once per URL."""
+    encrypted: dict[str, str] = {}
+
+    def protect(value: str) -> str:
+        # A restore compares archived after_data with the live row. Preserve
+        # equality across copies even though Fernet uses a fresh IV per call.
+        if value not in encrypted:
+            encrypted[value] = encrypt_credential(value)
+        return encrypted[value]
+
+    async with connection.transaction():
+        rows = await connection.fetch(
+            "SELECT guild_id, event, webhook_url FROM guild_log_channels "
+            "WHERE webhook_url <> '' AND webhook_url NOT LIKE $1 FOR UPDATE",
+            PREFIX + "%",
+        )
+        if rows:
+            await connection.executemany(
+                "UPDATE guild_log_channels SET webhook_url = $3 "
+                "WHERE guild_id = $1 AND event = $2",
+                [(r["guild_id"], r["event"], protect(r["webhook_url"])) for r in rows],
+            )
+        for column in ("before_data", "after_data"):
+            archived = await connection.fetch(
+                f"SELECT id, {column}->>'webhook_url' AS url FROM privacy_deleted_rows "
+                "WHERE table_name = 'guild_log_channels' "
+                f"AND {column}->>'webhook_url' <> '' "
+                f"AND {column}->>'webhook_url' NOT LIKE $1 FOR UPDATE",
+                PREFIX + "%",
+            )
+            if archived:
+                await connection.executemany(
+                    f"UPDATE privacy_deleted_rows SET {column} = "
+                    f"jsonb_set({column}, '{{webhook_url}}', to_jsonb($2::text)) WHERE id = $1",
+                    [(r["id"], protect(r["url"])) for r in archived],
+                )
+    return len(encrypted)

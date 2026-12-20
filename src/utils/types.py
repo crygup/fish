@@ -83,6 +83,8 @@ class Keys(TypedDict):
     lastfm_secret: str
     lastfm_cb: str
     lastfm_cb_secret: str
+    lastfm_fb: NotRequired[str]
+    lastfm_fb_secret: NotRequired[str]
     twitch_id: str
     twitch_secret: str
     twitch_eventsub_secret: str

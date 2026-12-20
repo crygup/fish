@@ -11,6 +11,11 @@ BOARD_BLOCK_TARGET_TYPES = frozenset({"user", "channel"})
 DEFAULT_BOARD_EMOJIS = {"starboard": "⭐", "clownboard": "🤡"}
 
 
+def guild_category(item: str) -> str:
+    """Normalize plural category keys saved by older website settings."""
+    return item[:-1] if item in {"avatars", "icons", "names"} else item
+
+
 def _normalize_user_color(value: Any) -> str:
     """Normalize a Discord color-like value to a ``#RRGGBB`` string."""
 
@@ -135,13 +140,14 @@ class db_cache:
         self.public_game_history_users: set[int] = set()
         self.guild_tracking_disabled: set[int] = set()
         self.private_guild_history: set[int] = set()
-        self.public_guild_history: set[int] = set()
         # Users must explicitly acknowledge the non-game history consent
         # prompt before their saved history is exposed.  This is separate
         # from the public-history setting so an absent row cannot be treated
         # as consent.
         self.tracking_consent_users: set[int] = set()
         self.reaction_tracking_users: set[int] = set()
+        # Presence here means opted in; the value permits historical imports.
+        self.message_tracking_users: dict[int, bool] = {}
         # Reputation XP bonuses are loaded once at startup and updated when a
         # new Fishie or Tatsu reputation event is recorded.  Keep source sets
         # per giver so Fishie and Tatsu bonuses can stack independently, as
@@ -262,24 +268,18 @@ class db_cache:
     ) -> None:
         self.disabled_commands.discard((guild_id, command.casefold(), channel_id))
 
-    def add_prefix(self, guild_id: int, prefix: str) -> List[str]:
-        try:
-            if prefix not in self.prefixes[guild_id]:
-                self.prefixes[guild_id].append(prefix)
-        except KeyError:
-            self.prefixes.update({guild_id: [prefix]})
+    def add_prefix(self, guild_id: int, prefix: str) -> None:
+        prefix = prefix.lower()
+        prefixes = self.prefixes.setdefault(guild_id, [])
+        if prefix and prefix not in prefixes:
+            prefixes.append(prefix)
+            # Match "fishy" before "fish", regardless of insertion order.
+            prefixes.sort(key=len, reverse=True)
 
-        return self.prefixes[guild_id]
-
-    def remove_prefix(self, guild_id: int, prefix: str) -> List[str]:
-        try:
-            self.prefixes[guild_id].remove(prefix)
-        except KeyError:
-            return []
-        except ValueError:
-            return self.prefixes[guild_id]
-
-        return self.prefixes[guild_id]
+    def remove_prefix(self, guild_id: int, prefix: str) -> None:
+        prefixes = self.prefixes.get(guild_id, [])
+        if prefix.lower() in prefixes:
+            prefixes.remove(prefix.lower())
 
     def add_pinboard(self, guild_id: int, channel_id: int):
         self.pinboard.update({guild_id: channel_id})
@@ -724,8 +724,18 @@ class db_cache:
             self.public_game_history_users.discard(user_id)
             self.private_game_history_users.add(user_id)
 
-    def guild_tracking_enabled(self, guild_id: int) -> bool:
-        return guild_id not in self.guild_tracking_disabled
+    def guild_tracking_enabled(
+        self, guild_id: int | None, item: str | None = None
+    ) -> bool:
+        """Check both server-wide and category switches. DMs have no guild policy."""
+        if guild_id is None:
+            return True
+        if guild_id in self.guild_tracking_disabled:
+            return False
+        if item is None:
+            return True
+        disabled = self.get_opted_out(guild_id)
+        return not disabled or all(guild_category(key) != item for key in disabled)
 
     def set_guild_tracking_enabled(self, guild_id: int, enabled: bool) -> None:
         """Cache whether server-owned history collection is enabled."""
@@ -735,15 +745,20 @@ class db_cache:
             self.guild_tracking_disabled.add(guild_id)
 
     def guild_history_is_public(self, guild_id: int) -> bool:
-        return guild_id in self.public_guild_history
+        # Match the schema default, including guilds without a settings row.
+        return guild_id not in self.private_guild_history
+
+    def guild_history_visible_to(self, guild: Any, viewer_id: int) -> bool:
+        if self.guild_history_is_public(guild.id):
+            return True
+        member = guild.get_member(viewer_id)
+        return member is not None and member.guild_permissions.manage_guild
 
     def set_guild_history_public(self, guild_id: int, public: bool) -> None:
         """Cache an explicit guild-history visibility choice."""
         if public:
-            self.public_guild_history.add(guild_id)
             self.private_guild_history.discard(guild_id)
         else:
-            self.public_guild_history.discard(guild_id)
             self.private_guild_history.add(guild_id)
 
     def enable_reaction_tracking(self, user_id: int) -> None:

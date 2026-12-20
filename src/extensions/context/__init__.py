@@ -250,12 +250,19 @@ class Context(commands.Context["Fishie"]):
 
         return self.embed_color.value
 
-    def _apply_user_embed_color(self, kwargs: Dict[str, Any]) -> None:
-        """Apply the cached user colour to embeds/views using the default.
+    def _prepare_response(self, kwargs: Dict[str, Any]) -> None:
+        """Bind temporary controls and apply the user's default embed colour.
 
         Explicit colours are preserved.  This makes the hook safe for the
         many commands that use red/orange/green colours to communicate state.
         """
+
+        view = kwargs.get("view")
+        services = getattr(self.bot, "service_state", None)
+        if services is not None and isinstance(
+            view, (discord.ui.View, discord.ui.LayoutView)
+        ):
+            services.bind_view(view, self.command)
 
         default = _color_value(getattr(self.bot, "embedcolor", None))
         if default is None:
@@ -275,7 +282,6 @@ class Context(commands.Context["Fishie"]):
             if embed.colour is None or _color_value(embed.colour) == default:
                 embed.colour = user_color
 
-        view = kwargs.get("view")
         if view is not None:
             _replace_default_container_colors(
                 view,
@@ -392,7 +398,7 @@ class Context(commands.Context["Fishie"]):
         )
 
         kwargs["embeds"] = embeds
-        self._apply_user_embed_color(kwargs)
+        self._prepare_response(kwargs)
 
         if self._previous_message:
             new_kwargs = deepcopy(VALID_EDIT_KWARGS)
@@ -426,7 +432,7 @@ class Context(commands.Context["Fishie"]):
         self, content: str | None = None, **kwargs: Any
     ) -> discord.Message:
         """Send a separate response without replacing the cached response."""
-        self._apply_user_embed_color(kwargs)
+        self._prepare_response(kwargs)
         return await super().send(content, **kwargs)
 
     @property

@@ -8,8 +8,8 @@ from pathlib import Path
 
 import asyncpg
 
-from core.migrations import migrate
-from utils.credentials import encrypt_credential
+from core.database import prepare_database
+from utils.credentials import encrypt_credential, encrypt_logger_credentials
 from utils.paths import REPOSITORY_ROOT
 
 
@@ -22,16 +22,14 @@ def database_url() -> str:
     return str(config["databases"]["psql"])
 
 
-async def migrate_command() -> None:
+async def database_command(*, setup: bool) -> None:
     connection = await asyncpg.connect(database_url())
     try:
-        applied = await migrate(connection)
+        applied = await prepare_database(connection, setup=setup)
     finally:
         await connection.close()
     if applied:
-        print(
-            "Applied: " + ", ".join(f"{item.version}_{item.name}" for item in applied)
-        )
+        print("Applied: " + ", ".join(applied))
     else:
         print("Database is up to date")
 
@@ -43,6 +41,7 @@ async def encrypt_credentials_command() -> None:
     changed = 0
     try:
         async with connection.transaction():
+            changed += await encrypt_logger_credentials(connection)
             account_columns = (
                 "lastfm_session_key",
                 "spotify_refresh_token",
@@ -91,9 +90,9 @@ async def encrypt_credentials_command() -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Fishie operational commands")
-    parser.add_argument("command", choices=("migrate", "encrypt-credentials"))
+    parser.add_argument("command", choices=("setup", "update", "encrypt-credentials"))
     arguments = parser.parse_args()
-    if arguments.command == "migrate":
-        asyncio.run(migrate_command())
+    if arguments.command in {"setup", "update"}:
+        asyncio.run(database_command(setup=arguments.command == "setup"))
     elif arguments.command == "encrypt-credentials":
         asyncio.run(encrypt_credentials_command())

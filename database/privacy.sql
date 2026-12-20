@@ -21,6 +21,8 @@ CREATE TABLE privacy_deleted_rows (
 );
 CREATE INDEX privacy_deleted_rows_deletion_idx ON privacy_deleted_rows(deletion_id);
 CREATE INDEX privacy_deleted_rows_table_idx ON privacy_deleted_rows(table_name);
+CREATE INDEX privacy_message_id_idx ON privacy_deleted_rows ((identity_data->>'message_id'))
+    WHERE table_name='tracked_messages';
 
 -- A shared record stays hidden until everyone who deleted it has restored it.
 CREATE TABLE privacy_deletion_holds (
@@ -89,11 +91,11 @@ $$;
 
 -- Capture cascades too. Ordinary retention/maintenance deletes have no session
 -- deletion_id and are not archived. Login sessions and anti-abuse tombstones
--- deliberately cannot be restored.
+-- deliberately cannot be restored. command_totals is rebuilt by command_logs.
 DO $$ DECLARE t record; BEGIN
     FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'public'
         AND tablename NOT LIKE 'privacy_%'
-        AND tablename NOT IN ('schema_migrations', 'web_sessions', 'reward_cooldowns')
+        AND tablename NOT IN ('schema_migrations', 'web_sessions', 'reward_cooldowns', 'command_totals')
     LOOP
         EXECUTE format('CREATE TRIGGER privacy_archive BEFORE DELETE OR UPDATE ON public.%I
                         FOR EACH ROW EXECUTE FUNCTION privacy_capture_row()', t.tablename);

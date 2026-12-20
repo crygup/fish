@@ -26,6 +26,7 @@ from discord.ext import commands, menus
 from .emojis import fish_check
 from .functions import human_join
 from .vars import Review
+from .views import notice_kwargs
 
 if TYPE_CHECKING:
     from extensions.context import Context
@@ -180,6 +181,14 @@ class Pager(discord.ui.View):
                     [scope for scope, _ in self.privacy_subjects],
                     [subject for _, subject in self.privacy_subjects],
                 )
+                cache = self.ctx.bot.db_cache
+                for scope, subject in self.privacy_subjects:
+                    if scope == "user" and not cache.history_visible_to(subject, interaction.user.id):
+                        changed = True
+                    if scope == "guild" and ("user", interaction.user.id) not in self.privacy_subjects:
+                        guild = self.ctx.bot.get_guild(subject)
+                        if guild is None or not cache.guild_history_visible_to(guild, interaction.user.id):
+                            changed = True
                 if changed:
                     self.stop()
                     await interaction.response.edit_message(
@@ -395,7 +404,10 @@ class LayoutPageModal(discord.ui.Modal, title="Go to page"):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.paginator.ctx.author.id:
             await interaction.response.send_message(
-                "Only the person who opened this paginator can change its page.",
+                **notice_kwargs(
+                    self.paginator.ctx,
+                    "Only the person who opened this paginator can change its page.",
+                ),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -403,7 +415,9 @@ class LayoutPageModal(discord.ui.Modal, title="Go to page"):
         value = str(self.page.value).strip()
         if not value.isdigit():
             await interaction.response.send_message(
-                "Please enter a valid page number.",
+                **notice_kwargs(
+                    self.paginator.ctx, "Please enter a valid page number."
+                ),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -411,7 +425,7 @@ class LayoutPageModal(discord.ui.Modal, title="Go to page"):
         page = int(value)
         if page < 1 or page > self.page_count:
             await interaction.response.send_message(
-                f"Page **{page}** does not exist.",
+                **notice_kwargs(self.paginator.ctx, f"Page **{page}** does not exist."),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -486,8 +500,10 @@ class LayoutPager(discord.ui.LayoutView):
         ctx: Context,
         accent_color: discord.Colour | int | None = None,
         timeout: float = 300,
+        controls_inside: bool = False,
     ) -> None:
         super().__init__(timeout=timeout)
+        self.controls_inside = controls_inside
         self.source = source
         self.ctx = ctx
         default_accent = getattr(ctx, "embedcolor", ctx.bot.embedcolor)
@@ -511,7 +527,8 @@ class LayoutPager(discord.ui.LayoutView):
         children = self._page_items()
         if not children:
             children = [discord.ui.TextDisplay("No pages are available.")]
-        self.add_item(discord.ui.Container(*children, accent_color=self.accent_color))
+        container = discord.ui.Container(*children, accent_color=self.accent_color)
+        self.add_item(container)
         if self.page_count > 1:
             row, buttons = build_layout_pagination_row(
                 page=self.page,
@@ -523,7 +540,10 @@ class LayoutPager(discord.ui.LayoutView):
                 trash=self._delete,
             )
             self._navigation_buttons = buttons
-            self.add_item(row)
+            if self.controls_inside:
+                container.add_item(row)
+            else:
+                self.add_item(row)
         else:
             self._navigation_buttons = ()
 
@@ -536,16 +556,16 @@ class LayoutPager(discord.ui.LayoutView):
         return result is not False
 
     async def _send_page_error(self, interaction: discord.Interaction) -> None:
-        message = "That page does not exist."
+        notice = notice_kwargs(self.ctx, "That page does not exist.")
         if interaction.response.is_done():
             await interaction.followup.send(
-                message,
+                **notice,
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         else:
             await interaction.response.send_message(
-                message,
+                **notice,
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -651,7 +671,10 @@ class LayoutPager(discord.ui.LayoutView):
         if interaction.user.id == self.ctx.author.id:
             return True
         await interaction.response.send_message(
-            "Only the person who opened this paginator can use its controls.",
+            **notice_kwargs(
+                self.ctx,
+                "Only the person who opened this paginator can use its controls.",
+            ),
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -682,13 +705,13 @@ class LayoutPager(discord.ui.LayoutView):
         try:
             if interaction.response.is_done():
                 await interaction.followup.send(
-                    message,
+                    **notice_kwargs(self.ctx, message),
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             else:
                 await interaction.response.send_message(
-                    message,
+                    **notice_kwargs(self.ctx, message),
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )

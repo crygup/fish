@@ -41,11 +41,13 @@ from discord.ext import commands
 from utils import (
     MESSAGE_RE,
     Config,
+    DownloadPool,
     EmojiInputType,
     Emojis,
     TrackingConsentRequired,
     update_pokemon,
 )
+from utils.credentials import encrypt_logger_credentials
 
 from .badges import BadgeService, reconcile_stat_badges
 from .cache import (
@@ -54,8 +56,12 @@ from .cache import (
     db_cache,
 )
 from .currency import CurrencyService
+from .database import check_database
 from .handoff import is_legacy_instance
-from .migrations import check_migrations
+from .lastfm import LastFmReads
+from .operations import Draining, Operations
+from .reloading import ReloadManager
+from .service_state import ServiceState
 
 BotInstance = Literal["legacy", "new", "testing"]
 
@@ -334,6 +340,9 @@ TRACKING_CONSENT_EXACT_COMMANDS = frozenset(
     {
         "stats joins",
         "stats join",
+        "stats voice",
+        "stats calls",
+        "stats music",
         "tag stats",
     }
 )
@@ -449,7 +458,9 @@ class TrackingConsentView(discord.ui.LayoutView):
             "Some Fishie commands show saved history such as previous avatars, "
             "usernames, status, and joins. Please confirm that you want this history to "
             "be available to others. Accepting makes your saved history public. "
-            "You can make it private or turn tracking off later in `fish settings`."
+            "Voice stats also save when and where you join and leave calls to calculate "
+            "time with other consenting members. No audio is recorded. "
+            "You can make history private or turn tracking off in `fish settings`."
         )
         self.accept = discord.ui.Button(
             label="I agree", style=discord.ButtonStyle.success
@@ -508,6 +519,7 @@ class TrackingConsentView(discord.ui.LayoutView):
             user_id,
         )
         self.bot.db_cache.set_tracking_consent(user_id)
+        self.bot.dispatch("voice_tracking_enabled", user_id, None)
         self.bot.db_cache.set_history_public(user_id, True)
         self.accept.disabled = True
         self.decline.disabled = True
@@ -571,28 +583,70 @@ def required_intents() -> discord.Intents:
 
 
 async def get_prefix(bot: Fishie, message: discord.Message) -> List[str]:
-    default = (
-        ["fish ", "fish", "\U0001f41f", "\U0001f41f "] if not bot.testing else [";"]
+    prefixes = (
+        ["fish"]
+        if message.guild is None
+        else list(bot.db_cache.prefixes.get(message.guild.id, ()))
     )
+    if bot.testing:
+        prefixes = [";", *(p for p in prefixes if p != "fish")]
+    else:
+        prefixes.append("🐟")
 
-    if message.guild is None:
-        return commands.when_mentioned_or(*default)(bot, message)
+    # discord.py compares the returned prefix literally, so preserve the user's casing.
+    for prefix in prefixes:
+        actual = message.content[: len(prefix)]
+        if actual.casefold() == prefix.casefold():
+            if message.content.startswith(" ", len(prefix)):
+                actual += " "
+            return commands.when_mentioned_or(actual)(bot, message)
 
-    prefixes = bot.db_cache.prefixes.get(message.guild.id, [])
-
-    packed = default + list(prefixes)
-
-    comp = re.compile("^(" + "|".join(map(re.escape, packed)) + ").*", flags=re.I)
-    match = comp.match(message.content)
-
-    if match:
-        return commands.when_mentioned_or(*[match.group(1)])(bot, message)
-
-    return commands.when_mentioned_or(*packed)(bot, message)
+    return commands.when_mentioned_or(*prefixes)(bot, message)
 
 
 class FishieCommandTree(app_commands.CommandTree[Any]):
     """Command tree with Fishie's owner-managed global restrictions."""
+
+    _declared_commands: dict[str, Any] | None = None
+
+    def add_command(self, command: Any, /, **kwargs: Any) -> None:
+        try:
+            super().add_command(command, **kwargs)
+        except app_commands.CommandLimitReached as error:
+            # During startup and reload this is the ungrouped declaration index.
+            # discord.py has checked duplicates; enforce the limit on the public
+            # layout instead. Never relax it for live additions or context menus.
+            if (
+                self._declared_commands is not None
+                or error.guild_id is not None
+                or not isinstance(command, (app_commands.Command, app_commands.Group))
+            ):
+                raise
+            root = command.root_parent or command
+            self._global_commands[root.name] = root
+
+    def organize(self) -> None:
+        """Publish the grouped menu once, after all cogs have registered."""
+        from .app_layout import build_layout
+
+        if self._declared_commands is None:
+            self._declared_commands = self._global_commands
+            self._global_commands = build_layout(self._declared_commands)
+
+    async def _call(self, interaction: discord.Interaction[Any]) -> None:
+        # Both hybrid and pure app commands bypass Bot.invoke, as do context menus.
+        ops: Operations = self.client.operations
+        if not ops.accepting:
+            name = getattr(interaction.command, "qualified_name", "")
+            if name in _DRAIN_CONTROLS:
+                await super()._call(interaction)
+            elif interaction.type == discord.InteractionType.autocomplete:
+                await interaction.response.autocomplete([])
+            else:
+                await interaction.response.send_message(str(Draining()), ephemeral=True)
+            return
+        with ops.track("commands"):
+            await super()._call(interaction)
 
     async def interaction_check(self, interaction: discord.Interaction[Any]) -> bool:
         bot = self.client
@@ -632,12 +686,18 @@ class FishieCommandTree(app_commands.CommandTree[Any]):
         await super().on_error(interaction, error)
 
 
+_DRAIN_CONTROLS = {
+    "hangup", "bid", "stop", "disconnect", "skip", "pause",
+    "music stop", "music disconnect", "music skip", "music queue pause", "music jam end",
+}
+
+
 class Fishie(commands.Bot):
     custom_emojis = Emojis()
     cached_covers: Dict[str, Tuple[str, bool]] = {}
     cached_roblox_templates: dict[int, tuple[str, dict, datetime.datetime]] = {}
     cached_mudae_consent: set[int] = set()
-    cached_honeypots: dict[int, int] = {}
+    cached_honeypots: dict[int, set[int]] = {}
     cached_banned_ips: set[str] = set()
     _steam_oauth_states: dict[str, dict[str, int | str]]
     _spotify_oauth_states: dict[str, dict[str, int | str]]
@@ -683,9 +743,15 @@ class Fishie(commands.Bot):
             {}
         )
         self.cached_mudae_consent: set[int] = set()
-        self.cached_honeypots: dict[int, int] = {}
+        self.cached_honeypots: dict[int, set[int]] = {}
         self.cached_banned_ips: set[str] = set()
         self.media_semaphore = asyncio.Semaphore(3)
+        self.download_pool = DownloadPool()
+        self.operations = Operations()
+        self.service_state = ServiceState(self)
+        self.reload_manager = ReloadManager(self)
+        self.operations.pin = self.reload_manager.pin
+        self._control: Any = None
         self._resources_closed = False
         self._oauth_refresh_tasks: set[asyncio.Task[Any]] = set()
         self._eventsub_tasks: set[asyncio.Task[Any]] = set()
@@ -697,15 +763,14 @@ class Fishie(commands.Bot):
             maxsize=1000, ttl=300.0
         )  # {repr(ctx): message(from ctx.send) }
         self.support_invite: str = "https://discord.gg/rM9u4MRFBE"
-        self.lfm_api = "https://ws.audioscrobbler.com/2.0/"
-        self.lastfm_api_key = str(self.config["keys"]["lastfm"])
-        self.lastfm_response_cache: TTLCache[tuple[tuple[str, str], ...], Any] = (
-            TTLCache[tuple[tuple[str, str], ...], Any](maxsize=512, ttl=30)
+        self.lastfm_reads = LastFmReads(
+            session, self.config["keys"]["lastfm"], self.config["keys"].get("lastfm_fb")
         )
 
         super().__init__(
             command_prefix=get_prefix,
             intents=required_intents(),
+            enable_raw_presences=True,
             strip_after_prefix=True,
             tree_cls=FishieCommandTree,
         )
@@ -842,6 +907,17 @@ class Fishie(commands.Bot):
         name = getattr(cog, "__cog_name__", None) or cog.__class__.__name__
         return str(name).casefold()
 
+    def resolve_command_name(self, value: str) -> commands.Command | None:
+        """Resolve a text name or a published slash path to the same stored command."""
+        name = " ".join(value.strip().strip("`").casefold().split())
+        if not name.startswith("/") and (command := self.get_command(name)):
+            return command
+        path = name.removeprefix("/")
+        for app in self.tree.walk_commands():
+            if app.qualified_name == path:
+                return getattr(app, "wrapped", None)
+        return None
+
     def _globally_disabled_target(self, command: Any) -> str | None:
         """Return the global restriction matching *command*, if any."""
 
@@ -904,7 +980,13 @@ class Fishie(commands.Bot):
         if ctx.author.id in self.db_cache.globally_blocked_users:
             raise commands.CheckFailure("You are blocked from using Fishie commands.")
 
-        globally_disabled = self._globally_disabled_target(ctx.command)
+        target = ctx.command
+        # A service choice now replaces the old /notify action service leaf.
+        if ctx.interaction and target.qualified_name.startswith("notify "):
+            service = ctx.interaction.namespace.service
+            if service in ("anime", "twitch"):
+                target = self.get_command(f"{target.qualified_name} {service}") or target
+        globally_disabled = self._globally_disabled_target(target)
         if globally_disabled is not None:
             raise commands.CheckFailure(
                 f"The `{globally_disabled}` command is disabled globally."
@@ -915,7 +997,7 @@ class Fishie(commands.Bot):
         if self._command_disable_excluded(ctx.command):
             return True
 
-        qualified_name = ctx.command.qualified_name.casefold()
+        qualified_name = target.qualified_name.casefold()
         parts = qualified_name.split()
         channel_id = getattr(ctx.channel, "id", 0)
         for index in range(len(parts), 0, -1):
@@ -994,8 +1076,8 @@ class Fishie(commands.Bot):
         # leaf check is reached.
         return False
 
-    def _register_tracking_consent_checks(self) -> None:
-        """Attach the consent check to loaded app-command leaves."""
+    def prepare_app_command(self, command: Any) -> None:
+        """Apply the same checks to both startup and staged registrations."""
 
         def visit(command: Any) -> None:
             if isinstance(command, app_commands.Group):
@@ -1015,11 +1097,31 @@ class Fishie(commands.Bot):
             command.add_check(self._check_app_tracking_consent)
             setattr(command, "_fishie_tracking_check", True)
 
-        for cog in self.cogs.values():
-            for command in cog.get_app_commands():
-                visit(command)
+        visit(command)
+        describe_missing_app_parameters(command)
 
     async def invoke(self, ctx: commands.Context[Fishie]) -> None:
+        if ctx.command is None:
+            await super().invoke(ctx)
+            return
+        name = ctx.command.qualified_name
+        if name == "dev":
+            sub = ctx.view.buffer[ctx.view.index:].strip().split(maxsplit=1)
+            if sub:
+                name = f"dev {sub[0]}"
+        # A restart must not wait on itself. This still runs normal owner checks.
+        if name in {"reload", "dev restart", "shutdown"}:
+            await self._invoke_checked(ctx)
+        elif not self.operations.accepting:
+            if name in _DRAIN_CONTROLS:
+                await self._invoke_checked(ctx)
+            else:
+                await ctx.send(str(Draining()))
+        else:
+            with self.operations.track("commands"):
+                await self._invoke_checked(ctx)
+
+    async def _invoke_checked(self, ctx: commands.Context[Fishie]) -> None:
         if (
             ctx.command is not None
             and not ctx.author.bot
@@ -1282,6 +1384,10 @@ class Fishie(commands.Bot):
 
         return await super().on_error(event, *args, **kwargs)
 
+    async def add_cog(self, cog: commands.Cog, /, **kwargs: Any) -> None:
+        self.service_state.bind(cog)
+        await super().add_cog(cog, **kwargs)
+
     async def load_extensions(self):
         required = {
             "extensions.context",
@@ -1317,22 +1423,21 @@ class Fishie(commands.Bot):
                 self.logger.exception(f"Failed to unload extension: {ext}")
                 continue
 
-    async def reload_extensions(self):
-        for ext in self._extensions:
-            try:
-                await self.reload_extension(ext)
-                self.logger.info(f"Reloaded extension: {ext}")
-            except Exception:
-                self.logger.exception(f"Failed to reload extension: {ext}")
-                continue
-        self._register_tracking_consent_checks()
+    def apply_command_checks(self) -> None:
         for cog in self.cogs.values():
             for command in cog.get_app_commands():
-                describe_missing_app_parameters(command)
+                self.prepare_app_command(command)
+        if isinstance(self.tree, FishieCommandTree):
+            self.tree.organize()
+            for root in self.tree.get_commands():
+                if isinstance(root, (app_commands.Command, app_commands.Group)):
+                    self.prepare_app_command(root)
 
     async def setup_hook(self) -> None:
+        await self.reload_manager.initialize()
         async with self.pool.acquire() as connection:
-            await check_migrations(connection)
+            await check_database(connection)
+            await encrypt_logger_credentials(connection)
 
         self._status_rotation_index = random.randrange(len(ROTATING_STATUSES))
         initial_status: str | None = None
@@ -1356,10 +1461,7 @@ class Fishie(commands.Bot):
         )
 
         await self.load_extensions()
-        self._register_tracking_consent_checks()
-        for cog in self.cogs.values():
-            for command in cog.get_app_commands():
-                describe_missing_app_parameters(command)
+        self.apply_command_checks()
         if not is_legacy_instance(self):
             try:
                 await reconcile_stat_badges(self.pool, bot_id=self.active_bot_id)
@@ -1375,6 +1477,12 @@ class Fishie(commands.Bot):
         self._status_rotation_task = asyncio.create_task(
             self._rotate_statuses(), name="fishie-status-rotation"
         )
+        from .app_sync import sync_if_changed
+        from .control import Control
+
+        await sync_if_changed(self)
+        self._control = Control(self.instance, self.reload_manager.execute)
+        await self._control.start()
 
     async def _rotate_statuses(self) -> None:
         """Rotate the public custom status without changing the mobile identify."""
@@ -1531,14 +1639,14 @@ class Fishie(commands.Bot):
             if not isinstance(channel, Messageable):
                 raise TypeError("Restart message channel is not messageable")
             message = await channel.fetch_message(record["message_id"])
-            elapsed = max(0.0, (now - message.created_at).total_seconds())
+            elapsed = max(0.0, (now - requested_at).total_seconds())
             if elapsed < 60:
                 duration = f"{elapsed:.1f} seconds"
             else:
                 minutes, seconds = divmod(round(elapsed), 60)
                 duration = f"{minutes}m {seconds}s"
             await message.edit(
-                content=f"Fishie is back online. Restart took {duration}."
+                content=f"Fishie is back online. Restart took {duration}.", embed=None
             )
         except (discord.DiscordException, TypeError):
             self.logger.exception("Could not update the saved restart message")
@@ -1578,9 +1686,41 @@ class Fishie(commands.Bot):
         cls: Optional[Type[FCT]] = None,
     ) -> Context | commands.Context[Fishie]:
         new_cls = cls or self.context_cls
-        return await super().get_context(message, cls=new_cls)
+        ctx = await super().get_context(message, cls=new_cls)
+        # Accept the spaced name without creating a second command tree or
+        # bypassing subcommand permissions, cooldowns or command disables.
+        if ctx.command is None and (ctx.invoked_with or "").casefold() == "voice":
+            ctx.view.skip_ws()
+            if ctx.view.get_word().casefold() == "master":
+                ctx.command = self.get_command("voicemaster")
+                ctx.invoked_with = "voicemaster"
+        # Preserve the old playback prefixes while keeping one implementation
+        # (and one set of checks) for each music command.
+        if isinstance(message, discord.Message) and ctx.command and ctx.command.name in {
+            "voicemaster", "music", "queue"
+        }:
+            root = ctx.command.name
+            start = ctx.view.index
+            ctx.view.skip_ws()
+            sub = ctx.view.get_word().casefold()
+            if root == "voicemaster" and sub == "pause":
+                ctx.command = self.get_command("pause")  # Legacy pause toggles.
+                ctx.invoked_with = "pause"
+            else:
+                ctx.view.index = start
+                if sub and (root == "queue" or not self.get_command(f"{root} {sub}")):
+                    if self.get_command(f"music queue {sub}"):
+                        ctx.command = self.get_command("music queue")
+                        ctx.invoked_with = "queue"
+                    elif root == "voicemaster" and self.get_command(f"music {sub}"):
+                        ctx.command = self.get_command("music")
+                        ctx.invoked_with = "music"
+        return ctx
 
     async def close(self) -> None:
+        if self._control is not None:
+            await self._control.close()
+        await self.reload_manager.close()
         status_task = self._status_rotation_task
         self._status_rotation_task = None
         if status_task is not None and not status_task.done():
@@ -1617,6 +1757,7 @@ class Fishie(commands.Bot):
         await super().close()
 
     async def close_sessions(self):
+        await self.lastfm_reads.close()
         await self.pool.close()
         self.logger.info("Closed Postgres session")
         await self.session.close()
@@ -1707,9 +1848,9 @@ class Fishie(commands.Bot):
         cache.public_game_history_users.clear()
         cache.guild_tracking_disabled.clear()
         cache.private_guild_history.clear()
-        cache.public_guild_history.clear()
         cache.tracking_consent_users.clear()
         cache.reaction_tracking_users.clear()
+        cache.message_tracking_users.clear()
         cached_roblox_templates.clear()
         cached_mudae_consent.clear()
         cached_honeypots.clear()
@@ -1838,6 +1979,11 @@ class Fishie(commands.Bot):
         )
         for row in reaction_tracking:
             cache.enable_reaction_tracking(row["user_id"])
+
+        for row in await self.pool.fetch(
+            "SELECT user_id, include_history FROM message_tracking WHERE enabled"
+        ):
+            cache.message_tracking_users[row["user_id"]] = row["include_history"]
 
         guild_settings = await self.pool.fetch("SELECT * FROM guild_settings")
         for row in guild_settings:
@@ -2060,8 +2206,8 @@ class Fishie(commands.Bot):
             "SELECT guild_id, channel_id FROM honeypot_channels"
         )
         for row in honeypot_rows:
-            cached_honeypots[row["guild_id"]] = row["channel_id"]
-        self.logger.info(f"Cached {len(cached_honeypots)} honeypot channel(s)")
+            cached_honeypots.setdefault(row["guild_id"], set()).add(row["channel_id"])
+        self.logger.info(f"Cached {len(honeypot_rows)} honeypot channel(s)")
 
         banned_rows = await self.pool.fetch("SELECT ip FROM banned_ips")
         for row in banned_rows:
@@ -2151,26 +2297,5 @@ class Fishie(commands.Bot):
     def embedcolor(self) -> int:
         return 0xFAA0C1
 
-    async def lfm_get(self, data: Dict[Any, Any]):
-        cacheable = data.get("method") != "user.getrecenttracks"
-        cache_key = tuple(sorted((str(key), str(value)) for key, value in data.items()))
-        if cacheable:
-            try:
-                return self.lastfm_response_cache[cache_key]
-            except KeyError:
-                pass
-
-        params = dict(data)
-        params.setdefault("api_key", self.lastfm_api_key)
-        params.setdefault("format", "json")
-        timeout = aiohttp.ClientTimeout(total=15)
-        async with self.session.get(
-            self.lfm_api, params=params, timeout=timeout
-        ) as resp:
-            resp.raise_for_status()
-            result = await resp.json(content_type=None)
-            if not isinstance(result, dict):
-                raise ValueError("Last.fm returned an invalid response")
-        if cacheable and isinstance(result, dict) and not result.get("error"):
-            self.lastfm_response_cache[cache_key] = result
-        return result
+    async def lfm_get(self, data: Dict[Any, Any]) -> dict[str, Any]:
+        return await self.lastfm_reads.get(data)

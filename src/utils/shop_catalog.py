@@ -1,8 +1,8 @@
-"""Built-in shop definitions, loaded once for command rendering.
+"""Built-in shop definitions, loaded at startup and by the owner reload command.
 
-Prices, labels and availability sync at startup/migrate for JSON-managed rows.
+Prices, labels and availability sync at startup and setup for JSON-managed rows.
 Removed seeds are retired without deleting ownership. Database-only offers
-remain independent. Restart after editing this file's JSON source.
+remain independent.
 """
 
 from __future__ import annotations
@@ -20,6 +20,13 @@ def load_shop_catalog() -> dict[str, Any]:
     document = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
     if not isinstance(document, dict):
         raise ValueError("Shop catalog must be an object")
+    categories = document.get("title_categories")
+    if (
+        not isinstance(categories, list)
+        or not all(isinstance(item, str) and item.strip() for item in categories)
+        or len(set(categories)) != len(categories)
+    ):
+        raise ValueError("Invalid title categories")
     for section in (
         "badges",
         "titles",
@@ -45,6 +52,24 @@ def load_shop_catalog() -> dict[str, Any]:
                     raise ValueError(f"Invalid price for {section}/{key}")
             if type(entry.get("enabled", True)) is not bool:
                 raise ValueError(f"Invalid enabled flag for {section}/{key}")
+            if entry.get("selector") is not None and not isinstance(
+                entry["selector"], str
+            ):
+                raise ValueError(f"Invalid selector for {section}/{key}")
+            if section == "racing_emoji":
+                samples = entry.get("samples")
+                if (
+                    not isinstance(entry.get("classifier"), str)
+                    or not isinstance(samples, list)
+                    or not all(isinstance(sample, str) for sample in samples)
+                ):
+                    raise ValueError(f"Invalid racing emoji category for {key}")
+            if section == "stat_badges" and key == "command_user":
+                template = entry.get("text_template")
+                if not isinstance(template, str) or re.search(
+                    r"[{}]", template.replace("{command}", "")
+                ):
+                    raise ValueError("Invalid command badge template")
             if section == "badges" and entry.get("kind", "emoji") not in {
                 "emoji",
                 "flag",

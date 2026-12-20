@@ -7,9 +7,12 @@ import discord
 from utils.shop_catalog import load_shop_catalog
 
 
-async def sync_shop_catalog(connection: Any) -> None:
+async def sync_shop_catalog(
+    connection: Any, *, document: dict[str, Any] | None = None
+) -> None:
     # A transaction also prevents a partial catalog update if validation/SQL fails.
-    document = load_shop_catalog()
+    if document is None:
+        document = load_shop_catalog()
     async with connection.transaction():
         for table, column, keys in (
             (
