@@ -6,6 +6,8 @@ import json
 import subprocess
 from typing import Any
 
+from utils.ffmpeg import restricted_inputs
+
 
 def run_media_command(
     command: list[str],
@@ -13,6 +15,7 @@ def run_media_command(
     timeout: int,
     check: bool = True,
     text: bool = False,
+    input_data: bytes | None = None,
     timeout_message: str,
     failure_prefix: str,
 ) -> subprocess.CompletedProcess[Any]:
@@ -20,7 +23,8 @@ def run_media_command(
 
     try:
         return subprocess.run(
-            command,
+            restricted_inputs(command),
+            input=input_data,
             capture_output=True,
             timeout=timeout,
             check=check,
@@ -29,25 +33,8 @@ def run_media_command(
     except subprocess.TimeoutExpired as error:
         raise ValueError(timeout_message) from error
     except subprocess.CalledProcessError as error:
-        stderr = error.stderr
-        detail = (
-            stderr
-            if isinstance(stderr, str)
-            else (stderr or b"").decode("utf-8", "replace")
-        )
-        detail = detail.strip()
-        lines = detail.splitlines()
-        message = lines[-1] if lines else "ffmpeg could not process that file."
-        wrapped = ValueError(f"{failure_prefix}: {message[:300]}")
-        # Keep the user-facing exception concise, but preserve the complete
-        # tool diagnostic in its traceback. The command error handler sends
-        # that traceback to the error webhook, which makes failures such as
-        # invalid color metadata or an unsupported codec actionable.
-        wrapped.add_note(
-            "Media subprocess diagnostics:\n"
-            + (detail or "No stderr was returned by the media tool.")
-        )
-        raise wrapped from error
+        # stderr can include paths, signed URLs and attacker-controlled metadata.
+        raise ValueError(f"{failure_prefix} (media tool exit {error.returncode}).") from None
 
 
 def probe_media_json(

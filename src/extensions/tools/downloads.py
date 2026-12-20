@@ -1,54 +1,67 @@
 from __future__ import annotations
 
 import re
-from io import BytesIO
 from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import urlsplit
 
 import discord
-from discord import MediaGalleryItem, app_commands, ui
+from discord import app_commands
 from discord.ext import commands
 
 from core import Cog
 from utils import (
-    KLIPY_RE,
-    TENOR_PAGE_RE,
     Downloader,
     KlipyUrlConverter,
-    TemporaryMediaError,
+    MediaConverter,
     TenorUrlConverter,
     is_discord_media_url,
-    is_downloadable_media_page,
-    record_download,
-    to_image,
-    upload_temporary_media,
 )
+from utils.hosted_media import compression_limit
+from utils.media_edits import MediaEdit
+from utils.media_sites import media_site
 
 if TYPE_CHECKING:
+    from core import Fishie
     from extensions.context import Context
 
 
-_MESSAGE_URL_RE = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
-_DIRECT_MEDIA_SUFFIXES = (
-    ".gif",
-    ".jpg",
-    ".jpeg",
-    ".png",
-    ".webp",
-    ".mp4",
-    ".webm",
-    ".mov",
-    ".m4v",
-)
-_DIRECT_MEDIA_HOSTS = frozenset(
-    {"media.tenor.com", "media1.tenor.com", "c.tenor.com", "static.klipy.com"}
-)
 _TENOR_DISCORD_PROXY_RE = re.compile(
     r"^images-ext-\d+\.discordapp\.(?:net|com)$", re.IGNORECASE
 )
 
 
 class DownloadFlags(commands.FlagConverter, delimiter=" ", prefix="-"):
+    url: str | None = commands.flag(
+        positional=True,
+        default=None,
+        description="Optional media URL. Otherwise use a reply or recent message.",
+    )
+
+    @classmethod
+    def parse_flags(cls, argument: str, *, ignore_extra: bool = True):
+        argument = re.sub(r"(?<!\S)--compress(?=\s|$)", "-compress", argument)
+        argument = re.sub(r"(?<!\S)-compress(?=\s*(?:-|$))", "-compress auto", argument)
+        argument = re.sub(
+            r"(?<!\S)-(mute|hidden|ignore_checks)(?=\s*(?:-|$))", r"-\1 true", argument
+        )
+        return super().parse_flags(argument, ignore_extra=ignore_extra)
+
+    start: str | None = commands.flag(
+        default=None, description="Start time in seconds or M:SS."
+    )
+    end: str | None = commands.flag(
+        default=None, description="End time in seconds or M:SS."
+    )
+    last: str | None = commands.flag(
+        default=None, description="Only keep the last N seconds or M:SS."
+    )
+    mute: bool = commands.flag(
+        default=False, description="Remove audio from the video.", max_args=1
+    )
+    compress: str | None = commands.flag(
+        default=None,
+        description="Use auto for the server upload limit or enter a size, e.g. 8mb.",
+    )
     format: Literal["mp4", "mp3", "webm", "gif", "mkv"] = commands.flag(
         description="What format to download as (Klipy and Tenor videos are sent as GIFs).",
         default="mp4",
@@ -67,29 +80,56 @@ class DownloadFlags(commands.FlagConverter, delimiter=" ", prefix="-"):
 
 
 class Downloads(Cog):
-    async def _message_url(self, ctx: Context, message: discord.Message) -> str | None:
-        candidates = [
-            match.group(0).rstrip(".,!?;:'\"`]}")
-            for match in _MESSAGE_URL_RE.finditer(message.content)
-        ]
-        for embed in message.embeds:
-            if embed.url:
-                candidates.append(embed.url)
+    async def download_message(
+        self, interaction: discord.Interaction[Fishie], message: discord.Message
+    ) -> None:
+        """Download only from the message selected in Discord's Apps menu."""
+        ctx = cast("Context", await self.bot.get_context(interaction))
+        ctx.command = self.download
+        try:
+            if not await self.download.can_run(ctx):
+                raise commands.CheckFailure("Downloads are unavailable here.")
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            url = await self._message_url(ctx, message)
+            if not url:
+                interaction.command_failed = True
+                await ctx.send(
+                    "I couldn't find a supported media link in that message.",
+                    ephemeral=True,
+                )
+                return
 
-        for candidate in candidates:
-            parsed = urlsplit(candidate)
+            # Use the normal defaults, never interpret the selected message as flags.
+            flags = await DownloadFlags.convert(ctx, "")
+            flags.url = url
+            flags.hidden = True
+            await self.download(ctx, flags=flags)
+        except commands.CheckFailure as error:
+            interaction.command_failed = True
+            await ctx.send(
+                str(error),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except commands.CommandError as error:
+            interaction.command_failed = True
+            await self.download.dispatch_error(ctx, error)
+        except Exception as error:
+            interaction.command_failed = True
+            await self.download.dispatch_error(ctx, commands.CommandInvokeError(error))
+
+    async def _message_url(self, ctx: Context, message: discord.Message) -> str | None:
+        for candidate in MediaConverter.message_links(message):
+            try:
+                parsed = urlsplit(candidate)
+            except ValueError:
+                continue
             hostname = (parsed.hostname or "").lower().rstrip(".")
             if parsed.scheme.lower() not in {"http", "https"} or is_discord_media_url(
                 candidate
             ):
                 continue
-            if is_downloadable_media_page(candidate):
-                return candidate
-            if KLIPY_RE.search(candidate) or TENOR_PAGE_RE.search(candidate):
-                return candidate
-            if hostname in _DIRECT_MEDIA_HOSTS and parsed.path.lower().endswith(
-                _DIRECT_MEDIA_SUFFIXES
-            ):
+            if media_site(candidate):
                 return candidate
             if _TENOR_DISCORD_PROXY_RE.fullmatch(hostname):
                 # TenorUrlConverter unwraps Discord's proxy URL and validates
@@ -145,31 +185,42 @@ class Downloads(Cog):
         name="download",
         aliases=("dl",),
         enabled=True,
-        extras={"usage": "[url] [-format mp4 -title <name> -ignore_checks -hidden]"},
+        extras={
+            "usage": "[url] [-start 1:20 -end 1:45 | -last 30] [-mute] [-compress [size]] [-format mp4 -title <name> -ignore_checks -hidden]"
+        },
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    @app_commands.describe(
-        url="Optional media URL. If omitted, checks the reply and five recent messages.",
-    )
     async def download(
         self,
         ctx: Context,
-        url: str | None = commands.param(
-            default=None,
-            description="Optional supported media URL or use a recent message.",
-        ),
         *,
         flags: DownloadFlags,
     ):
         """Download media from a supported website.
 
-        -# -format    Choose MP4, MP3, WEBM, GIF, or MKV. Defaults to MP4.
+        -# -format    Choose MP4, MP3, WEBM, GIF, or MKV. Videos default to MP4, audio to MP3. Images and GIFs keep their format.
+        -# -start and -end   Keep a section, e.g. -start 1:20 -end 1:45.
+        -# -last      Keep the last N seconds instead.
+        -# -mute      Remove audio.
+        -# -compress  Fit the server upload limit, or set a size with -compress 8mb.
         -# -title     Change the downloaded file name.
         -# -ignore_checks  Owner only. Allow temporary hosting above Discord's limit.
         -# -hidden    Hide the response when using the app command.
         """
 
+        url = flags.url
+        try:
+            limit = (
+                compression_limit(ctx, flags.compress)
+                if flags.compress is not None
+                else None
+            )
+            edit = MediaEdit.parse(flags.start, flags.end, flags.last, flags.mute, limit)
+        except ValueError as exc:
+            raise commands.BadArgument(str(exc)) from exc
+        if flags.format == "mp3" and flags.mute:
+            raise commands.BadArgument("MP3 output can't be muted.")
         ignore_checks = bool(flags.ignore_checks)
         if ignore_checks and not await ctx.bot.is_owner(ctx.author):
             raise commands.BadArgument("Only the bot owner can use **-ignore_checks**.")
@@ -182,6 +233,7 @@ class Downloads(Cog):
                     "your five most recent messages."
                 )
 
+        url = url.strip().strip("<>")
         if is_discord_media_url(url):
             return
 
@@ -189,54 +241,35 @@ class Downloads(Cog):
         async with ctx.typing(ephemeral=flags.hidden):
             try:
                 url = await TenorUrlConverter().convert(ctx, source_url)
-                if flags.format == "mkv":
-                    raise commands.BadArgument("Use the video downloader for MKV output.")
-                img = cast(BytesIO, await to_image(ctx.session, url))
-                downloader = Downloader(
-                    ctx,
-                    url,
-                    allow_temporary_hosting=True,
-                    ignore_checks=ignore_checks,
-                )
-                if img.getbuffer().nbytes > downloader.max_filesize:
-                    try:
-                        hosted_url = await upload_temporary_media(
-                            ctx.bot,
-                            img.getvalue(),
-                            "tenor.gif",
-                            content_type="image/gif",
-                            ignore_size_limit=ignore_checks,
-                        )
-                    except TemporaryMediaError:
-                        await ctx.send(
-                            f"This GIF exceeds {downloader.upload_limit_description} "
-                            "and temporary hosting is unavailable.",
-                            ephemeral=flags.hidden,
-                        )
-                        return
-                    container = ui.Container(
-                        ui.MediaGallery(MediaGalleryItem(hosted_url)),
-                        ui.TextDisplay(
-                            "-# Discord's upload limit was exceeded. "
-                            "This link expires in 30 minutes."
-                        ),
-                        accent_color=ctx.bot.embedcolor,
-                    )
-                    view_type = type("HostedDownloadView", (ui.LayoutView,), {})
-                    view = view_type(timeout=None)
-                    view.add_item(container)
-                    await ctx.send(view=view, ephemeral=flags.hidden)
-                    await record_download(ctx, source_url)
-                    return
-                await ctx.send(
-                    file=discord.File(img, filename="tenor.gif"), ephemeral=True
-                )
-                await record_download(ctx, source_url)
-
-                return
-
             except commands.BadArgument:
                 pass
+            else:
+                if edit != MediaEdit():
+                    if flags.format == "mp3":
+                        raise commands.BadArgument("Tenor GIFs have no audio.")
+                    await Downloader(
+                        ctx,
+                        url,
+                        format="gif" if flags.format == "mp4" else flags.format,
+                        filename=flags.title,
+                        hidden=flags.hidden,
+                        allow_temporary_hosting=True,
+                        ignore_checks=ignore_checks,
+                        edit=edit,
+                    ).download()
+                    return
+                if flags.format == "mkv":
+                    raise commands.BadArgument(
+                        "Use the video downloader for MKV output."
+                    )
+                await Downloader(
+                    ctx,
+                    url,
+                    hidden=flags.hidden,
+                    allow_temporary_hosting=True,
+                    ignore_checks=ignore_checks,
+                ).send_tenor_gif(source_url)
+                return
 
             # Resolve Klipy pages to their direct media URL before yt-dlp sees
             # them. This avoids sending the Cloudflare-protected HTML page to
@@ -249,8 +282,10 @@ class Downloads(Cog):
             dl = Downloader(
                 ctx,
                 url,
+                edit=edit,
                 format=flags.format,
                 filename=flags.title,
+                hidden=flags.hidden,
                 allow_temporary_hosting=True,
                 ignore_checks=ignore_checks,
             )

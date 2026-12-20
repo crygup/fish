@@ -3,6 +3,7 @@
 .vscode
 .venv
 venv
+native/target
 __pycache__
 .pytest_cache
 .ruff_cache
@@ -14,6 +15,8 @@ backup
 src/extensions/private
 src/files/cookies
 src/files/downloads
+src/files/data/.wordbomb-*
+src/files/data/.app-commands-*
 src/files/secrets
 tests
 testing.py

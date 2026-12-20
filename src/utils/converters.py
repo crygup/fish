@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import html as html_lib
+import json
 import re
 from collections.abc import Mapping
 from io import BytesIO
@@ -14,10 +15,11 @@ import emoji as emoji_lib
 from bs4 import BeautifulSoup
 from discord.ext import commands
 
-from .downloads import is_discord_media_url, is_downloadable_media_page
+from .downloads import is_discord_media_url
 from .functions import response_checker, to_thread
+from .media_sites import MEDIA_SUFFIXES, media_site
 from .network import read_bounded_response
-from .regexes import TENOR_PAGE_RE
+from .regexes import KLIPY_RE, TENOR_PAGE_RE
 from .vars import base_header
 
 if TYPE_CHECKING:
@@ -29,24 +31,7 @@ SVG_URL = (
 TWEMOJI_PNG_URL = (
     "https://raw.githubusercontent.com/jdecked/twemoji/main/" "assets/72x72/{chars}.png"
 )
-MEDIA_EXTENSIONS = (
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".gif",
-    ".webp",
-    ".mp4",
-    ".webm",
-    ".mov",
-    ".m4v",
-    ".mp3",
-    ".m4a",
-    ".wav",
-    ".ogg",
-    ".opus",
-    ".flac",
-    ".aac",
-)
+MEDIA_EXTENSIONS = tuple(MEDIA_SUFFIXES)
 MESSAGE_URL_RE = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
 # Twemoji SVGs are normally only a few kilobytes.  Keep a generous bound for
 # an upstream response so a compromised/changed CDN response cannot consume
@@ -165,6 +150,9 @@ class TwemojiConverter(commands.Converter):
 
 
 class TenorUrlConverter(commands.Converter):
+    def __init__(self, *, prefer_video: bool = False) -> None:
+        self.prefer_video = prefer_video
+
     # Tenor serves the original GIF from ``media1.tenor.com`` on many newer
     # pages, while older pages use ``media.tenor.com`` or ``c.tenor.com``.
     # These are all Tenor-owned media hosts, not arbitrary subdomains.
@@ -275,6 +263,17 @@ class TenorUrlConverter(commands.Converter):
     @to_thread
     def get_url(self, text: str) -> str:
         scraper = BeautifulSoup(text, "html.parser")
+        if self.prefer_video:
+            for tag in scraper.select('meta[property="og:video"]'):
+                candidate = tag.get("content")
+                if isinstance(candidate, str):
+                    parsed = urlsplit(candidate)
+                    if (
+                        parsed.scheme == "https"
+                        and parsed.hostname in self._MEDIA_HOSTS
+                        and parsed.path.lower().endswith(".mp4")
+                    ):
+                        return candidate
         container = scraper.find(id="single-gif-container")
         if container is not None:
             try:
@@ -336,11 +335,15 @@ class TenorUrlConverter(commands.Converter):
             raise commands.BadArgument("Invalid Tenor URL.")
 
         async with ctx.session.get(TUrl.group(0), headers=base_header) as r:
-            text = await r.text()
+            text = (await read_bounded_response(r, 6 * 1024 * 1024)).decode(
+                "utf-8", "replace"
+            )
 
         url = re.sub("AAAAd", "AAAAC", await self.get_url(text))
         media_host = (urlsplit(url).hostname or "").lower().rstrip(".")
         if media_host in self._MEDIA_HOSTS:
+            if self.prefer_video and urlsplit(url).path.lower().endswith(".mp4"):
+                return url
             # Tenor pages often expose an MP4 preview. Convert its stable
             # media path back to the original GIF rather than submitting the
             # preview as a video to the post library.
@@ -349,8 +352,11 @@ class TenorUrlConverter(commands.Converter):
 
 
 class KlipyUrlConverter(commands.Converter):
-    def __init__(self, media_format: str = "gif") -> None:
+    def __init__(
+        self, media_format: str = "gif", *, gif_limit: int | None = None
+    ) -> None:
         self.media_format = media_format
+        self.gif_limit = gif_limit
 
     @staticmethod
     def _slug(url: str) -> str:
@@ -368,7 +374,9 @@ class KlipyUrlConverter(commands.Converter):
         return parts[1]
 
     @staticmethod
-    def _api_media(payload: object, media_format: str) -> str | None:
+    def _api_media(
+        payload: object, media_format: str, gif_limit: int | None = None
+    ) -> str | None:
         if not isinstance(payload, dict):
             return None
         data = payload.get("data")
@@ -391,12 +399,20 @@ class KlipyUrlConverter(commands.Converter):
             if format_name not in formats
         )
 
+        # Image-only commands cannot use the usual MP4 preview. Pick the
+        # largest GIF within their limit, then enforce it again on download.
+        if gif_limit is not None:
+            formats = ["gif"]
         for quality in ("hd", "md", "sm", "xs"):
             variants = files.get(quality)
             if not isinstance(variants, dict):
                 continue
             for format_name in formats:
                 item = variants.get(format_name)
+                if gif_limit is not None and isinstance(item, dict):
+                    size = item.get("size")
+                    if isinstance(size, int) and size > gif_limit:
+                        continue
                 media_url = item.get("url") if isinstance(item, dict) else None
                 parsed = urlsplit(media_url) if isinstance(media_url, str) else None
                 if (
@@ -427,7 +443,12 @@ class KlipyUrlConverter(commands.Converter):
         for candidate in candidates:
             if candidate.startswith("//"):
                 candidate = f"https:{candidate}"
-            if candidate.startswith(("http://", "https://")):
+            parsed = urlsplit(candidate)
+            if (
+                parsed.scheme == "https"
+                and parsed.hostname == "static.klipy.com"
+                and (self.gif_limit is None or parsed.path.lower().endswith(".gif"))
+            ):
                 return candidate
         raise commands.BadArgument("Couldn't find media on that Klipy page.")
 
@@ -437,8 +458,11 @@ class KlipyUrlConverter(commands.Converter):
         try:
             async with ctx.session.get(api_url, headers=base_header) as response:
                 if response.status == 200:
+                    payload = json.loads(
+                        await read_bounded_response(response, 1024 * 1024)
+                    )
                     direct_url = self._api_media(
-                        await response.json(content_type=None), self.media_format
+                        payload, self.media_format, self.gif_limit
                     )
                     if direct_url:
                         return direct_url
@@ -448,7 +472,32 @@ class KlipyUrlConverter(commands.Converter):
         # Keep an HTML fallback for pages that expose media metadata without a
         # Cloudflare challenge.
         async with ctx.session.get(url, headers=base_header) as response:
-            return await self.get_url(await response.text())
+            text = await read_bounded_response(response, 6 * 1024 * 1024)
+            return await self.get_url(text.decode("utf-8", "replace"))
+
+
+def is_gif_page(url: str) -> bool:
+    return bool(KLIPY_RE.match(url) or TENOR_PAGE_RE.fullmatch(url))
+
+
+async def resolve_gif_page(
+    ctx: Context, url: str, *, gif_limit: int | None = None, prefer_video: bool = False
+) -> str:
+    """Resolve a Klipy or Tenor share link and leave other URLs unchanged."""
+    url = url.strip().strip("<>")
+    converter: KlipyUrlConverter | TenorUrlConverter
+    if KLIPY_RE.match(url):
+        converter = KlipyUrlConverter(gif_limit=gif_limit)
+    elif TENOR_PAGE_RE.fullmatch(url):
+        converter = TenorUrlConverter(prefer_video=prefer_video)
+    else:
+        return url
+    try:
+        return await converter.convert(ctx, url)
+    except (aiohttp.ClientError, TimeoutError, ValueError) as error:
+        raise commands.BadArgument(
+            "I couldn't read that GIF page. Try uploading the GIF."
+        ) from error
 
 
 class MediaConverter(commands.Converter[str]):
@@ -460,6 +509,9 @@ class MediaConverter(commands.Converter[str]):
     3. Replied message media or supported URL in its content
     4. Recent message media or supported URL in its content
     """
+
+    def __init__(self, *, gif_limit: int | None = None) -> None:
+        self.gif_limit = gif_limit
 
     @staticmethod
     def _is_media_url(url: object) -> bool:
@@ -666,33 +718,64 @@ class MediaConverter(commands.Converter[str]):
             for match in MESSAGE_URL_RE.finditer(content)
         )
 
+    @classmethod
+    def message_links(cls, message: object) -> tuple[str, ...]:
+        """Prefer original links to preview images, including on forwarded messages."""
+        sources = (message, *cls._message_snapshots(message))
+        links: dict[str, None] = {}
+        for source in sources:
+            content = cls._message_value(source, "content", "")
+            if isinstance(content, str):
+                links.update(dict.fromkeys(cls._message_urls(content)))
+        for source in sources:
+            for embed in cls._message_sequence(cls._message_value(source, "embeds")):
+                url = cls._message_value(embed, "url")
+                if isinstance(url, str):
+                    links[url] = None
+        return tuple(links)
+
+    @classmethod
+    def message_gif_page(cls, message: object) -> str | None:
+        """A share link is the animation; its Discord thumbnail may be a still."""
+        for source in (message, *cls._message_snapshots(message)):
+            content = cls._message_value(source, "content", "")
+            urls = cls._message_urls(content) if isinstance(content, str) else ()
+            if urls:
+                return urls[0] if is_gif_page(urls[0]) else None
+            for embed in cls._message_sequence(cls._message_value(source, "embeds")):
+                url = cls._message_value(embed, "url")
+                if isinstance(url, str) and is_gif_page(url):
+                    return url
+        return None
+
+    async def message_media(self, ctx: Context, message: object) -> str | None:
+        if not self._message_attachments(message):
+            # A Discord embed is often just the video's cover, not the post.
+            source = await self._message_content_media_url(ctx, message)
+            if source:
+                return source
+            page = self.message_gif_page(message)
+            if page:
+                return await resolve_gif_page(ctx, page, gif_limit=self.gif_limit)
+        return self._message_media_url(message)
+
     async def _message_content_media_url(
         self,
         ctx: Context,
         message: object,
     ) -> str | None:
-        sources = (message, *self._message_snapshots(message))
-        seen_content: set[str] = set()
-        for source in sources:
-            content = self._message_value(source, "content", "")
-            if not isinstance(content, str) or content in seen_content:
+        for candidate in self.message_links(message):
+            if is_gif_page(candidate):
+                return await resolve_gif_page(ctx, candidate, gif_limit=self.gif_limit)
+            if media_site(candidate) or is_discord_media_url(candidate):
+                return candidate
+            direct = self._direct_media_url(candidate)
+            if direct:
+                return direct
+            try:
+                return await TenorUrlConverter().convert(ctx, candidate)
+            except commands.BadArgument:
                 continue
-            seen_content.add(content)
-            for candidate in self._message_urls(content):
-                direct = self._direct_media_url(candidate)
-                if direct:
-                    return direct
-
-                for converter in (TenorUrlConverter(), KlipyUrlConverter()):
-                    try:
-                        return await converter.convert(ctx, candidate)
-                    except commands.BadArgument:
-                        pass
-
-                if is_discord_media_url(candidate) or is_downloadable_media_page(
-                    candidate
-                ):
-                    return candidate
         return None
 
     async def convert(
@@ -703,15 +786,21 @@ class MediaConverter(commands.Converter[str]):
         include_message_media: bool = True,
     ) -> str:
         if argument:
+            argument = argument.strip()
+            if argument.startswith(("<https://", "<http://")):
+                argument = argument.strip("<>")
+            if is_gif_page(argument):
+                return await resolve_gif_page(ctx, argument, gif_limit=self.gif_limit)
+            if media_site(argument):
+                return argument
             direct_url = self._direct_media_url(argument)
             if direct_url:
                 return direct_url
 
-            for converter in (TenorUrlConverter(), KlipyUrlConverter()):
-                try:
-                    return await converter.convert(ctx, argument)
-                except commands.BadArgument:
-                    pass
+            try:
+                return await TenorUrlConverter().convert(ctx, argument)
+            except commands.BadArgument:
+                pass
 
             if ctx.guild is not None:
                 try:
@@ -751,10 +840,7 @@ class MediaConverter(commands.Converter[str]):
             except discord.HTTPException:
                 replied = None
             if replied:
-                url = self._message_media_url(replied)
-                if url:
-                    return url
-                url = await self._message_content_media_url(ctx, replied)
+                url = await self.message_media(ctx, replied)
                 if url:
                     return url
                 # A replied message without an asset still has a useful
@@ -772,10 +858,7 @@ class MediaConverter(commands.Converter[str]):
                 async for msg in ctx.history(limit=6):
                     if msg.id == ctx.message.id:
                         continue
-                    url = self._message_media_url(msg)
-                    if url:
-                        return url
-                    url = await self._message_content_media_url(ctx, msg)
+                    url = await self.message_media(ctx, msg)
                     if url:
                         return url
             except discord.HTTPException:

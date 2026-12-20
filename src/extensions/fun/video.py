@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import mimetypes
 import secrets
 import tempfile
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote, urljoin, urlsplit
@@ -15,7 +17,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils.converters import MediaConverter
+from utils.converters import MediaConverter, is_gif_page
 from utils.downloads import (
     Downloader,
     is_discord_media_url,
@@ -23,7 +25,10 @@ from utils.downloads import (
     normalize_download_url,
 )
 from utils.errors import DownloadError
+from utils.ffmpeg import FILE_INPUT
 from utils.functions import get_or_fetch_user
+from utils.media_edits import MediaEdit
+from utils.media_sites import is_audio_source
 from utils.network import (
     REDIRECT_STATUSES,
     canonical_media_url,
@@ -32,9 +37,11 @@ from utils.network import (
     validate_public_url,
 )
 from utils.paginator import LayoutPager
+from utils.paths import DOWNLOADS_ROOT
 
 from .library_uploads import resolve_library_filters, video_media_condition
 from .upload_limits import consume_manual_uploads, manual_upload_lock
+from .upload_progress import UploadProgress
 
 if TYPE_CHECKING:
     from core import Fishie
@@ -49,7 +56,6 @@ VIDEO_REVIEW_GUILD_ID = 939497177821110272
 VIDEO_REVIEW_CHANNEL_ID = 1536730398292181042
 VIDEO_REVIEW_MODERATOR_ROLE_ID = 1538971877563703427
 VIDEO_MAX_BYTES = 500 * 1024 * 1024
-VIDEO_RESIZE_THRESHOLD = 15 * 1024 * 1024
 VIDEO_EXTENSIONS = {".avi", ".m4v", ".mov", ".mp4", ".mkv", ".webm"}
 GIF_SIGNATURES = (b"GIF87a", b"GIF89a")
 VIDEO_DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(
@@ -57,7 +63,7 @@ VIDEO_DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(
     connect=15,
     sock_read=60,
 )
-VIDEO_RESIZE_TIMEOUT = 60
+VIDEO_COMPRESSION_TIMEOUT = 120
 VIDEO_LIBRARY_ID_LOCK = 0x564944454F  # "VIDEO"
 
 
@@ -629,7 +635,9 @@ class VideoCommands:
         """
 
         source_url = normalize_download_url(url.strip().strip("<>"))
-        if not is_downloadable_media_page(source_url):
+        if is_gif_page(source_url):
+            raise commands.BadArgument("Use `fish upload` for GIFs instead of `video upload`.")
+        if not (is_downloadable_media_page(source_url) or is_audio_source(source_url)):
             return await self._download_video_url(source_url)
 
         try:
@@ -641,6 +649,7 @@ class VideoCommands:
             ).download_for_processing(
                 max_bytes=VIDEO_MAX_BYTES,
                 timeout=VIDEO_DOWNLOAD_TIMEOUT.total or 300,
+                for_review=True,
             )
         except DownloadError as error:
             raise commands.BadArgument(str(error)) from error
@@ -712,6 +721,9 @@ class VideoCommands:
         ]
         if attachments:
             return attachments, None
+        page = MediaConverter.message_gif_page(replied)
+        if page:
+            return [], page
 
         # A reply can contain a direct URL or a supported post URL in its
         # content.  MediaConverter handles Tenor/Klipy pages and the same
@@ -797,108 +809,74 @@ class VideoCommands:
                 "Could not DM approved video %s to uploader %s", upload_id, user_id
             )
 
-    async def _resize_video_to_scale(
-        self,
-        source: Path,
-        *,
-        gif: bool = False,
-        scale_percent: int = 50,
-    ) -> Path | None:
-        """Encode a scaled copy for uploads just over the review limit."""
-
-        suffix = ".gif" if gif else ".mp4"
-        output: Path | None = None
+    @staticmethod
+    async def _run_video_tool(args: list[str], timeout: int) -> bytes | None:
+        process = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
         try:
-            with tempfile.NamedTemporaryFile(
-                prefix="fishie-video-resized-", suffix=suffix, delete=False
-            ) as handle:
-                output = Path(handle.name)
-
-            scale = max(50, min(90, scale_percent)) / 100
-            scale_filter = (
-                f"scale=trunc(iw*{scale:g}/2)*2:trunc(ih*{scale:g}/2)*2:flags=lanczos"
-            )
-            if suffix == ".gif":
-                arguments = (
-                    "ffmpeg",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-y",
-                    "-i",
-                    str(source),
-                    "-vf",
-                    scale_filter,
-                    "-an",
-                    "-loop",
-                    "0",
-                    str(output),
-                )
-            else:
-                arguments = (
-                    "ffmpeg",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-y",
-                    "-i",
-                    str(source),
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "0:a?",
-                    "-vf",
-                    scale_filter,
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "fast",
-                    "-crf",
-                    "30",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "96k",
-                    "-movflags",
-                    "+faststart",
-                    str(output),
-                )
-
-            process = await asyncio.create_subprocess_exec(
-                *arguments,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            try:
-                _, stderr = await asyncio.wait_for(
-                    process.communicate(), timeout=VIDEO_RESIZE_TIMEOUT
-                )
-            except asyncio.TimeoutError:
+            stdout, _ = await asyncio.wait_for(process.communicate(), timeout)
+        except (TimeoutError, asyncio.CancelledError):
+            with suppress(ProcessLookupError):
                 process.kill()
-                await process.communicate()
-                raise
+            await process.communicate()
+            raise
+        return stdout if process.returncode == 0 else None
 
-            if process.returncode != 0 or output is None:
-                self.bot.logger.warning(
-                    "Could not resize video %s: %s",
-                    source,
-                    stderr.decode("utf-8", errors="replace")[-1_000:],
+    async def _compress_review_video(
+        self, source: Path, output: Path, limit: int
+    ) -> None:
+        """Fit a full-length MP4 to the review server's limit, resizing only on retry."""
+        raw = await self._run_video_tool(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                *FILE_INPUT,
+                "-show_entries",
+                "stream=codec_type,duration:format=duration",
+                "-of",
+                "json",
+                str(source),
+            ],
+            timeout=15,
+        )
+        metadata = json.loads(raw or b"{}")
+        streams = metadata.get("streams", [])
+        video = next((s for s in streams if s.get("codec_type") == "video"), None)
+        if video is None:
+            raise commands.BadArgument("I couldn't read a video stream from that file.")
+        duration = float(
+            metadata.get("format", {}).get("duration") or video.get("duration") or 0
+        )
+        audio = any(s.get("codec_type") == "audio" for s in streams)
+        edit = MediaEdit(limit=limit)
+        for attempt in range(2):
+            # Always encode the original, never the previous lossy output.
+            try:
+                args = edit.arguments(
+                    str(source),
+                    str(output),
+                    "mp4",
+                    duration,
+                    audio,
+                    attempt,
+                    keep_resolution=attempt == 0,
                 )
-                if output is not None:
-                    output.unlink(missing_ok=True)
-                return None
-
-            if output.stat().st_size == 0:
-                output.unlink(missing_ok=True)
-                return None
-            return output
-        except (asyncio.TimeoutError, OSError) as error:
-            self.bot.logger.warning("Could not resize video %s", source, exc_info=error)
-            if output is not None:
-                output.unlink(missing_ok=True)
-            return None
+            except ValueError:
+                break
+            try:
+                result = await self._run_video_tool(args, VIDEO_COMPRESSION_TIMEOUT)
+            except TimeoutError:
+                continue
+            if result is not None and 0 < output.stat().st_size <= limit:
+                return
+        raise commands.BadArgument(
+            f"I couldn't compress that video to the {limit / 1024**2:g} MB upload limit. "
+            "Try a shorter clip."
+        )
 
     async def _delete_review_message(self, message_id: int | None) -> bool:
         """Delete a review message, treating an already-missing message as removed."""
@@ -1584,8 +1562,8 @@ class VideoCommands:
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        async with lock:
-            async with ctx.typing():
+        with ctx.bot.operations.track("uploads"):
+            async with lock, ctx.typing():
                 await self._video_upload_impl(ctx, video, attachment)
 
     async def _video_upload_impl(
@@ -1593,234 +1571,156 @@ class VideoCommands:
         ctx: Context,
         video: str | None = None,
         attachment: discord.Attachment | None = None,
-        *,
-        _allow_message_attachments: bool = True,
-        _enforce_rate_limit: bool = True,
     ) -> None:
-        """Submit a video URL or attachment to the Fishie review channel."""
-        blocked = await self.bot.pool.fetchval(
-            "SELECT 1 FROM video_upload_blocks WHERE user_id = $1", ctx.author.id
+        """Resolve the entire batch before submitting any of its videos."""
+        video_url = (
+            normalize_download_url(video.strip()) if video and video.strip() else None
         )
-        if blocked:
-            await ctx.send(
-                "You are blocked from submitting videos to Fishie.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
+        attachments: list[discord.Attachment] = []
+        seen: set[int] = set()
+        # The slash option can also appear on the invoking message.
+        for item in (attachment, *getattr(ctx.message, "attachments", ())):
+            if isinstance(item, discord.Attachment) and item.id not in seen:
+                seen.add(item.id)
+                attachments.append(item)
 
-        video_url = video.strip() if video else None
-        video_url = normalize_download_url(video_url) if video_url else None
-
-        # A text command can carry several attachments even though an app
-        # command can only expose one attachment option.  Process every
-        # attachment as its own review submission, while de-duplicating the
-        # explicit option when Discord also exposes it on ``ctx.message``.
-        message_attachments: tuple[discord.Attachment, ...] = ()
-        if _allow_message_attachments:
-            message = getattr(ctx, "message", None)
-            message_attachments = tuple(
-                candidate
-                for candidate in getattr(message, "attachments", ())
-                if isinstance(candidate, discord.Attachment)
-            )
-        attachment_candidates: list[discord.Attachment] = []
-        seen_attachment_ids: set[int] = set()
-        for candidate in ((attachment,) if attachment is not None else ()) + (
-            message_attachments
-        ):
-            candidate_id = int(getattr(candidate, "id", 0) or 0)
-            if candidate_id and candidate_id in seen_attachment_ids:
-                continue
-            if candidate_id:
-                seen_attachment_ids.add(candidate_id)
-            attachment_candidates.append(candidate)
-
-        if video_url and attachment_candidates:
+        if video_url and attachments:
             await ctx.send(
                 "Provide either a direct video URL or an attachment, not both.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-
-        if video_url is None and len(attachment_candidates) > 1:
-            if _enforce_rate_limit:
-                retry_after = consume_manual_uploads(ctx, len(attachment_candidates))
-                if retry_after:
-                    await ctx.send(
-                        f"You can upload up to 20 media files per minute. Try again in {retry_after:.0f} seconds.",
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                    return
-            for candidate in attachment_candidates:
-                await self._video_upload_impl(
-                    ctx,
-                    attachment=candidate,
-                    _allow_message_attachments=False,
-                    _enforce_rate_limit=False,
-                )
-            return
-        if video_url is None and attachment_candidates:
-            attachment = attachment_candidates[0]
-        if video_url is None and attachment is None:
-            # Only inspect an explicitly replied-to message.  Unlike the
-            # download and media-effect commands, video upload must not scan
-            # recent channel history for an unrelated source.
+        if not video_url and not attachments:
             replied = await self._reply_message(ctx)
-            if replied is not None and self._is_library_response(replied):
+            if replied is not None and self._is_library_response(replied, "video"):
                 await ctx.send(
                     "no",
                     delete_after=3,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
-            reply_attachments, reply_url = await self._reply_video_sources(ctx, replied)
-            if len(reply_attachments) > 1:
-                if _enforce_rate_limit:
-                    retry_after = consume_manual_uploads(ctx, len(reply_attachments))
-                    if retry_after:
-                        await ctx.send(
-                            f"You can upload up to 20 media files per minute. Try again in {retry_after:.0f} seconds.",
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        )
-                        return
-                for candidate in reply_attachments:
-                    await self._video_upload_impl(
-                        ctx,
-                        attachment=candidate,
-                        _allow_message_attachments=False,
-                        _enforce_rate_limit=False,
-                    )
-                return
-            if reply_attachments:
-                attachment = reply_attachments[0]
-            elif reply_url is not None:
-                video_url = reply_url
-        if video_url is None and attachment is None:
+            attachments, video_url = await self._reply_video_sources(ctx, replied)
+        if not video_url and not attachments:
             await ctx.send(
                 "Provide a direct video URL, reply to a video message, or attach a video file when using this command.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        if _enforce_rate_limit:
-            retry_after = consume_manual_uploads(ctx)
-            if retry_after:
-                await ctx.send(
-                    f"You can upload up to 20 media files per minute. Try again in {retry_after:.0f} seconds.",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
+
+        total = len(attachments) + int(bool(video_url))
+        retry_after = consume_manual_uploads(ctx, total)
+        if retry_after:
+            await ctx.send(
+                f"You can upload up to 20 media files per minute. Try again in {retry_after:.0f} seconds.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        progress = UploadProgress(ctx, total)
+        for candidate in attachments:
+            await progress.submit(
+                "video", self._submit_video(ctx, attachment=candidate)
+            )
+        if video_url:
+            await progress.submit("video", self._submit_video(ctx, video_url=video_url))
+
+    async def _submit_video(
+        self,
+        ctx: Context,
+        *,
+        video_url: str | None = None,
+        attachment: discord.Attachment | None = None,
+    ) -> bool:
+        blocked = await self.bot.pool.fetchval(
+            "SELECT 1 FROM video_upload_blocks WHERE user_id = $1", ctx.author.id
+        )
+        if blocked:
+            raise commands.BadArgument(
+                "You are blocked from submitting videos to Fishie."
+            )
         if attachment is not None and not self._is_video(attachment):
-            await ctx.send(
-                "That attachment is not a supported video file.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
+            raise commands.BadArgument("That attachment is not a supported video file.")
         if attachment is not None and attachment.size > VIDEO_MAX_BYTES:
-            await ctx.send(
-                "Videos must be 500 MB or smaller.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
+            raise commands.BadArgument("Videos must be 500 MB or smaller.")
 
         target = await self._video_review_channel()
         if target is None:
-            await ctx.send(
-                "The Fishie video review channel is unavailable right now.",
-                allowed_mentions=discord.AllowedMentions.none(),
+            raise commands.BadArgument(
+                "The Fishie video review channel is unavailable right now."
             )
-            return
-        review_limit = int(getattr(target.guild, "filesize_limit", 0) or 0)
-        temporary_path: Path | None = None
-        resized_path: Path | None = None
-        upload_path: Path | None = None
-        if video_url is not None:
+        with ExitStack() as files:
             try:
-                (
-                    temporary_path,
-                    filename,
-                    video_size,
-                    source_url,
-                ) = await self._download_video_source(ctx, video_url)
-            except commands.BadArgument as error:
-                await ctx.send(
-                    str(error), allowed_mentions=discord.AllowedMentions.none()
+                review_file = await self._prepare_video_for_review(
+                    ctx, video_url, attachment, target.guild.filesize_limit, files
                 )
-                return
-            filename = _random_video_filename(filename)
+            except (OSError, ValueError, discord.HTTPException) as error:
+                raise commands.BadArgument(
+                    "I couldn't prepare that video for review. Try a shorter clip or a different file."
+                ) from error
+            files.callback(review_file.close)
+            await self._send_video_for_review(ctx, target, review_file)
+        return True
+
+    async def _prepare_video_for_review(
+        self,
+        ctx: Context,
+        video_url: str | None,
+        attachment: discord.Attachment | None,
+        limit: int,
+        files: ExitStack,
+    ) -> discord.File:
+        source: Path | None = None
+        if video_url is not None:
+            source, name, size, source_url = await self._download_video_source(
+                ctx, video_url
+            )
+            files.callback(source.unlink, missing_ok=True)
         else:
             assert attachment is not None
-            filename = _random_video_filename(attachment.filename)
-            video_size = attachment.size
-            source_url = attachment.url
-        upload_path = temporary_path
+            name, size, source_url = (
+                attachment.filename,
+                attachment.size,
+                attachment.url,
+            )
+            # Unified uploads may already have downloaded the file to classify it.
+            source = getattr(attachment, "path", None)
 
         if await self._approved_source_exists(source_url):
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
-            await ctx.send(
-                "That video is already in the Fishie video library.",
-                allowed_mentions=discord.AllowedMentions.none(),
+            raise commands.BadArgument(
+                "That video is already in the Fishie video library."
             )
-            return
 
-        if review_limit and video_size > review_limit:
-            if video_size < VIDEO_RESIZE_THRESHOLD:
-                if upload_path is None:
-                    assert attachment is not None
-                    suffix = Path(attachment.filename).suffix or ".upload"
-                    with tempfile.NamedTemporaryFile(
-                        prefix="fishie-video-attachment-",
-                        suffix=suffix,
-                        delete=False,
-                    ) as handle:
-                        temporary_path = Path(handle.name)
-                    try:
-                        await attachment.save(temporary_path)
-                        video_size = temporary_path.stat().st_size
-                        upload_path = temporary_path
-                    except (discord.HTTPException, OSError):
-                        temporary_path.unlink(missing_ok=True)
-                        temporary_path = None
-
-                if upload_path is not None:
-                    is_gif = Path(filename).suffix.casefold() == ".gif"
-                    for scale_percent in (90, 80, 70, 60, 50):
-                        candidate = await self._resize_video_to_scale(
-                            upload_path,
-                            gif=is_gif,
-                            scale_percent=scale_percent,
+        if size > limit:
+            async with self.bot.media_semaphore:
+                if source is None:
+                    # Stream large Discord attachments rather than buffering up to 500 MB.
+                    source, _, size, _ = await self._download_video_url(source_url)
+                    files.callback(source.unlink, missing_ok=True)
+                if size > limit:
+                    DOWNLOADS_ROOT.mkdir(parents=True, exist_ok=True)
+                    directory = files.enter_context(
+                        tempfile.TemporaryDirectory(
+                            prefix=".job-review-", dir=DOWNLOADS_ROOT
                         )
-                        if candidate is None:
-                            continue
-                        try:
-                            candidate_size = candidate.stat().st_size
-                        except OSError:
-                            candidate.unlink(missing_ok=True)
-                            continue
-                        if candidate_size <= review_limit:
-                            resized_path = candidate
-                            upload_path = candidate
-                            video_size = candidate_size
-                            filename = _random_video_filename(
-                                "resized.gif" if is_gif else "resized.mp4"
-                            )
-                            break
-                        candidate.unlink(missing_ok=True)
+                    )
+                    output = Path(directory) / "review.mp4"
+                    await self._compress_review_video(source, output, limit)
+                    source = output
+                    name = output.name
 
-            if upload_path is None or video_size > review_limit:
-                limit_mb = review_limit / (1024 * 1024)
-                if resized_path is not None:
-                    resized_path.unlink(missing_ok=True)
-                    resized_path = None
-                if temporary_path is not None:
-                    temporary_path.unlink(missing_ok=True)
-                    temporary_path = None
-                await ctx.send(
-                    f"That video is too large ({limit_mb:g} MB upload limit).",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
+        filename = _random_video_filename(name)
+        if source is not None:
+            return discord.File(source, filename=filename)
+        assert attachment is not None
+        file = await attachment.to_file(use_cached=False, spoiler=False)
+        file.filename = filename
+        return file
 
+    async def _send_video_for_review(
+        self,
+        ctx: Context,
+        target: discord.TextChannel,
+        review_file: discord.File,
+    ) -> None:
         source_guild = ctx.guild
         source_text = (
             f"{_safe_text(source_guild.name)} (`{source_guild.id}`)"
@@ -1828,13 +1728,12 @@ class VideoCommands:
             else "Direct message"
         )
         approved, denied = await self._video_counts(ctx.author.id)
-        review_file: discord.File | None = None
         try:
             row = await self.bot.pool.fetchrow(
                 "INSERT INTO video_uploads "
                 "(source_url, filename, uploader_id, source_guild_id, source_channel_id) "
                 "VALUES (NULL, $1, $2, $3, $4) RETURNING id",
-                filename,
+                review_file.filename,
                 ctx.author.id,
                 source_guild.id if source_guild is not None else None,
                 getattr(ctx.channel, "id", None),
@@ -1859,11 +1758,6 @@ class VideoCommands:
                 color=self.bot.embedcolor,
             )
             embed.set_footer(text="Pending review")
-            if upload_path is not None:
-                review_file = discord.File(upload_path, filename=filename)
-            else:
-                assert attachment is not None
-                review_file = await attachment.to_file(use_cached=False, spoiler=False)
             review_message = await target.send(
                 embed=embed,
                 file=review_file,
@@ -1890,18 +1784,6 @@ class VideoCommands:
                     "DELETE FROM video_uploads WHERE id = $1", upload_id
                 )
             raise
-        finally:
-            if review_file is not None:
-                review_file.close()
-            if resized_path is not None:
-                resized_path.unlink(missing_ok=True)
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
-
-        await ctx.send(
-            "Your video was sent for review. I will notify you by DM when it is approved or denied.",
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
 
     @video.command(name="delete")
     @app_commands.describe(

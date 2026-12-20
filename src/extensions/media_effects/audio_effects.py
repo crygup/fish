@@ -112,14 +112,3 @@ def audio_effect_data(effect_id: int) -> bytes:
 
     effect = find_audio_effect(str(effect_id), allow_random=False)
     return effect.path.read_bytes()
-
-
-def audio_effect_choices(query: str, *, limit: int = 25) -> list[AudioEffect]:
-    normalized = _normalized_lookup(query)
-    catalog = audio_effect_catalog()
-    if not normalized:
-        return list(catalog[:limit])
-    ranked = [
-        effect for effect in catalog if normalized in _normalized_lookup(effect.label)
-    ]
-    return ranked[:limit]

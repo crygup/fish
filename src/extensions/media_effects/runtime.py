@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextvars import copy_context
 from functools import partial, wraps
 from typing import ParamSpec, TypeVar
 
@@ -23,7 +24,8 @@ def cancellable_to_thread(func: Callable[P, T]) -> Callable[P, Awaitable[T]]:
     @wraps(func)
     async def wrapped(*args: P.args, **kwargs: P.kwargs) -> T:
         loop = asyncio.get_running_loop()
-        worker = loop.run_in_executor(None, partial(func, *args, **kwargs))
+        # Preserve the command's pinned implementation while rendering off-loop.
+        worker = loop.run_in_executor(None, copy_context().run, partial(func, *args, **kwargs))
         cancelled: asyncio.CancelledError | None = None
         while True:
             try:

@@ -20,8 +20,8 @@ from utils.anilist import (
     anilist_notification_schedule,
     anilist_temporarily_unavailable,
 )
-from utils.downloads import is_discord_media_url
 from utils.credentials import decrypt_credential
+from utils.downloads import is_discord_media_url
 from utils.paths import DOWNLOADS_ROOT
 
 
@@ -1338,9 +1338,14 @@ class Tasks(Cog):
 
     async def cleanup_status_history(self) -> int:
         result = await self.bot.pool.execute("""
-            DELETE FROM user_status_history
-            WHERE ended_at IS NOT NULL
-              AND ended_at < now() - interval '32 days'
+            -- Keep the most recent occurrence of each status, even after 32 days.
+            DELETE FROM user_status_history h
+            WHERE h.ended_at < now() - interval '32 days'
+              AND EXISTS (
+                  SELECT 1 FROM user_status_intervals n
+                  WHERE n.user_id=h.user_id AND n.guild_id=h.guild_id AND n.status=h.status
+                    AND (n.started_at, n.id) > (h.started_at, h.id)
+              )
             """)
         try:
             return int(result.rsplit(" ", 1)[-1])

@@ -70,7 +70,9 @@ def is_public_address(address: str) -> bool:
     # documentation ranges, and IPv6 unique-local addresses must not be
     # reachable by a URL fetcher either.  ``is_global`` is the standard
     # library's complete routability check for those special ranges.
-    return ip.is_global
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast
 
 
 def public_socket(address_info: tuple) -> socket.socket:

@@ -13,6 +13,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Literal, Sequence, cast
 
+import cv2
 import numpy as np
 from PIL import (
     Image,
@@ -40,12 +41,18 @@ from .fonts import load_effect_font
 from .runtime import cancellable_to_thread as to_thread
 from .subprocesses import probe_media_json, run_media_command
 
+try:
+    import fish_native
+except ModuleNotFoundError:  # Source checkouts without a native build.
+    fish_native = None
+
 MAX_FRAME_PIXELS = 25_000_000
 MAX_TOTAL_PIXELS = 150_000_000
 MAX_ANIMATION_FRAMES = 300
 MAX_MEDIA_DURATION = 10 * 60.0
 MAX_MEDIA_DURATION_MINUTES = int(MAX_MEDIA_DURATION // 60)
 MAX_MEDIA_DIMENSION = 4096
+GIF_TARGET_BYTES = 8 * 1024**2
 FFMPEG_TIMEOUT = 60
 INVALID_H264_COLOR_VALUES = frozenset({"reserved", "unknown", "unspecified"})
 MAGIK_WORKING_SIZE = 320
@@ -132,6 +139,7 @@ class MediaProbe:
     format_names: frozenset[str]
     video_codecs: tuple[str, ...] = ()
     video_pixel_formats: tuple[str, ...] = ()
+    video_frames: int = 0
 
     @property
     def has_video(self) -> bool:
@@ -153,9 +161,15 @@ class MediaProbe:
         )
 
 
-def _run(command: list[str], *, timeout: int = FFMPEG_TIMEOUT) -> None:
+def _run(
+    command: list[str],
+    *,
+    timeout: int = FFMPEG_TIMEOUT,
+    input_data: bytes | None = None,
+) -> None:
     run_media_command(
         command,
+        input_data=input_data,
         timeout=timeout,
         timeout_message=(
             f"That effect took longer than {timeout} seconds. "
@@ -170,7 +184,7 @@ def _probe_path(path: str) -> MediaProbe:
         payload = probe_media_json(
             path,
             show_entries=(
-                "stream=codec_type,codec_name,pix_fmt,width,height:"
+                "stream=codec_type,codec_name,pix_fmt,width,height,nb_frames:"
                 "format=duration,format_name"
             ),
         )
@@ -183,6 +197,7 @@ def _probe_path(path: str) -> MediaProbe:
     width = max((int(item.get("width") or 0) for item in video_streams), default=0)
     height = max((int(item.get("height") or 0) for item in video_streams), default=0)
     format_info = payload.get("format") or {}
+    frame_count = str(video_streams[0].get("nb_frames", "")) if video_streams else ""
     try:
         duration = float(format_info.get("duration") or 0)
     except (TypeError, ValueError):
@@ -205,6 +220,7 @@ def _probe_path(path: str) -> MediaProbe:
         video_pixel_formats=tuple(
             str(item.get("pix_fmt") or "").casefold() for item in video_streams
         ),
+        video_frames=int(frame_count) if frame_count.isdecimal() else 0,
     )
     if not probe.has_video and not probe.has_audio:
         raise ValueError("That file does not contain video or audio.")
@@ -306,6 +322,10 @@ def _recover_edge_transparency(frame: Image.Image) -> Image.Image:
     if frame.getchannel("A").getextrema() != (255, 255):
         return frame
 
+    if fish_native is not None and hasattr(fish_native, "clear_corners"):
+        pixels = fish_native.clear_corners(frame.tobytes(), *frame.size)
+        return Image.frombytes("RGBA", frame.size, pixels)
+
     recovered = frame.copy()
     corners = (
         (0, 0),
@@ -326,6 +346,18 @@ def _recover_edge_transparency(frame: Image.Image) -> Image.Image:
     return recovered
 
 
+def _validated_frame_count(opened: Image.Image) -> int:
+    if opened.width * opened.height > MAX_FRAME_PIXELS:
+        raise ValueError("Images are limited to 25 million pixels per frame.")
+
+    frame_count = int(getattr(opened, "n_frames", 1))
+    if frame_count > MAX_ANIMATION_FRAMES:
+        raise ValueError("Animated images are limited to 300 frames.")
+    if opened.width * opened.height * frame_count > MAX_TOTAL_PIXELS:
+        raise ValueError("That animated image has too many decoded pixels.")
+    return frame_count
+
+
 def _load_image_frames(
     data: bytes,
     *,
@@ -336,15 +368,7 @@ def _load_image_frames(
     except UnidentifiedImageError as error:
         raise NotPillowMedia("That file is not an image or GIF.") from error
 
-    if opened.width * opened.height > MAX_FRAME_PIXELS:
-        raise ValueError("Images are limited to 25 million pixels per frame.")
-
-    frame_count = int(getattr(opened, "n_frames", 1))
-    if frame_count > MAX_ANIMATION_FRAMES:
-        raise ValueError("Animated images are limited to 300 frames.")
-    if opened.width * opened.height * frame_count > MAX_TOTAL_PIXELS:
-        raise ValueError("That animated image has too many decoded pixels.")
-
+    frame_count = _validated_frame_count(opened)
     recover_declared_transparency = (
         preserve_transparency
         and opened.format == "GIF"
@@ -370,6 +394,7 @@ def _save_frames(
     jpeg_quality: int | None = None,
     per_frame_palette: bool = False,
     preserve_transparency: bool = True,
+    optimize_deltas: bool = False,
 ) -> EffectResult:
     if not frames:
         raise ValueError("The effect did not produce any frames.")
@@ -381,37 +406,70 @@ def _save_frames(
         # This keeps the requested timing and avoids stale palette artifacts.
         with tempfile.TemporaryDirectory(prefix="fishie-gif-") as temp:
             temp_path = Path(temp)
-            manifest = ["ffconcat version 1.0"]
-            for index, (frame, frame_duration) in enumerate(zip(frames, durations)):
-                frame_name = f"{index:04d}.png"
-                frame_to_save = frame.convert(
-                    "RGBA" if preserve_transparency else "RGB"
-                )
-                frame_to_save.save(temp_path / frame_name, "PNG")
+            width, height = frames[0].size
+            mode = "RGBA" if preserve_transparency else "RGB"
+            raw: bytes | None = None
+            # Send regular, bounded animations straight to FFmpeg. Use the
+            # original timestamp manifest for uneven delays or large jobs.
+            if (
+                len(frames) == len(durations)
+                and len(set(durations)) == 1
+                and durations[0] >= 10
+                and durations[0] % 10 == 0
+                and all(frame.size == frames[0].size for frame in frames)
+                and width * height * (len(frames) + 1) * len(mode) <= 32 * 1024**2
+            ):
+                buffer = BytesIO()
+                # The manifest repeats the last frame. Palette generation
+                # sees it even though the encoder stops at the real count.
+                for frame in (*frames, frames[-1]):
+                    buffer.write(
+                        (frame if frame.mode == mode else frame.convert(mode)).tobytes()
+                    )
+                raw = buffer.getvalue()
+                input_args = [
+                    "-f",
+                    "rawvideo",
+                    "-pixel_format",
+                    "rgba" if preserve_transparency else "rgb24",
+                    "-video_size",
+                    f"{width}x{height}",
+                    "-framerate",
+                    f"1000/{durations[0]}",
+                    "-i",
+                    "pipe:0",
+                ]
+            else:
+                manifest = ["ffconcat version 1.0"]
+                for index, (frame, frame_duration) in enumerate(zip(frames, durations)):
+                    frame_name = f"{index:04d}.png"
+                    frame_to_save = frame.convert(
+                        "RGBA" if preserve_transparency else "RGB"
+                    )
+                    frame_to_save.save(temp_path / frame_name, "PNG", compress_level=1)
+                    manifest.extend(
+                        (
+                            f"file '{frame_name}'",
+                            "option framerate 100",
+                            f"duration {frame_duration / 1_000:.6f}",
+                        )
+                    )
+                # The concat demuxer applies the final duration only when the last
+                # file is repeated. Limit output to the real frame count so the
+                # repeated frame is not encoded.
                 manifest.extend(
                     (
-                        f"file '{frame_name}'",
+                        f"file '{len(frames) - 1:04d}.png'",
                         "option framerate 100",
-                        f"duration {frame_duration / 1_000:.6f}",
                     )
                 )
-            # The concat demuxer applies the final duration only when the last
-            # file is repeated. Limit output to the real frame count so the
-            # repeated frame is not encoded.
-            manifest.extend(
-                (
-                    f"file '{len(frames) - 1:04d}.png'",
-                    "option framerate 100",
-                )
-            )
-            manifest_path = temp_path / "frames.ffconcat"
-            manifest_path.write_text("\n".join(manifest) + "\n")
+                manifest_path = temp_path / "frames.ffconcat"
+                manifest_path.write_text("\n".join(manifest) + "\n")
+                input_args = ["-f", "concat", "-safe", "0", "-i", str(manifest_path)]
             gif_path = temp_path / "output.gif"
             if preserve_transparency:
                 palette_options = (
-                    "reserve_transparent=1:"
-                    "transparency_color=ffffff:"
-                    "stats_mode=single"
+                    "reserve_transparent=1:transparency_color=ffffff:stats_mode=single"
                     if per_frame_palette
                     else "reserve_transparent=1:transparency_color=ffffff"
                 )
@@ -455,17 +513,12 @@ def _save_frames(
                     "-v",
                     "error",
                     "-y",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                    str(manifest_path),
+                    *input_args,
                     *render_options,
                     "-frames:v",
                     str(len(frames)),
                     "-gifflags",
-                    "-offsetting-transdiff",
+                    "+offsetting+transdiff" if optimize_deltas else "-offsetting-transdiff",
                     "-fps_mode",
                     "vfr",
                     "-final_delay",
@@ -473,7 +526,8 @@ def _save_frames(
                     "-loop",
                     "0",
                     str(gif_path),
-                ]
+                ],
+                input_data=raw,
             )
             output.write(gif_path.read_bytes())
         return EffectResult(output.getvalue(), f"{filename}.gif")
@@ -559,7 +613,13 @@ def _blur(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
     if not 0.1 <= radius <= 50:
         raise ValueError("Blur radius must be between 0.1 and 50.")
     blur_type = str(options.get("blur_type", "gaussian")).casefold()
-    if blur_type in {"gaussian", "gauss"}:
+    if blur_type in {"pixel", "pixelate"}:
+        block = max(2, round(radius * 2))
+        blurred = frame.resize(
+            (max(1, frame.width // block), max(1, frame.height // block)),
+            Image.Resampling.BOX,
+        ).resize(frame.size, Image.Resampling.NEAREST)
+    elif blur_type in {"gaussian", "gauss"}:
         blurred = frame.filter(ImageFilter.GaussianBlur(radius))
     elif blur_type in {"box", "square"}:
         blurred = frame.filter(ImageFilter.BoxBlur(radius))
@@ -579,21 +639,20 @@ def _blur(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
             )
         )
     else:
-        raise ValueError("Blur type must be gaussian, box, or motion.")
+        raise ValueError("Blur type must be gaussian, box, motion or pixel.")
 
     position = str(options.get("position", "")).strip()
-    if not position:
+    if not position and not options.get("size"):
         return blurred
     shape = str(options.get("shape", "square")).casefold().strip()
     if shape not in {"square", "rectangle", "circle", "triangle"}:
         raise ValueError("Blur shape must be square, circle, or triangle.")
-    center_x, center_y = _blur_position(position, frame.width, frame.height)
-    region_size = max(16, min(frame.width, frame.height) // 3)
-    left = max(0, min(frame.width - region_size, center_x - region_size // 2))
-    top = max(0, min(frame.height - region_size, center_y - region_size // 2))
+    left, top, w, h = _blur_region(
+        position, str(options.get("size", "")), frame.width, frame.height
+    )
     mask = Image.new("L", frame.size, 0)
     draw = ImageDraw.Draw(mask)
-    box = (left, top, left + region_size - 1, top + region_size - 1)
+    box = (left, top, left + w - 1, top + h - 1)
     if shape in {"square", "rectangle"}:
         draw.rectangle(box, fill=255)
     elif shape == "circle":
@@ -601,15 +660,30 @@ def _blur(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
     else:
         draw.polygon(
             (
-                (left + region_size // 2, top),
-                (left + region_size - 1, top + region_size - 1),
-                (left, top + region_size - 1),
+                (left + w // 2, top),
+                (left + w - 1, top + h - 1),
+                (left, top + h - 1),
             ),
             fill=255,
         )
     result = frame.copy()
     result.paste(blurred, (0, 0), mask)
     return result
+
+
+def _blur_region(
+    position: str, size: str, width: int, height: int
+) -> tuple[int, int, int, int]:
+    default = max(16, min(width, height) // 3)
+    w, h = _resize_dimensions(size) or (default, default)
+    w, h = min(w, width), min(h, height)
+    cx, cy = _blur_position(position or "center", width, height)
+    return (
+        max(0, min(width - w, cx - w // 2)),
+        max(0, min(height - h, cy - h // 2)),
+        w,
+        h,
+    )
 
 
 def _blur_position(value: str, width: int, height: int) -> tuple[int, int]:
@@ -635,6 +709,8 @@ def _blur_position(value: str, width: int, height: int) -> tuple[int, int]:
         y = float(parts[1].strip())
     except ValueError as error:
         raise ValueError("Blur position must be x,y coordinates.") from error
+    if not math.isfinite(x) or not math.isfinite(y):
+        raise ValueError("Blur coordinates must be finite.")
     if 0 <= x <= 1 and 0 <= y <= 1:
         x *= width
         y *= height
@@ -679,10 +755,7 @@ def _deepfry(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
     image = ImageEnhance.Color(image).enhance(1 + 2.2 * intensity)
     image = ImageEnhance.Contrast(image).enhance(1 + 1.1 * intensity)
     image = ImageEnhance.Sharpness(image).enhance(1 + 4 * intensity)
-    array = np.asarray(image, dtype=np.int16)
-    rng = np.random.default_rng(0)
-    noise = rng.normal(0, 5 * intensity, array.shape[:2])[:, :, None]
-    array = np.clip(array + noise, 0, 255).astype(np.uint8)
+    array = _noisy_pixels(image, 5 * intensity, monochrome=True)
     result = Image.fromarray(array, "RGB").convert("RGBA")
     result.putalpha(alpha)
     return result
@@ -708,6 +781,19 @@ def _tint(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
     return _preserve_alpha(frame, tinted)
 
 
+def _sample_nearest(source: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Keep NumPy's rounding while gathering contiguous RGBA pixels in OpenCV."""
+    height, width = source.shape[:2]
+    np.clip(np.rint(x, out=x), 0, width - 1, out=x)
+    np.clip(np.rint(y, out=y), 0, height - 1, out=y)
+    if max(height, width) >= 32767:  # OpenCV's signed 16-bit coordinate limit
+        return source[y.astype(np.int32), x.astype(np.int32)]
+    coords = np.empty((height, width, 2), dtype=np.int16)
+    coords[:, :, 0] = x
+    coords[:, :, 1] = y
+    return cv2.remap(source, coords, np.empty(0, np.uint16), cv2.INTER_NEAREST)
+
+
 def _radial_warp(
     frame: Image.Image,
     strength: float,
@@ -718,7 +804,7 @@ def _radial_warp(
         raise ValueError("Strength must be between 0 and 1.")
     source = np.asarray(frame.convert("RGBA"))
     height, width = source.shape[:2]
-    y, x = np.indices((height, width), dtype=np.float32)
+    y, x = np.indices((height, width), dtype=np.float32, sparse=True)
     center_x = (width - 1) / 2
     center_y = (height - 1) / 2
     dx = (x - center_x) / max(1.0, width / 2)
@@ -739,9 +825,7 @@ def _radial_warp(
     inside = (
         (source_x >= 0) & (source_x < width) & (source_y >= 0) & (source_y < height)
     )
-    source_x = np.clip(np.rint(source_x), 0, width - 1).astype(np.int32)
-    source_y = np.clip(np.rint(source_y), 0, height - 1).astype(np.int32)
-    result = source[source_y, source_x].copy()
+    result = _sample_nearest(source, source_x, source_y)
     result[~inside] = (0, 0, 0, 0)
     return Image.fromarray(result, "RGBA")
 
@@ -786,8 +870,16 @@ def _legoify(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
     height = max(1, math.ceil(frame.height / size))
     blocks = frame.resize((width, height), Image.Resampling.BOX).convert("RGBA")
     result = blocks.resize(frame.size, Image.Resampling.NEAREST)
-    draw = ImageDraw.Draw(result, "RGBA")
     radius = max(1, size // 4)
+    if fish_native is not None and hasattr(fish_native, "lego_studs"):
+        diameter = 2 * radius + 1
+        mask = Image.new("L", (diameter, diameter))
+        ImageDraw.Draw(mask).ellipse((0, 0, 2 * radius, 2 * radius), fill=255)
+        pixels = fish_native.lego_studs(
+            result.tobytes(), *result.size, size, mask.tobytes()
+        )
+        return Image.frombytes("RGBA", result.size, pixels)
+    draw = ImageDraw.Draw(result, "RGBA")
     for y in range(size // 2, frame.height, size):
         for x in range(size // 2, frame.width, size):
             color = cast(
@@ -838,7 +930,7 @@ def _vignette(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
         raise ValueError("Vignette amount must be between 0 and 1.")
     array = np.asarray(frame.convert("RGBA"), dtype=np.float32)
     height, width = array.shape[:2]
-    y, x = np.indices((height, width), dtype=np.float32)
+    y, x = np.indices((height, width), dtype=np.float32, sparse=True)
     distance = np.sqrt(
         ((x - (width - 1) / 2) / max(1, width / 2)) ** 2
         + ((y - (height - 1) / 2) / max(1, height / 2)) ** 2
@@ -926,18 +1018,27 @@ def _distort(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
     )
 
 
+def _noisy_pixels(frame: Image.Image, amount: float, *, monochrome: bool) -> np.ndarray:
+    # Keep the original seeded sequence without allocating full-frame float64
+    # arrays. Work in contiguous blocks, leaving alpha untouched.
+    array = np.array(frame)
+    pixels = array.reshape(-1, array.shape[-1])
+    rng = np.random.default_rng(0)
+    for start in range(0, len(pixels), 65536):
+        rgb = pixels[start : start + 65536, :3]
+        noise = rng.normal(0, amount, (len(rgb), 1 if monochrome else 3))
+        mixed = np.add(rgb, noise, out=None if monochrome else noise)
+        rgb[:] = np.clip(mixed, 0, 255, out=mixed)
+    return array
+
+
 def _noise(
     frame: Image.Image, options: dict[str, Any], *, monochrome: bool
 ) -> Image.Image:
     amount = float(options.get("amount", 20))
     if not 0 <= amount <= 100:
         raise ValueError("Noise amount must be between 0 and 100.")
-    array = np.asarray(frame.convert("RGBA"), dtype=np.int16)
-    rng = np.random.default_rng(0)
-    shape = (*array.shape[:2], 1 if monochrome else 3)
-    generated = rng.normal(0, amount, shape)
-    array[:, :, :3] = np.clip(array[:, :, :3] + generated, 0, 255)
-    return Image.fromarray(array.astype(np.uint8), "RGBA")
+    return Image.fromarray(_noisy_pixels(frame, amount, monochrome=monochrome), "RGBA")
 
 
 def _grain(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
@@ -950,15 +1051,18 @@ def _color_noise(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
 
 def _average_colors_data(
     frame: Image.Image,
+    count: int = 6,
 ) -> tuple[Image.Image, list[AverageColor]]:
     """Build a compact palette image and its dominant-color measurements."""
+    if not 1 <= count <= 12:
+        raise ValueError("Choose between 1 and 12 colors.")
     source = frame.convert("RGBA")
     # Quantizing a small copy is substantially faster for large uploads and
     # keeps the palette representative without changing the source media.
     sample = ImageOps.contain(source, (256, 256), Image.Resampling.BILINEAR)
     background = Image.new("RGB", sample.size, "white")
     background.paste(sample.convert("RGB"), mask=sample.getchannel("A"))
-    quantized = background.quantize(colors=6, method=Image.Quantize.MEDIANCUT)
+    quantized = background.quantize(colors=count, method=Image.Quantize.MEDIANCUT)
     palette = [int(value) for value in (quantized.getpalette() or [])]
     counts = cast(
         list[tuple[int, int]],
@@ -985,26 +1089,30 @@ def _average_colors_data(
         )
     if not colors:
         colors = [AverageColor((255, 255, 255), 100.0)]
-    colors = colors[:6]
 
-    width = max(320, min(960, source.width))
-    swatch_height = max(64, min(120, width // 6))
-    output = Image.new("RGBA", (width, swatch_height * len(colors)), "white")
+    # Balance the rows and let a short last row fill the entire width.
+    rows = math.ceil(len(colors) / 4) if len(colors) != 4 else 2
+    columns = math.ceil(len(colors) / rows)
+    width, swatch_height = 360, 48
+    output = Image.new("RGBA", (width, swatch_height * rows))
     draw = ImageDraw.Draw(output)
-    font_size = max(18, min(36, swatch_height // 3))
+    font = text_font("#FFFFFF", 14 if columns == 4 else 16)
     for index, item in enumerate(colors):
         color = item.rgb
-        top = index * swatch_height
-        draw.rectangle((0, top, width, top + swatch_height), fill=(*color, 255))
+        row, column = divmod(index, columns)
+        count_in_row = min(columns, len(colors) - row * columns)
+        left = column * width // count_in_row
+        right = (column + 1) * width // count_in_row
+        top = row * swatch_height
+        draw.rectangle((left, top, right - 1, top + swatch_height - 1), fill=color)
         luminance = (color[0] * 299 + color[1] * 587 + color[2] * 114) / 1000
-        fill = "black" if luminance > 150 else "white"
+        fill = "black" if luminance > 125 else "white"
         label = "#%02X%02X%02X" % color
-        font = text_font(label, font_size)
         box = draw.textbbox((0, 0), label, font=font)
         draw.text(
             (
-                (width - (box[2] - box[0])) // 2,
-                top + (swatch_height - (box[3] - box[1])) // 2,
+                (left + right - box[2] - box[0]) // 2,
+                top + (swatch_height - box[3] - box[1]) // 2,
             ),
             label,
             font=font,
@@ -1021,25 +1129,16 @@ def _average_colors_image(frame: Image.Image) -> Image.Image:
 
 def render_average_colors_sync(
     data: bytes,
+    count: int = 6,
 ) -> tuple[EffectResult, list[AverageColor]]:
-    """Extract dominant colors from one still image and render its palette."""
+    """Only decode the first frame, even when the source is animated."""
     try:
         with Image.open(BytesIO(data)) as opened:
-            if str(opened.format).upper() == "GIF":
-                raise ValueError(
-                    "Average colors only supports still images, not GIFs or videos."
-                )
+            if opened.width * opened.height > 25_000_000:
+                raise ValueError("That image is too large.")
+            palette, colors = _average_colors_data(opened, count)
     except UnidentifiedImageError as error:
-        raise NotPillowMedia(
-            "Average colors only supports still images, not GIFs or videos."
-        ) from error
-
-    frames, _, animated = _load_image_frames(data)
-    if animated:
-        raise ValueError(
-            "Average colors only supports still images, not GIFs or videos."
-        )
-    palette, colors = _average_colors_data(frames[0])
+        raise NotPillowMedia("Provide an image or GIF for average colors.") from error
     output = _save_frames([palette], [1000], filename="averagecolors")
     return output, colors
 
@@ -1200,53 +1299,39 @@ def _remove_vertical_path(array: np.ndarray, seam: np.ndarray) -> np.ndarray:
     return array[keep].reshape((height, width - 1, *array.shape[2:]))
 
 
-def _remove_vertical_seam(array: np.ndarray) -> np.ndarray:
-    if array.shape[1] <= 2:
-        return array
-    return _remove_vertical_path(array, _find_vertical_seam(array))
-
-
 def _carve_to(array: np.ndarray, width: int, height: int) -> np.ndarray:
-    while array.shape[1] > width:
-        array = _remove_vertical_seam(array)
-    if array.shape[0] > height:
-        array = np.transpose(array, (1, 0, 2))
-        while array.shape[1] > height:
-            array = _remove_vertical_seam(array)
-        array = np.transpose(array, (1, 0, 2))
-    return array
+    indices = _carve_coordinate_map(array, width, height)
+    return array.reshape(-1, 4)[indices]
 
 
 def _carve_coordinate_map(
     reference: np.ndarray,
     width: int,
     height: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build one content-aware coordinate map that can be reused across GIF frames."""
+) -> np.ndarray:
+    """Map each output pixel to a source pixel, once for the whole animation."""
+    h, w = reference.shape[:2]
+    width = min(w, max(2, width))
+    height = min(h, max(2, height))
+    if fish_native is not None and max(w, h) <= 512:
+        indices = fish_native.carve_map(reference.tobytes(), w, h, width, height)
+        return np.frombuffer(indices, dtype="<u4").reshape(height, width)
+
     current = reference
-    coordinates = cast(
-        np.ndarray[Any, np.dtype[np.int32]],
-        np.indices(reference.shape[:2], dtype=np.int32),
-    )
-    source_y = coordinates[0]
-    source_x = coordinates[1]
+    source = np.arange(h * w, dtype=np.uint32).reshape(h, w)
     while current.shape[1] > width:
         seam = _find_vertical_seam(current)
         current = _remove_vertical_path(current, seam)
-        source_x = _remove_vertical_path(source_x, seam)
-        source_y = _remove_vertical_path(source_y, seam)
+        source = _remove_vertical_path(source, seam)
     if current.shape[0] > height:
         current = np.transpose(current, (1, 0, 2))
-        source_x = source_x.T
-        source_y = source_y.T
+        source = source.T
         while current.shape[1] > height:
             seam = _find_vertical_seam(current)
             current = _remove_vertical_path(current, seam)
-            source_x = _remove_vertical_path(source_x, seam)
-            source_y = _remove_vertical_path(source_y, seam)
-        source_x = source_x.T
-        source_y = source_y.T
-    return source_x, source_y
+            source = _remove_vertical_path(source, seam)
+        source = source.T
+    return source
 
 
 def _magik_working_frame(
@@ -1272,7 +1357,7 @@ def _liquid_rescale(
 ) -> Image.Image:
     ratio = _magik_ratio(strength)
     working, original_size = _magik_working_frame(frame, working_size)
-    array = np.asarray(working).copy()
+    array = np.asarray(working)
     target_width = max(2, round(array.shape[1] * ratio))
     target_height = max(2, round(array.shape[0] * ratio))
     carved = _carve_to(array, target_width, target_height)
@@ -1295,10 +1380,10 @@ def _liquid_rescale_frames(
 
     ratio = _magik_ratio(strength)
     prepared = [_magik_working_frame(frame, working_size) for frame in frames]
-    reference = np.asarray(prepared[0][0]).copy()
+    reference = np.asarray(prepared[0][0])
     target_width = max(2, round(reference.shape[1] * ratio))
     target_height = max(2, round(reference.shape[0] * ratio))
-    source_x, source_y = _carve_coordinate_map(
+    indices = _carve_coordinate_map(
         reference,
         target_width,
         target_height,
@@ -1307,7 +1392,7 @@ def _liquid_rescale_frames(
     output: list[Image.Image] = []
     for working, original_size in prepared:
         array = np.asarray(working)
-        carved = array[source_y, source_x]
+        carved = array.reshape(-1, 4)[indices]
         rendered = Image.fromarray(carved, "RGBA").resize(
             working.size,
             Image.Resampling.LANCZOS,
@@ -1323,7 +1408,7 @@ def _liquid_rescale_sequence(
 ) -> list[Image.Image]:
     target_ratio = _magik_ratio(strength)
     working, original_size = _magik_working_frame(frame)
-    current = np.asarray(working).copy()
+    current = np.asarray(working)
     output: list[Image.Image] = []
     for ratio in np.linspace(0.95, target_ratio, frame_count):
         target_width = max(2, round(working.width * float(ratio)))
@@ -1350,7 +1435,7 @@ def _swirl_frame(frame: Image.Image, strength: float) -> Image.Image:
         )
     source = np.asarray(working)
     height, width = source.shape[:2]
-    y, x = np.indices((height, width), dtype=np.float32)
+    y, x = np.indices((height, width), dtype=np.float32, sparse=True)
     center_x = (width - 1) / 2
     center_y = (height - 1) / 2
     dx = x - center_x
@@ -1361,9 +1446,7 @@ def _swirl_frame(frame: Image.Image, strength: float) -> Image.Image:
     angle = np.arctan2(dy, dx) - np.deg2rad(strength) * factor * factor
     source_x = center_x + radius * np.cos(angle)
     source_y = center_y + radius * np.sin(angle)
-    source_x = np.clip(np.rint(source_x), 0, width - 1).astype(np.int32)
-    source_y = np.clip(np.rint(source_y), 0, height - 1).astype(np.int32)
-    result = Image.fromarray(source[source_y, source_x], "RGBA")
+    result = Image.fromarray(_sample_nearest(source, source_x, source_y), "RGBA")
     if result.size != original_size:
         result = result.resize(original_size, Image.Resampling.LANCZOS)
     return result
@@ -1570,31 +1653,61 @@ def _recursive_zoom_frame(
     return result
 
 
-def _warp_to_quad(
+def _paint_texture(
+    canvas: Image.Image,
     texture: Image.Image,
-    size: tuple[int, int],
-    quad: Sequence[tuple[float, float]],
-) -> Image.Image:
-    width, height = texture.size
-    source = (
-        (0.0, 0.0),
-        (width - 1.0, 0.0),
-        (width - 1.0, height - 1.0),
-        (0.0, height - 1.0),
-    )
-    coefficients = _perspective_coefficients(quad, source)
+    destination: Sequence[tuple[float, float]],
+    *,
+    brightness: float = 1.0,
+    hallway: bool = False,
+) -> None:
+    """Warp just the visible face, retaining Pillow's exact polygon coverage."""
+    mask = Image.new("L", canvas.size)
+    ImageDraw.Draw(mask).polygon(list(destination), fill=255)
+    bounds = mask.getbbox()
+    if bounds is None:
+        return
+    left, top, right, bottom = bounds
+    if hallway:
+        # Adjacent walls share exact edge pixels. Keep their original origin
+        # so floating-point rounding doesn't change which wall owns a seam.
+        left = top = 0
+        bounds = (left, top, right, bottom)
+    local = [(x - left, y - top) for x, y in destination]
+    width, height = float(texture.width), float(texture.height)
+    if len(destination) == 3:
+        # Solve the two affine channels in one pass.
+        try:
+            matrix = np.linalg.solve(
+                [(x, y, 1.0) for x, y in local],
+                [(width / 2, 0.0), (width, height), (0.0, height)],
+            )
+        except np.linalg.LinAlgError as error:
+            raise ValueError(
+                "Could not project that texture onto the pyramid."
+            ) from error
+        coefficients = tuple(matrix.T.ravel())
+        method = Image.Transform.AFFINE
+    else:
+        if hallway:
+            width -= 1
+            height -= 1
+        coefficients = _perspective_coefficients(
+            local, [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)]
+        )
+        method = Image.Transform.PERSPECTIVE
     warped = texture.transform(
-        size,
-        Image.Transform.PERSPECTIVE,
+        (right - left, bottom - top),
+        method,
         coefficients,
         Image.Resampling.BICUBIC,
         fillcolor=(0, 0, 0, 0),
     )
-    polygon_mask = Image.new("L", size, 0)
-    ImageDraw.Draw(polygon_mask).polygon(list(quad), fill=255)
-    alpha = ImageChops.multiply(warped.getchannel("A"), polygon_mask)
+    alpha = ImageChops.multiply(warped.getchannel("A"), mask.crop(bounds))
+    if brightness < 0.995:
+        warped = ImageEnhance.Brightness(warped.convert("RGB")).enhance(brightness)
     warped.putalpha(alpha)
-    return warped
+    canvas.alpha_composite(warped, (left, top))
 
 
 def _hallway_pattern(frame: Image.Image, progress: float = 0.0) -> Image.Image:
@@ -1625,6 +1738,12 @@ def _hallway_pattern(frame: Image.Image, progress: float = 0.0) -> Image.Image:
     # edges cannot leave transparent wedges. Only the fixed endpoint below is
     # intentionally transparent.
     result = frame.copy()
+    textures = (
+        frame,
+        ImageOps.flip(frame),
+        frame.rotate(90, expand=False),
+        frame.rotate(-90, expand=False),
+    )
     for outer, inner in zip(rectangles, rectangles[1:]):
         left, top, right, bottom = outer
         inner_left, inner_top, inner_right, inner_bottom = inner
@@ -1654,14 +1773,8 @@ def _hallway_pattern(frame: Image.Image, progress: float = 0.0) -> Image.Image:
                 (inner_right, inner_bottom),
             ),
         )
-        textures = (
-            frame,
-            ImageOps.flip(frame),
-            frame.rotate(90, expand=False),
-            frame.rotate(-90, expand=False),
-        )
         for texture, quad in zip(textures, quads):
-            result.alpha_composite(_warp_to_quad(texture, size, quad))
+            _paint_texture(result, texture, quad, hallway=True)
 
     # The reference animation ends in a fixed transparent opening instead of
     # filling the vanishing point with another increasingly blurry copy.
@@ -1902,15 +2015,16 @@ def _stable_edge_crop_box(
 
 
 def _falsecolor(frame: Image.Image) -> Image.Image:
-    gray = np.asarray(ImageOps.grayscale(frame), dtype=np.float32) / 255
+    gray = np.arange(256, dtype=np.float32) / 255
     stops = np.array(
         ((0, 0, 32), (0, 180, 255), (255, 255, 0), (255, 32, 0)), dtype=np.float32
     )
     positions = np.linspace(0, 1, len(stops))
     channels = [np.interp(gray, positions, stops[:, channel]) for channel in range(3)]
-    result = Image.fromarray(
-        np.stack(channels, axis=-1).astype(np.uint8), "RGB"
-    ).convert("RGBA")
+    palette = np.stack(channels, axis=-1).astype(np.uint8)
+    result = ImageOps.grayscale(frame)
+    result.putpalette(palette.tobytes())
+    result = result.convert("RGBA")
     result.putalpha(frame.getchannel("A"))
     return result
 
@@ -1925,7 +2039,7 @@ def _oilpaint(frame: Image.Image) -> Image.Image:
     # A broad median pass flattens small color variations while keeping the
     # strong illustrated contours intact. The reference effect also lifts the
     # shadows and softens contrast to create its painted finish.
-    painted = frame.convert("RGB").filter(ImageFilter.MedianFilter(9))
+    painted = cv2.medianBlur(np.asarray(frame.convert("RGB")), 9)
     array = np.asarray(painted, dtype=np.float32)
     array = np.clip(array * 0.8 + 58, 0, 255).astype(np.uint8)
     return _preserve_alpha(frame, Image.fromarray(array, "RGB"))
@@ -2152,6 +2266,39 @@ STATIC_EFFECTS: dict[str, Callable[[Image.Image, dict[str, Any]], Image.Image]] 
 }
 
 
+# Only ordinary lossless steps can skip their intermediate PNG round trip.
+CHAINABLE_STILLS = STATIC_EFFECTS.keys() - {
+    "jpeg",
+    "overlay",
+    "meme",
+    "removebars",
+    "removecaption",
+}
+
+
+@to_thread
+def render_still_step(
+    source: bytes | Image.Image, effect: str, options: dict[str, Any]
+) -> Image.Image:
+    if isinstance(source, bytes):
+        frames, _, _ = _load_image_frames(
+            source, preserve_transparency=bool(options.get("preserve_transparency"))
+        )
+        frame = frames[0]
+    else:
+        frame = source
+        if frame.width * frame.height > MAX_FRAME_PIXELS:
+            raise ValueError("Images are limited to 25 million pixels per frame.")
+        if frame.mode != "RGBA":
+            frame = frame.convert("RGBA")
+    return STATIC_EFFECTS[effect](frame, options)
+
+
+@to_thread
+def encode_still(frame: Image.Image, effect: str) -> EffectResult:
+    return _save_frames([frame], [100], filename=effect)
+
+
 def _square_source(frame: Image.Image, size: int = 384) -> Image.Image:
     contained = ImageOps.contain(frame, (size, size), Image.Resampling.LANCZOS)
     canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -2204,16 +2351,16 @@ def _wiggle_frames(
         source = source_frames[index % len(source_frames)].convert("RGBA")
         array = np.asarray(source)
         height, width = array.shape[:2]
-        y, x = np.indices((height, width), dtype=np.float32)
+        y, x = np.indices((height, width), dtype=np.float32, sparse=True)
         scaled_amount = max(1.0, amount * max(width, height) / 512)
         wavelength = max(24.0, height / 3)
         source_x = x + np.sin(2 * math.pi * y / wavelength + phase) * scaled_amount
         source_y = y + np.sin(2 * math.pi * x / max(24.0, width / 2) + phase) * (
             scaled_amount * 0.18
         )
-        source_x = np.clip(np.rint(source_x), 0, width - 1).astype(np.int32)
-        source_y = np.clip(np.rint(source_y), 0, height - 1).astype(np.int32)
-        frames.append(Image.fromarray(array[source_y, source_x], "RGBA"))
+        frames.append(
+            Image.fromarray(_sample_nearest(array, source_x, source_y), "RGBA")
+        )
     return frames, [duration] * count
 
 
@@ -2532,80 +2679,6 @@ def _face_brightness(points: list[tuple[float, float, float]]) -> float:
     return 0.58 + 0.42 * abs(float(np.dot(normal, light)))
 
 
-def _warp_texture_face(
-    texture: Image.Image,
-    destination: list[tuple[float, float]],
-    *,
-    size: int,
-    brightness: float,
-) -> Image.Image:
-    source = [
-        (0.0, 0.0),
-        (float(texture.width), 0.0),
-        (float(texture.width), float(texture.height)),
-        (0.0, float(texture.height)),
-    ]
-    coefficients = _perspective_coefficients(destination, source)
-    warped = texture.transform(
-        (size, size),
-        Image.Transform.PERSPECTIVE,
-        coefficients,
-        Image.Resampling.BICUBIC,
-        fillcolor=(255, 255, 255, 0),
-    )
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).polygon(destination, fill=255)
-    warped.putalpha(ImageChops_multiply(warped.getchannel("A"), mask))
-    if brightness < 0.995:
-        rgb = ImageEnhance.Brightness(warped.convert("RGB")).enhance(brightness)
-        rgb.putalpha(warped.getchannel("A"))
-        warped = rgb
-    return warped
-
-
-def _warp_texture_triangle(
-    texture: Image.Image,
-    destination: list[tuple[float, float]],
-    *,
-    size: int,
-    brightness: float,
-) -> Image.Image:
-    source = [
-        (texture.width / 2, 0.0),
-        (float(texture.width), float(texture.height)),
-        (0.0, float(texture.height)),
-    ]
-    matrix: list[list[float]] = []
-    values: list[float] = []
-    for (x, y), (u, v) in zip(destination, source):
-        matrix.append([x, y, 1, 0, 0, 0])
-        values.append(u)
-        matrix.append([0, 0, 0, x, y, 1])
-        values.append(v)
-    try:
-        coefficients = np.linalg.solve(
-            np.asarray(matrix, dtype=float),
-            np.asarray(values, dtype=float),
-        )
-    except np.linalg.LinAlgError as error:
-        raise ValueError("Could not project that texture onto the pyramid.") from error
-    warped = texture.transform(
-        (size, size),
-        Image.Transform.AFFINE,
-        tuple(float(value) for value in coefficients),
-        Image.Resampling.BICUBIC,
-        fillcolor=(255, 255, 255, 0),
-    )
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).polygon(destination, fill=255)
-    warped.putalpha(ImageChops_multiply(warped.getchannel("A"), mask))
-    if brightness < 0.995:
-        rgb = ImageEnhance.Brightness(warped.convert("RGB")).enhance(brightness)
-        rgb.putalpha(warped.getchannel("A"))
-        warped = rgb
-    return warped
-
-
 def _render_textured_polyhedron(
     texture: Image.Image,
     angle: float,
@@ -2679,21 +2752,9 @@ def _render_textured_polyhedron(
 
     canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     for _, destination, points_3d in sorted(face_data, key=lambda item: item[0]):
-        if len(destination) == 3:
-            rendered_face = _warp_texture_triangle(
-                texture,
-                destination,
-                size=size,
-                brightness=_face_brightness(points_3d),
-            )
-        else:
-            rendered_face = _warp_texture_face(
-                texture,
-                destination,
-                size=size,
-                brightness=_face_brightness(points_3d),
-            )
-        canvas.alpha_composite(rendered_face)
+        _paint_texture(
+            canvas, texture, destination, brightness=_face_brightness(points_3d)
+        )
     return canvas
 
 
@@ -2716,12 +2777,12 @@ def _shape_frames(
         raise ValueError("Rotation axis must be x, y, or z.")
     rotation_offset = math.radians(rotation)
     frames: list[Image.Image] = []
+    textures = [
+        ImageOps.fit(source, (256, 256), Image.Resampling.LANCZOS)
+        for source in source_frames[:count]
+    ]
     for index in range(count):
-        source = ImageOps.fit(
-            source_frames[index % len(source_frames)],
-            (256, 256),
-            Image.Resampling.LANCZOS,
-        )
+        source = textures[index % len(textures)]
         angle = direction * 2 * math.pi * index / count + rotation_offset
         frames.append(
             _render_textured_polyhedron(
@@ -2847,24 +2908,29 @@ def _video_filter(
             raise ValueError("Blur radius must be between 0.1 and 50.")
         blur_type = str(options.get("blur_type", "gaussian")).casefold()
         position = str(options.get("position", "")).strip()
-        if position:
+        if position or options.get("size"):
             return (
                 _video_positioned_blur_filter(
                     radius,
+                    region=_blur_region(
+                        position, str(options.get("size", "")), *options["_dimensions"]
+                    ),
                     blur_type=blur_type,
-                    position=position,
                     shape=str(options.get("shape", "square")),
                 ),
                 "blur.mp4",
             )
         if blur_type in {"gaussian", "gauss"}:
             return f"gblur=sigma={radius:g}", "blur.mp4"
+        if blur_type in {"pixel", "pixelate"}:
+            block = max(2, round(radius * 2))
+            return f"pixelize=w={block}:h={block}", "blur.mp4"
         if blur_type in {"box", "square"}:
             return f"boxblur=luma_radius={radius:g}", "blur.mp4"
         if blur_type in {"motion", "horizontal"}:
             size = max(1, min(51, round(radius) * 2 + 1))
             return f"avgblur=sizeX={size}:sizeY=1", "blur.mp4"
-        raise ValueError("Blur type must be gaussian, box, or motion.")
+        raise ValueError("Blur type must be gaussian, box, motion or pixel.")
     if effect == "deepfry":
         intensity = float(options.get("intensity", 1.0))
         if not 0.25 <= intensity <= 3:
@@ -3244,7 +3310,7 @@ def _video_positioned_blur_filter(
     radius: float,
     *,
     blur_type: str,
-    position: str,
+    region: tuple[int, int, int, int],
     shape: str,
 ) -> str:
     """Blur a bounded shape at a requested video position."""
@@ -3253,42 +3319,17 @@ def _video_positioned_blur_filter(
         raise ValueError("Blur shape must be square, circle, or triangle.")
     if blur_type in {"gaussian", "gauss"}:
         blur = f"gblur=sigma={radius:g}"
+    elif blur_type in {"pixel", "pixelate"}:
+        block = max(2, round(radius * 2))
+        blur = f"pixelize=w={block}:h={block}"
     elif blur_type in {"box", "square"}:
         blur = f"boxblur=luma_radius={radius:g}"
     elif blur_type in {"motion", "horizontal"}:
         blur = f"avgblur=sizeX={max(1, min(51, round(radius) * 2 + 1))}:sizeY=1"
     else:
-        raise ValueError("Blur type must be gaussian, box, or motion.")
+        raise ValueError("Blur type must be gaussian, box, motion or pixel.")
 
-    normalized = position.casefold().replace(" ", "")
-    region_width = "iw/3"
-    region_height = "ih/3"
-    named = {
-        "center": ("(iw-iw/3)/2", "(ih-ih/3)/2"),
-        "top-left": ("0", "0"),
-        "top": ("(iw-iw/3)/2", "0"),
-        "top-right": ("iw-iw/3", "0"),
-        "left": ("0", "(ih-ih/3)/2"),
-        "right": ("iw-iw/3", "(ih-ih/3)/2"),
-        "bottom-left": ("0", "ih-ih/3"),
-        "bottom": ("(iw-iw/3)/2", "ih-ih/3"),
-        "bottom-right": ("iw-iw/3", "ih-ih/3"),
-    }
-    if normalized in named:
-        x, y = named[normalized]
-    else:
-        parts = position.split(",", 1)
-        if len(parts) != 2:
-            raise ValueError(
-                "Blur position must be x,y coordinates or a named position."
-            )
-        try:
-            raw_x = float(parts[0].strip())
-            raw_y = float(parts[1].strip())
-        except ValueError as error:
-            raise ValueError("Blur position must be x,y coordinates.") from error
-        x = f"iw*{raw_x:g}-iw/6" if 0 <= raw_x <= 1 else f"{raw_x:g}-iw/6"
-        y = f"ih*{raw_y:g}-ih/6" if 0 <= raw_y <= 1 else f"{raw_y:g}-ih/6"
+    x, y, region_width, region_height = region
 
     mask = ""
     if shape == "circle":
@@ -3297,13 +3338,11 @@ def _video_positioned_blur_filter(
     elif shape == "triangle":
         expression = "gte(Y,abs(2*X-W)*H/W)"
         mask = f",geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if({expression},255,0)'"
-    overlay_x = x.replace("iw", "main_w").replace("ih", "main_h")
-    overlay_y = y.replace("iw", "main_w").replace("ih", "main_h")
     return (
         "split[blur_base][blur_source];"
-        f"[blur_source]{blur},crop={region_width}:{region_height}:{x}:{y},"
+        f"[blur_source]{blur},crop={region_width}:{region_height}:{x}:{y}:exact=1,"
         f"format=rgba{mask}[blur_region];"
-        f"[blur_base][blur_region]overlay=x={overlay_x}:y={overlay_y}:shortest=1"
+        f"[blur_base][blur_region]overlay=x={x}:y={y}:shortest=1"
     )
 
 
@@ -3661,7 +3700,7 @@ def _render_video_visual(
         else:
             filter_value, filename = _video_filter(
                 effect,
-                options,
+                {**options, "_dimensions": (probe.width, probe.height)},
                 duration=probe.duration,
             )
 
@@ -3989,6 +4028,7 @@ render_overlay_effect = to_thread(render_overlay_effect_sync)
 
 
 PRIDE_FLAGS: dict[str, tuple[str, ...]] = {
+    "mlm": ("#078D70", "#26CEAA", "#98E8C1", "#FFFFFF", "#7BADE2", "#5049CC", "#3D1A78"),
     "pride": ("#e40303", "#ff8c00", "#ffed00", "#008026", "#24408e", "#732982"),
     "rainbow": ("#e40303", "#ff8c00", "#ffed00", "#008026", "#24408e", "#732982"),
     "gay": ("#e40303", "#ff8c00", "#ffed00", "#008026", "#24408e", "#732982"),
@@ -6038,6 +6078,31 @@ def _render_video_effect_sync(
     raise ValueError("Unknown video effect.")
 
 
+@to_thread
+def animated_emoji(data: bytes) -> bytes:
+    """Keep the loop, reducing detail until it fits Discord's emoji limit."""
+    limit = 256 * 1024
+    if data.startswith((b"GIF87a", b"GIF89a")) and len(data) <= limit:
+        return data
+    probe = probe_media_sync(data)
+    if not probe.has_video or not 0 < probe.duration <= 30:
+        raise ValueError("Choose an animated GIF up to 30 seconds long.")
+    for size, fps in ((128, 12), (96, 8), (64, 5)):
+        result = _video_command_output(
+            data,
+            filename="emoji",
+            output_extension="gif",
+            video_filter=(
+                f"fps={fps},scale={size}:{size}:force_original_aspect_ratio=decrease,"
+                "split[a][b];[a]palettegen=max_colors=96[p];[b][p]paletteuse=dither=bayer"
+            ),
+            media_probe=probe,
+        )
+        if len(result.data) <= limit:
+            return result.data
+    raise ValueError("That GIF is too large for a Discord emoji. Try a shorter one.")
+
+
 def _preserve_gif_output(input_data: bytes, result: EffectResult) -> EffectResult:
     if not input_data.startswith((b"GIF87a", b"GIF89a")):
         return result
@@ -6072,7 +6137,159 @@ def render_video_effect_sync(
 render_video_effect = to_thread(render_video_effect_sync)
 
 
-def convert_media_sync(data: bytes, output_format: str, index: int = 1) -> EffectResult:
+def _gif_edge(width: int, height: int, frames: int, target: int) -> int:
+    # Start with a budget for delta-compressed frames. Noisy clips may need
+    # a second pass based on the actual encoded size.
+    scale = math.sqrt(target * 4 / max(1, width * height * frames))
+    edge = round(max(width, height) * min(1.0, scale))
+    return max(1, min(2048 if frames == 1 else 960, edge))
+
+
+def _smaller_gif_edge(edge: int, size: int, target: int) -> int:
+    return max(1, int(edge * 0.9 * math.sqrt(target / size)))
+
+
+def _still_gif(frame: Image.Image) -> bytes:
+    # GIF transparency is binary. Keep the full palette for opaque photos.
+    alpha = frame.getchannel("A")
+    transparent = any(alpha.histogram()[:128])
+    indexed = frame.convert("RGB").quantize(colors=255 if transparent else 256)
+    if transparent:
+        indexed.paste(255, mask=alpha.point([255] * 128 + [0] * 128))
+        indexed.info["transparency"] = 255
+    output = BytesIO()
+    indexed.save(output, "GIF", optimize=True)
+    return output.getvalue()
+
+
+def _image_gif(data: bytes, target: int) -> bytes | None:
+    try:
+        opened = Image.open(BytesIO(data))
+    except UnidentifiedImageError:
+        return None  # Try the media decoder instead.
+
+    with opened:
+        count = _validated_frame_count(opened)
+        if opened.format == "GIF" and len(data) <= target:
+            opened.seek(count - 1)
+            opened.load()
+            return data
+
+        # An APNG can have a still preview which isn't part of the animation.
+        start = int(count > 1 and bool(opened.info.get("default_image")))
+        edge = _gif_edge(opened.width, opened.height, count - start, target)
+        frames: list[Image.Image] = []
+        delays: list[int] = []
+        for i in range(start, count):
+            opened.seek(i)
+            frame = ImageOps.exif_transpose(opened).convert("RGBA")
+            frame.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+            frames.append(frame)
+            delays.append(max(10, round(opened.info.get("duration") or 100)))
+
+    def encode() -> bytes:
+        if len(frames) == 1:
+            return _still_gif(frames[0])
+        return _save_frames(
+            frames, delays, filename="converted", optimize_deltas=True
+        ).data
+
+    encoded = encode()
+    if len(encoded) > target:
+        edge = _smaller_gif_edge(edge, len(encoded), target)
+        for frame in frames:
+            frame.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+        encoded = encode()
+    return encoded
+
+
+def _render_gif(source: str, output: str, probe: MediaProbe, target: int) -> None:
+    duration = probe.duration if probe.duration > 0 else 30
+    fps = 20 if duration <= 5 else 15 if duration <= 15 else 10 if duration <= 60 else 5
+    command = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-y",
+        "-t",
+        str(MAX_MEDIA_DURATION),
+        "-i",
+        source,
+    ]
+    if not probe.has_video:
+        # Audio has no frames. Draw a two-colour waveform instead.
+        _run(
+            [
+                *command,
+                "-filter_complex",
+                "[0:a]aformat=channel_layouts=mono,showwaves=s=480x120:mode=cline:"
+                f"colors=white:rate={fps}:scale=sqrt:draw=full",
+                "-an",
+                "-pix_fmt",
+                "rgb8",
+                "-loop",
+                "0",
+                output,
+            ]
+        )
+        return
+
+    frame_count = math.ceil(duration * fps)
+    if probe.video_frames > 0:
+        frame_count = min(frame_count, probe.video_frames)
+    edge = _gif_edge(probe.width, probe.height, frame_count, target)
+    palette = str(Path(output).with_name("palette.png"))
+
+    def filters(rate: float, side: int) -> str:
+        return (
+            f"fps='if(gt(source_fps,0),min(source_fps,{rate}),{rate})':round=up:eof_action=pass,"
+            f"scale='min({side},iw)':'min({side},ih)':"
+            "force_original_aspect_ratio=decrease:flags=lanczos"
+        )
+
+    # Sample a shared palette first so FFmpeg never buffers the entire clip
+    # waiting for palettegen. Reuse it if the full encode needs downsizing.
+    sample = filters(min(fps, 120 / duration), min(edge, 384))
+    _run(
+        [
+            *command,
+            "-vf",
+            f"{sample},palettegen=stats_mode=diff",
+            "-frames:v",
+            "1",
+            "-threads",
+            "1",
+            palette,
+        ]
+    )
+    for attempt in range(2):
+        _run(
+            [
+                *command,
+                "-i",
+                palette,
+                "-filter_complex",
+                f"[0:v:0]{filters(fps, edge)}[v];[v][1:v]paletteuse="
+                "dither=bayer:bayer_scale=3:diff_mode=rectangle",
+                "-an",
+                "-loop",
+                "0",
+                output,
+            ]
+        )
+        size = os.path.getsize(output)
+        if size <= target or attempt:
+            break
+        edge = _smaller_gif_edge(edge, size, target)
+
+
+def convert_media_sync(
+    data: bytes,
+    output_format: str,
+    index: int = 1,
+    *,
+    gif_limit: int = GIF_TARGET_BYTES,
+) -> EffectResult:
     output_format = output_format.casefold()
     if output_format not in {
         "mp4",
@@ -6085,11 +6302,26 @@ def convert_media_sync(data: bytes, output_format: str, index: int = 1) -> Effec
         "opus",
     }:
         raise ValueError("Format must be mp4, mov, webm, gif, mp3, wav, ogg, or opus.")
+    if output_format == "gif":
+        gif_limit = min(gif_limit, GIF_TARGET_BYTES)
+        try:
+            image = _image_gif(data, gif_limit)
+        except (Image.DecompressionBombError, OSError, EOFError) as error:
+            raise ValueError(
+                "That image is too large or could not be decoded."
+            ) from error
+        if image is not None:
+            return EffectResult(image, f"converted-{index}.gif")
     with tempfile.TemporaryDirectory(prefix="fishie-convert-") as directory:
         input_path = os.path.join(directory, "input.media")
         output_path = os.path.join(directory, f"converted.{output_format}")
         Path(input_path).write_bytes(data)
         probe = _probe_path(input_path)
+        if output_format == "gif":
+            _render_gif(input_path, output_path, probe, gif_limit)
+            return EffectResult(
+                Path(output_path).read_bytes(), f"converted-{index}.gif"
+            )
         command = ["ffmpeg", "-y", "-i", input_path]
         if output_format in {"mp4", "mov"}:
             if not probe.has_video:
@@ -6129,18 +6361,6 @@ def convert_media_sync(data: bytes, output_format: str, index: int = 1) -> Effec
                     "96k",
                 ]
             )
-        elif output_format == "gif":
-            if not probe.has_video:
-                raise ValueError("GIF conversion requires video.")
-            command.extend(
-                [
-                    "-filter_complex",
-                    "fps=12,scale='min(640,iw)':-2:flags=lanczos,"
-                    "split[s0][s1];[s0]palettegen=max_colors=192[p];"
-                    "[s1][p]paletteuse=dither=bayer:bayer_scale=4",
-                    "-an",
-                ]
-            )
         elif output_format == "mp3":
             if not probe.has_audio:
                 raise ValueError("MP3 conversion requires audio.")
@@ -6162,7 +6382,7 @@ def convert_media_sync(data: bytes, output_format: str, index: int = 1) -> Effec
         return EffectResult(
             Path(output_path).read_bytes(),
             f"converted-{index}.{output_format}",
-            displayable=output_format in {"mp4", "webm", "gif"},
+            displayable=output_format in {"mp4", "webm"},
         )
 
 

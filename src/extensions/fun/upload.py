@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import mimetypes
 import shutil
-import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -21,9 +20,12 @@ from utils.downloads import (
     normalize_download_url,
 )
 from utils.errors import DownloadError
+from utils.media_sites import is_audio_source, media_site
+from utils.media_sources import UnsupportedShortLink
 
 from .post import POST_EXTENSIONS, PostCommands
 from .upload_limits import consume_manual_uploads, manual_upload_lock
+from .upload_progress import UploadProgress
 from .video import VIDEO_EXTENSIONS, VideoCommands
 
 if TYPE_CHECKING:
@@ -31,8 +33,6 @@ if TYPE_CHECKING:
     from extensions.context import Context
 
 
-_GIF_SIGNATURES = (b"GIF87a", b"GIF89a")
-_VIDEO_SIGNATURES = (b"\x1a\x45\xdf\xa3",)
 _MAX_PROBE_BYTES = 500 * 1024 * 1024
 
 
@@ -92,36 +92,9 @@ class UploadCommands:
         return None
 
     @classmethod
-    def _kind_from_bytes(cls, data: bytes, filename: str) -> str | None:
-        if data.startswith(_GIF_SIGNATURES):
-            return "post"
-        if data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
-            return "post"
-        if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
-            return "post"
-        # AVIF is an ISO-BMFF image and therefore also contains an ``ftyp``
-        # box. Check its brand before the generic video-container branch so
-        # direct AVIF URLs are routed to the post upload path.
-        if (
-            len(data) >= 12
-            and data[4:8] == b"ftyp"
-            and data[8:12]
-            in {
-                b"avif",
-                b"avis",
-            }
-        ):
-            return "post"
-        if (
-            data.startswith(_VIDEO_SIGNATURES)
-            or data[4:8] == b"ftyp"
-            or (data.startswith(b"RIFF") and data[8:12] in {b"AVI ", b"WAVE"})
-        ):
-            return "video"
-        return cls._kind_from_filename(filename)
-
-    @classmethod
     def _kind_from_url(cls, url: str) -> str | None:
+        if is_downloadable_media_page(url) and media_site(url) not in {"klipy", "tenor"}:
+            return None
         kind = cls._kind_from_filename(urlsplit(url).path)
         if kind is not None:
             return kind
@@ -130,7 +103,7 @@ class UploadCommands:
             return "post"
         if hostname == "tenor.com" or hostname.endswith(".tenor.com"):
             return "post"
-        if hostname == "giphy.com" or hostname.endswith(".giphy.com"):
+        if media_site(url) == "giphy":
             return "post"
         return None
 
@@ -144,7 +117,9 @@ class UploadCommands:
         kind: str | None = None,
         *,
         allowed_media: set[str] | None = None,
+        progress: UploadProgress | None = None,
     ) -> None:
+        progress = progress or UploadProgress(ctx, 1)
         selected = kind
         if selected is None:
             if VideoCommands._is_video(attachment):
@@ -157,27 +132,22 @@ class UploadCommands:
                 filename = str(getattr(attachment, "filename", "")).casefold()
                 media_type = "gifs" if filename.endswith(".gif") else "images"
             if media_type is not None and media_type not in allowed_media:
+                await progress.exclude()
                 return
         if selected == "video":
-            await self._video_upload_impl(  # type: ignore[attr-defined]
-                ctx,
-                attachment=attachment,
-                _allow_message_attachments=False,
-                _enforce_rate_limit=False,
+            await progress.submit(
+                "video",
+                cast(VideoCommands, self)._submit_video(ctx, attachment=attachment),
             )
         elif selected == "post":
-            await self._post_upload_impl(  # type: ignore[attr-defined]
-                ctx,
-                attachment=attachment,
-                _allow_message_attachments=False,
-                allowed_media=allowed_media,
-                _enforce_rate_limit=False,
+            await progress.submit(
+                "post",
+                cast(PostCommands, self)._submit_post(
+                    ctx, attachment=attachment, allowed_media=allowed_media
+                ),
             )
         else:
-            await self._send_upload_error(
-                ctx,
-                "That file is not a supported video, image, or GIF.",
-            )
+            await progress.skip("That file is not a supported video, image, or GIF.")
 
     async def _route_url(
         self,
@@ -185,17 +155,18 @@ class UploadCommands:
         url: str,
         *,
         allowed_media: set[str] | None = None,
+        progress: UploadProgress | None = None,
     ) -> None:
+        progress = progress or UploadProgress(ctx, 1)
         source_url = normalize_download_url(url.strip().strip("<>"))
         kind = self._kind_from_url(source_url)
         if kind == "video":
             if allowed_media is not None and "videos" not in allowed_media:
+                await progress.exclude()
                 return
-            await self._video_upload_impl(  # type: ignore[attr-defined]
-                ctx,
-                video=source_url,
-                _allow_message_attachments=False,
-                _enforce_rate_limit=False,
+            await progress.submit(
+                "video",
+                cast(VideoCommands, self)._submit_video(ctx, video_url=source_url),
             )
             return
         if kind == "post":
@@ -203,22 +174,25 @@ class UploadCommands:
             direct_media_type = (
                 "gifs"
                 if direct_suffix == ".gif"
-                else "images" if direct_suffix in POST_EXTENSIONS else None
+                else "images"
+                if direct_suffix in POST_EXTENSIONS
+                else None
             )
             if allowed_media is not None and not ({"images", "gifs"} & allowed_media):
+                await progress.exclude()
                 return
             if (
                 direct_media_type is not None
                 and allowed_media is not None
                 and direct_media_type not in allowed_media
             ):
+                await progress.exclude()
                 return
-            await self._post_upload_impl(  # type: ignore[attr-defined]
-                ctx,
-                media=source_url,
-                _allow_message_attachments=False,
-                allowed_media=allowed_media,
-                _enforce_rate_limit=False,
+            await progress.submit(
+                "post",
+                cast(PostCommands, self)._submit_post(
+                    ctx, media_url=source_url, allowed_media=allowed_media
+                ),
             )
             return
 
@@ -227,80 +201,61 @@ class UploadCommands:
         # gifconvert.vxtwitter.com) that is not a site page but still returns a
         # real media file. Download and classify it through the same bounded,
         # public-URL checks used by the dedicated upload commands.
-        if kind is None and not is_downloadable_media_page(source_url):
-            await self._route_direct_url(ctx, source_url, allowed_media=allowed_media)
+        if not (is_downloadable_media_page(source_url) or is_audio_source(source_url)):
+            await self._route_direct_url(
+                ctx, source_url, allowed_media=allowed_media, progress=progress
+            )
             return
 
-        # A supported page can represent either kind of media. Download it
-        # once for classification, then pass the local file into the existing
-        # review pipeline so it is not downloaded a second time.
+        # Reuse the downloaded paths: never load an entire 500 MB album into RAM.
+        downloader = Downloader(ctx, source_url, hidden=True)
         try:
-            data, filename = await Downloader(
-                ctx, source_url, format="mp4", hidden=True
-            ).download_for_processing(
-                max_bytes=_MAX_PROBE_BYTES,
-                timeout=300,
-            )
+            async with downloader.processing_files(
+                max_bytes=_MAX_PROBE_BYTES, timeout=300, for_review=True
+            ) as files:
+                entries: list[tuple[str, LocalMediaAttachment]] = []
+                for file in files:
+                    name = getattr(file.fp, "name", None)
+                    if not isinstance(name, str):
+                        raise DownloadError("The downloaded file could not be opened for review.")
+                    path = Path(name)
+                    suffix = path.suffix.casefold()
+                    if suffix == ".avif":
+                        path, _ = await asyncio.to_thread(PostCommands._convert_avif_to_png, path)
+                        suffix = ".png"
+                    kind = self._kind_from_filename(path.name)
+                    if kind is None:
+                        continue
+                    media_type = "videos" if kind == "video" else "gifs" if suffix == ".gif" else "images"
+                    if allowed_media is not None and media_type not in allowed_media:
+                        continue
+                    entries.append((kind, LocalMediaAttachment(
+                        path,
+                        filename=path.name,
+                        source_url=source_url,
+                        content_type=mimetypes.guess_type(path.name)[0] or "",
+                        size=path.stat().st_size,
+                    )))
+                if not entries:
+                    if allowed_media is not None:
+                        await progress.exclude()
+                    else:
+                        await progress.skip("That link didn't return a supported video, image, or GIF.")
+                    return
+                if not progress.expand_gallery(len(entries)):
+                    await progress.skip("That gallery exceeds the upload limit. Submit fewer items (up to 10 per message, 20 per minute).")
+                    return
+                for kind, attachment in entries:
+                    await self._route_attachment(
+                        ctx, attachment, kind, allowed_media=allowed_media, progress=progress
+                    )
         except DownloadError as error:
-            await self._send_upload_error(ctx, str(error))
-            return
-
-        kind = self._kind_from_bytes(data, filename)
-        if kind is None:
-            await self._send_upload_error(
-                ctx,
-                "That URL did not return a supported video, image, or GIF.",
-            )
-            return
-
-        if allowed_media is not None:
-            media_type = "videos" if kind == "video" else None
-            if kind == "post":
-                media_type = (
-                    "gifs"
-                    if data.startswith(_GIF_SIGNATURES)
-                    or Path(filename).suffix.casefold() == ".gif"
-                    else "images"
-                )
-            if media_type is not None and media_type not in allowed_media:
-                return
-
-        suffix = Path(filename).suffix.casefold()
-        if kind == "post" and suffix not in POST_EXTENSIONS:
-            suffix = ".gif" if data.startswith(_GIF_SIGNATURES) else ".png"
-        elif kind == "video" and suffix not in VIDEO_EXTENSIONS:
-            suffix = ".mp4"
-        safe_filename = f"upload{suffix}"
-        content_type = mimetypes.guess_type(safe_filename)[0] or (
-            "image/gif"
-            if kind == "post" and data.startswith(_GIF_SIGNATURES)
-            else "image/png" if kind == "post" else "video/mp4"
-        )
-        temporary: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                prefix="fishie-upload-", suffix=suffix, delete=False
-            ) as handle:
-                temporary = Path(handle.name)
-                handle.write(data)
-            attachment = LocalMediaAttachment(
-                temporary,
-                filename=safe_filename,
-                source_url=source_url,
-                content_type=content_type,
-                size=len(data),
-            )
-            await self._route_attachment(
-                ctx, attachment, kind, allowed_media=allowed_media
-            )
+            if allowed_media is not None and isinstance(error, UnsupportedShortLink):
+                await progress.exclude()
+            else:
+                await progress.skip(str(error))
         except OSError:
-            await self._send_upload_error(
-                ctx,
-                "The media could not be prepared for upload.",
-            )
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+            await progress.skip("The media could not be prepared for upload.")
 
     async def _route_direct_url(
         self,
@@ -308,6 +263,7 @@ class UploadCommands:
         source_url: str,
         *,
         allowed_media: set[str] | None = None,
+        progress: UploadProgress,
     ) -> None:
         """Fetch and route an arbitrary direct public media URL once.
 
@@ -322,13 +278,13 @@ class UploadCommands:
         # resolver use the embedded source video and encode a real GIF.
         if PostCommands._gif_converter_source(source_url) is not None:
             if allowed_media is not None and "gifs" not in allowed_media:
+                await progress.exclude()
                 return
-            await self._post_upload_impl(  # type: ignore[attr-defined]
-                ctx,
-                media=source_url,
-                _allow_message_attachments=False,
-                allowed_media=allowed_media,
-                _enforce_rate_limit=False,
+            await progress.submit(
+                "post",
+                cast(PostCommands, self)._submit_post(
+                    ctx, media_url=source_url, allowed_media=allowed_media
+                ),
             )
             return
 
@@ -360,7 +316,9 @@ class UploadCommands:
             content_type = mimetypes.guess_type(filename)[0] or (
                 "image/gif"
                 if kind == "post" and suffix == ".gif"
-                else "image/png" if kind == "post" else "video/mp4"
+                else "image/png"
+                if kind == "post"
+                else "video/mp4"
             )
             attachment = LocalMediaAttachment(
                 temporary,
@@ -370,10 +328,10 @@ class UploadCommands:
                 size=size,
             )
             await self._route_attachment(
-                ctx, attachment, kind, allowed_media=allowed_media
+                ctx, attachment, kind, allowed_media=allowed_media, progress=progress
             )
         except commands.BadArgument as error:
-            await self._send_upload_error(ctx, str(error))
+            await progress.skip(str(error))
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -408,8 +366,12 @@ class UploadCommands:
                 url = MediaConverter._attachment_url(candidate)
                 if url and url not in urls:
                     urls.append(normalize_download_url(url))
-        if attachments:
+        if attachments or urls:
             return attachments, urls, replied
+        page = MediaConverter.message_gif_page(replied)
+        if page:
+            # Keep the original URL until the post/video routing decision.
+            return [], [page], replied
         try:
             url = await MediaConverter()._message_content_media_url(ctx, replied)
         except commands.BadArgument:
@@ -428,7 +390,7 @@ class UploadCommands:
 
     @cast(Any, commands.command)(name="upload")
     async def upload(self, ctx: Context, *, media: str | None = None) -> None:
-        """Submit up to ten videos, images, or GIFs to their review channels."""
+        """Submit up to ten media files for review. Audio links become waveform videos."""
 
         lock = manual_upload_lock(ctx)
         if lock.locked():
@@ -437,8 +399,9 @@ class UploadCommands:
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        async with lock:
-            await self._upload_impl(ctx, media)
+        with ctx.bot.operations.track("uploads"):
+            async with lock:
+                await self._upload_impl(ctx, media)
 
     async def _upload_impl(self, ctx: Context, media: str | None = None) -> None:
         """Process a unified manual upload while the caller owns its lock."""
@@ -456,116 +419,34 @@ class UploadCommands:
                     "Provide either a media URL or an attachment, not both.",
                 )
                 return
-            if attachments:
-                retry_after = consume_manual_uploads(ctx, len(attachments))
-                if retry_after:
-                    await self._send_upload_error(
-                        ctx,
-                        f"You can upload up to 20 media files per minute. Try again in {retry_after:.0f} seconds.",
-                    )
-                    return
-                kinds = {
-                    (
-                        "video"
-                        if VideoCommands._is_video(candidate)
-                        else (
-                            "post"
-                            if PostCommands._is_post_attachment(candidate)
-                            else None
-                        )
-                    )
-                    for candidate in attachments
-                }
-                # Let the dedicated bulk handlers submit one review message
-                # per file while reporting the aggregate count once. Calling
-                # the handler once is important because routing each image
-                # individually would produce repeated "1 post" replies.
-                if kinds == {"post"}:
-                    await self._post_upload_impl(  # type: ignore[attr-defined]
-                        ctx,
-                        _allow_message_attachments=True,
-                        _enforce_rate_limit=False,
-                    )
-                    return
-                if kinds == {"video"}:
-                    await self._video_upload_impl(  # type: ignore[attr-defined]
-                        ctx,
-                        _allow_message_attachments=True,
-                        _enforce_rate_limit=False,
-                    )
-                    return
-                for attachment in attachments:
-                    await self._route_attachment(ctx, attachment)
-                return
+            urls: list[str] = []
             if media:
-                urls = MediaConverter._message_urls(media)
-                if not urls:
-                    urls = (media.strip(),)
+                urls = list(MediaConverter._message_urls(media)) or [media.strip()]
                 if len(urls) > 10:
                     await self._send_upload_error(
                         ctx, "You can upload at most 10 URLs at a time."
                     )
                     return
-                if len(urls) > 1 and all(
-                    self._kind_from_url(url) == "post" for url in urls
-                ):
-                    # Post uploads already have a bounded multi-URL loop and
-                    # one aggregate response. Use it for an all-image/GIF
-                    # batch instead of replying once per URL.
-                    retry_after = consume_manual_uploads(ctx, len(urls))
-                    if retry_after:
-                        await self._send_upload_error(
-                            ctx,
-                            f"You can upload up to 20 media files per minute. Try again in {retry_after:.0f} seconds.",
-                        )
-                        return
-                    await self._post_upload_impl(  # type: ignore[attr-defined]
-                        ctx,
-                        media=" ".join(urls),
-                        _allow_message_attachments=False,
-                        _enforce_rate_limit=False,
-                    )
-                    return
-                retry_after = consume_manual_uploads(ctx, len(urls))
-                if retry_after:
-                    await self._send_upload_error(
-                        ctx,
-                        f"You can upload up to 20 media files per minute. Try again in {retry_after:.0f} seconds.",
-                    )
-                    return
-                for url in urls:
-                    await self._route_url(ctx, url)
-                return
+            elif not attachments:
+                attachments, urls, _ = await self._reply_upload_sources(ctx)
 
-            attachments, urls, _replied = await self._reply_upload_sources(ctx)
-            retry_after = consume_manual_uploads(ctx, len(attachments) + len(urls))
+            total = len(attachments) + len(urls)
+            if not total:
+                await self._send_upload_error(
+                    ctx,
+                    "Attach or reply to a video, image, or GIF, or provide a media URL.",
+                )
+                return
+            retry_after = consume_manual_uploads(ctx, total)
             if retry_after:
                 await self._send_upload_error(
                     ctx,
                     f"You can upload up to 20 media files per minute. Try again in {retry_after:.0f} seconds.",
                 )
                 return
-            if attachments:
-                if all(
-                    PostCommands._is_post_attachment(candidate)
-                    for candidate in attachments
-                ):
-                    # Re-run through the post handler so a replied-to batch
-                    # receives one aggregate response instead of one reply
-                    # for each individual image/GIF.
-                    await self._post_upload_impl(  # type: ignore[attr-defined]
-                        ctx,
-                        _allow_message_attachments=False,
-                        _enforce_rate_limit=False,
-                    )
-                    return
-                for attachment in attachments:
-                    await self._route_attachment(ctx, attachment)
+
+            progress = UploadProgress(ctx, total)
+            for attachment in attachments:
+                await self._route_attachment(ctx, attachment, progress=progress)
             for url in urls:
-                await self._route_url(ctx, url)
-            if attachments or urls:
-                return
-            await self._send_upload_error(
-                ctx,
-                "Attach or reply to a video, image, or GIF, or provide a media URL.",
-            )
+                await self._route_url(ctx, url, progress=progress)

@@ -1,6 +1,7 @@
 /config.toml
 __pycache__/
 /venv/
+/native/target/
 /.venv/
 .env
 *.log
@@ -15,7 +16,9 @@ __pycache__/
 testing.py
 /src/testing.py
 /src/files/downloads/*
-!/src/files/downloads/blank.txt
+!/src/files/downloads/.gitkeep
+/src/files/data/.wordbomb-*
+/src/files/data/.app-commands-*
 /src/files/secrets/
 /wip/
 /backup

@@ -4,11 +4,8 @@ from typing import TYPE_CHECKING
 
 import discord
 
-from .commands import (
-    Images,
-    describe_media_parameters,
-    describe_text_numeric_ranges,
-)
+from . import slash
+from .commands import Images, describe_text_numeric_ranges
 
 if TYPE_CHECKING:
     from core import Fishie
@@ -22,15 +19,14 @@ class MediaEffects(Images, name="Media Effects"):
 
     def __init__(self, bot: Fishie) -> None:
         self.bot = bot
-        self._remove_audio_overlay_app_command()
-        for command in self.get_app_commands():
-            describe_media_parameters(command)
         for command in self.walk_commands():
-            app_command = getattr(command, "app_command", None)
-            if app_command is not None:
-                describe_media_parameters(app_command)
             describe_text_numeric_ranges(command)
-        self._rebalance_effect_app_commands()
+        self.__cog_app_commands__.extend(
+            slash.build_groups(self, slash.MENUS, slash.GROUP_DESCRIPTIONS)
+        )
+        paths = {c.qualified_name: c for c in self.walk_commands()}
+        for name, metadata in slash.slash_paths(self.__cog_app_commands__).items():
+            paths[name].extras.update(metadata)
 
 
 async def setup(bot: Fishie) -> None:

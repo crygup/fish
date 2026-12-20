@@ -8,7 +8,9 @@ redirects so a supported source cannot turn into an SSRF primitive.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import socket
 import urllib.error
 import urllib.parse
@@ -16,6 +18,7 @@ import urllib.request
 from collections.abc import Callable
 from typing import Any
 
+from .ffmpeg import restricted_inputs
 from .network import is_public_address, validate_public_url_sync
 
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
@@ -161,6 +164,25 @@ def _guard_session_request(original: Callable[..., Any]) -> Callable[..., Any]:
     return guarded
 
 
+def _instagram_minimum_age(body: bytes) -> int | None:
+    """Only treat an Instagram gate as age-related when it names a minimum."""
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or data.get("message") != "geoblock_required":
+        return None
+    title = data.get("title")
+    if not isinstance(title, str):
+        return None
+    match = re.search(
+        r"\bpeople under ([1-9][0-9]?) (?:can['’]t|cannot) (?:see|view)\b",
+        title,
+        re.IGNORECASE,
+    )
+    return int(match[1]) if match else None
+
+
 def _install_guards() -> None:
     if getattr(_install_guards, "installed", False):
         return
@@ -170,6 +192,23 @@ def _install_guards() -> None:
 
     try:
         from yt_dlp import YoutubeDL
+        from yt_dlp.downloader.external import FFmpegFD
+        from yt_dlp.networking.exceptions import HTTPError, RequestError
+        import yt_dlp.postprocessor.ffmpeg as ffmpeg
+        from yt_dlp.utils import DownloadError
+
+        # Native downloads go through guarded_urlopen. External FFmpeg
+        # downloads (including automatic HLS fallbacks) do not.
+        def refuse_external_download(*args: Any, **kwargs: Any) -> None:
+            raise DownloadError("This stream requires an unsupported external downloader.")
+
+        FFmpegFD.real_download = refuse_external_download  # type: ignore[method-assign]
+
+        class OfflineDecoder(ffmpeg.Popen):
+            def __init__(self, command: list[str], *args: Any, **kwargs: Any) -> None:
+                super().__init__(restricted_inputs(command), *args, **kwargs)
+
+        ffmpeg.Popen = OfflineDecoder
 
         original_urlopen = YoutubeDL.urlopen
 
@@ -178,7 +217,40 @@ def _install_guards() -> None:
             if url:
                 url = str(url)
                 _guard_url(url, allow_provider=_is_pot_provider_url(url))
-            return original_urlopen(self, request)
+            if not url or "/api/v1/media/" not in url:
+                return original_urlopen(self, request)
+            source = urllib.parse.urlsplit(url)
+            if (
+                source.hostname not in {"www.instagram.com", "i.instagram.com"}
+                or not source.path.startswith("/api/v1/media/")
+                or not source.path.endswith("/info/")
+            ):
+                return original_urlopen(self, request)
+
+            try:
+                response = original_urlopen(self, request)
+            except HTTPError as exc:
+                # yt-dlp discards the reason in Instagram's error JSON. Pass
+                # only the numeric age to Fishie, never the body or session ID.
+                if exc.status in {400, 403}:
+                    try:
+                        age = _instagram_minimum_age(exc.response.read(16 * 1024))
+                    except (RequestError, OSError):
+                        age = None
+                    if age is not None:
+                        self.report_warning(f"Instagram minimum age: {age}")
+                raise
+
+            # Instagram sometimes returns a 200 HTML login page instead of
+            # media JSON. yt-dlp otherwise only reports a JSON parsing error.
+            target = urllib.parse.urlsplit(getattr(response, "url", ""))
+            if target.hostname in {
+                "www.instagram.com",
+                "instagram.com",
+                "i.instagram.com",
+            } and (target.path == "/" or target.path.startswith("/accounts/login")):
+                self.report_warning("Instagram media request redirected to login")
+            return response
 
         YoutubeDL.urlopen = guarded_urlopen  # type: ignore[method-assign]
 
@@ -207,8 +279,8 @@ def _install_guards() -> None:
             return original_redirect(self, request, fp, code, msg, headers, newurl)
 
         RedirectHandler.redirect_request = guarded_redirect  # type: ignore[method-assign]
-    except ImportError:
-        return
+    except ImportError as error:
+        raise RuntimeError("The required yt-dlp network guards are unavailable.") from error
 
     try:
         import requests
@@ -230,10 +302,12 @@ def _install_guards() -> None:
 
 
 def main() -> None:
+    import sys
+
     _install_guards()
     from yt_dlp import main as yt_dlp_main
 
-    yt_dlp_main()
+    yt_dlp_main(["--ignore-config", "--downloader", "native", *sys.argv[1:]])
 
 
 if __name__ == "__main__":

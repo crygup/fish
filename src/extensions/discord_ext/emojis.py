@@ -13,6 +13,7 @@ from discord.ext import commands
 
 from core import Cog, is_operational_guild
 from core.handoff import is_legacy_instance
+from extensions.media_effects.processing import animated_emoji
 from utils import (
     EMOJI_RE,
     SimplePages,
@@ -23,6 +24,7 @@ from utils import (
     to_image,
     to_thread,
 )
+from utils.converters import is_gif_page, resolve_gif_page
 
 CUSTOM_EMOJI_STATS_RE = re.compile(r"^<a?:[A-Za-z0-9_~]+:(\d+)>$")
 
@@ -74,7 +76,7 @@ class Emojis(Cog):
             return
         if self.bot.db_cache.user_tracking_opted_out(message.author.id, "emoji"):
             return
-        if "emoji" in self.bot.db_cache.get_opted_out(message.guild.id):
+        if not self.bot.db_cache.guild_tracking_enabled(message.guild.id, "emoji"):
             return
 
         occurrences = _emoji_occurrences(message.content)
@@ -522,9 +524,18 @@ class Emojis(Cog):
     async def emoji_create(self, ctx: GuildContext, name: str, url: str):
         """Create a custom emoji from an image URL."""
         try:
+            url = url.strip("<>")
+            gif_page = is_gif_page(url)
+            url = await resolve_gif_page(ctx, url)
             image = await to_image(ctx.session, url, bytes=True)
             if isinstance(image, BytesIO):
                 raise commands.BadArgument("Invalid image.")
+            if gif_page:
+                try:
+                    async with ctx.bot.media_semaphore:
+                        image = await animated_emoji(image)
+                except ValueError as exc:
+                    raise commands.BadArgument(str(exc)) from exc
 
             emoji = await ctx.guild.create_custom_emoji(
                 name=name,

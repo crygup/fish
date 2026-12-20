@@ -132,6 +132,44 @@ def _validate_response_url(base_url: str, value: object) -> str:
     return value
 
 
+async def read_temporary_media(
+    bot: Fishie, url: str, size: int, output: BinaryIO
+) -> None:
+    """Stream an existing Fishie upload into a bounded, seekable file."""
+    public = _config_value(bot, "url").rstrip("/")
+    _validate_response_url(public, url)
+    suffix = urlsplit(url).path.removeprefix(urlsplit(public).path)
+    if not re.fullmatch(
+        r"/files/[A-Za-z0-9_-]{32,64}/[A-Za-z0-9_-][A-Za-z0-9._-]{0,135}", suffix
+    ):
+        raise TemporaryMediaError("Invalid temporary file.")
+    timeout = aiohttp.ClientTimeout(total=120)
+    async with aiohttp.ClientSession(timeout=timeout, auto_decompress=False) as session:
+        for origin in _upload_urls(public):
+            try:
+                # Only use the configured origin. Never follow a redirect or
+                # forward the upload token when fetching an existing file.
+                async with session.get(
+                    origin + suffix, allow_redirects=False
+                ) as response:
+                    if response.status != 200 or response.content_length != size:
+                        continue
+                    remaining = size
+                    async for chunk in response.content.iter_chunked(1024 * 1024):
+                        remaining -= len(chunk)
+                        if remaining < 0:
+                            raise TemporaryMediaError("Unexpected temporary file size.")
+                        await asyncio.to_thread(output.write, chunk)
+                    if remaining == 0:
+                        await asyncio.to_thread(output.seek, 0)
+                        return
+            except (aiohttp.ClientError, TimeoutError):
+                pass
+            output.seek(0)
+            output.truncate()
+    raise TemporaryMediaError("The temporary file expired or is no longer available.")
+
+
 async def upload_temporary_media(
     bot: Fishie,
     data: bytes | Path | BinaryIO,
@@ -208,15 +246,16 @@ async def upload_temporary_media(
         try:
             # Only this configured internal uploader may reach the local host.
             # User-provided media URLs use the public-only connector instead.
-            async with aiohttp.ClientSession(
-                timeout=timeout
-            ) as upload_session, upload_session.post(
-                f"{upload_url}/uploads",
-                data=payload,
-                headers=headers,
-                timeout=timeout,
-                allow_redirects=False,
-            ) as response:
+            async with (
+                aiohttp.ClientSession(timeout=timeout) as upload_session,
+                upload_session.post(
+                    f"{upload_url}/uploads",
+                    data=payload,
+                    headers=headers,
+                    timeout=timeout,
+                    allow_redirects=False,
+                ) as response,
+            ):
                 if response.status != 201:
                     detail = (await response.text())[:300]
                     raise TemporaryMediaError(

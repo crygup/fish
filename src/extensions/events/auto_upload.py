@@ -20,12 +20,16 @@ from discord.ext import commands
 
 from core import Cog, is_operational_guild
 from core.handoff import is_legacy_instance
-from utils.converters import MediaConverter
+from utils.converters import MediaConverter, is_gif_page
 from utils.downloads import (
-    DIRECT_MEDIA_HOSTS,
     is_discord_media_url,
-    is_downloadable_media_page,
     normalize_download_url,
+)
+from utils.media_sites import (
+    IMAGE_SUFFIXES,
+    VIDEO_SUFFIXES,
+    is_audio_source,
+    media_site,
 )
 
 if TYPE_CHECKING:
@@ -38,9 +42,6 @@ SPAM_WINDOW_SECONDS = 30.0
 BLOCK_WINDOW_SECONDS = 5 * 60.0
 SPAM_THRESHOLD = 20
 
-_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".avif"})
-_VIDEO_SUFFIXES = frozenset({".avi", ".m4v", ".mkv", ".mov", ".mp4", ".webm"})
-
 
 def _media_type(*, filename: object = "", content_type: object = "") -> str | None:
     """Return the settings key for a media filename/content type."""
@@ -49,36 +50,35 @@ def _media_type(*, filename: object = "", content_type: object = "") -> str | No
     suffix = Path(str(filename or "").split("?", 1)[0]).suffix.casefold()
     if mime == "image/gif" or suffix == ".gif":
         return "gifs"
-    if mime.startswith("video/") or suffix in _VIDEO_SUFFIXES:
+    if mime.startswith("video/") or suffix in VIDEO_SUFFIXES:
         return "videos"
-    if mime.startswith("image/") or suffix in _IMAGE_SUFFIXES:
+    if mime.startswith("image/") or suffix in IMAGE_SUFFIXES:
         return "images"
     return None
 
 
 def _url_media_type(url: str) -> str | None:
+    if is_gif_page(url):
+        return "gifs"
+    if is_audio_source(url):
+        return "videos"
     return _media_type(filename=urlsplit(url).path)
 
 
 def _is_media_candidate_url(url: str) -> bool:
     """Accept direct media files and supported download-page URLs only."""
 
-    parsed = urlsplit(url)
-    if parsed.scheme.casefold() not in {"http", "https"}:
-        return False
-    if _url_media_type(url) is not None:
-        return True
-    hostname = (parsed.hostname or "").casefold().rstrip(".")
-    if hostname in DIRECT_MEDIA_HOSTS or is_discord_media_url(url):
-        return True
-    return is_downloadable_media_page(url)
+    return bool(media_site(url)) or is_discord_media_url(url)
 
 
 def _canonical_key(url: str) -> str:
     """Build a cheap duplicate key without retaining query-string metadata."""
 
     parsed = urlsplit(normalize_download_url(url))
-    return parsed._replace(query="", fragment="").geturl().casefold()
+    # Share selectors (e.g. Drive file IDs) can be the only difference between items.
+    if is_discord_media_url(url):
+        parsed = parsed._replace(query="")
+    return parsed._replace(fragment="").geturl()
 
 
 class AutoUpload(Cog):
@@ -169,6 +169,10 @@ class AutoUpload(Cog):
         # so do not submit its preview a second time.  Embed-only messages are
         # still supported when no media URL was written in the content.
         if len(result) == content_start:
+            for link in MediaConverter.message_links(message):
+                add_url(link)
+            if len(result) > content_start:
+                return result
             for url in MediaConverter._message_media_urls(message):
                 add_url(url)
         return result
@@ -261,7 +265,16 @@ class AutoUpload(Cog):
         ):
             return
         candidates = self._collect(message)
-        if not candidates:
+        if not candidates or not self.bot.operations.accepting:
+            return
+        with self.bot.operations.track("uploads"):
+            await self._auto_upload(message, candidates)
+
+    async def _auto_upload(
+        self, message: discord.Message, candidates: list[tuple[str, Any]]
+    ) -> None:
+        ctx: Context = await self.bot.get_context(message)  # type: ignore[assignment]
+        if ctx.command is not None:
             return
         allowed = self._allowed_media(self.bot, message.channel.id)
         if not allowed:
@@ -318,20 +331,32 @@ class AutoUpload(Cog):
         fun = self.bot.get_cog("Fun")
         if fun is None:
             return
-        ctx: Context = await self.bot.get_context(message)  # type: ignore[assignment]
+        # Don't load the optional Fun extension just to register this listener.
+        from extensions.fun.upload_progress import UploadProgress
+
+        def reserve_extra(count: int) -> bool:
+            recent, _ = self._record_attempts(key, count, time.monotonic())
+            return recent < SPAM_THRESHOLD and (
+                bucket is None or not bucket.update_rate_limit(tokens=count)
+            )
+
+        progress = UploadProgress(ctx, len(filtered), reserve_extra=reserve_extra)
         for kind, value in filtered:
+            remaining = progress.remaining
             try:
                 if kind == "attachment":
                     await fun._route_attachment(  # type: ignore[attr-defined]
                         ctx,
                         value,
                         allowed_media=allowed,
+                        progress=progress,
                     )
                 else:
                     await fun._route_url(  # type: ignore[attr-defined]
                         ctx,
                         str(value),
                         allowed_media=allowed,
+                        progress=progress,
                     )
             except commands.CommandError as error:
                 self.bot.logger.info(
@@ -341,6 +366,11 @@ class AutoUpload(Cog):
                 self.bot.logger.exception(
                     "Auto-upload failed for message %s", message.id
                 )
+            else:
+                continue
+            # A failed progress edit isn't a second failure of the file itself.
+            if progress.remaining == remaining:
+                await progress.skip("I couldn't prepare that file for review.")
 
     @commands.Cog.listener("on_message")
     async def auto_upload(self, message: discord.Message) -> None:

@@ -31,6 +31,7 @@ from utils.downloads import (
     normalize_download_url,
 )
 from utils.errors import DownloadError
+from utils.ffmpeg import FILE_INPUT
 from utils.functions import get_or_fetch_user
 from utils.network import (
     REDIRECT_STATUSES,
@@ -44,6 +45,7 @@ from utils.vars import base_header
 
 from .library_uploads import post_media_condition, resolve_library_filters
 from .upload_limits import consume_manual_uploads, manual_upload_lock
+from .upload_progress import UploadProgress
 from .video import VideoCommands
 
 if TYPE_CHECKING:
@@ -595,6 +597,7 @@ class PostCommands:
                 "-loglevel",
                 "error",
                 "-y",
+                *FILE_INPUT,
                 "-i",
                 str(video_path),
                 "-vf",
@@ -659,6 +662,7 @@ class PostCommands:
                 "-loglevel",
                 "error",
                 "-y",
+                *FILE_INPUT,
                 "-i",
                 str(path),
                 "-vf",
@@ -1020,6 +1024,10 @@ class PostCommands:
         # attachment as the canonical source so it cannot be submitted twice.
         if attachments:
             return attachments, []
+
+        page = MediaConverter.message_gif_page(replied)
+        if page:
+            return [], [normalize_download_url(page)]
 
         try:
             content_url = await MediaConverter()._message_content_media_url(
@@ -2048,8 +2056,8 @@ class PostCommands:
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        async with lock:
-            async with ctx.typing():
+        with ctx.bot.operations.track("uploads"):
+            async with lock, ctx.typing():
                 await self._post_upload_impl(ctx, media, attachment)
 
     async def _submit_post(
@@ -2060,6 +2068,13 @@ class PostCommands:
         attachment: discord.Attachment | None = None,
         allowed_media: set[str] | None = None,
     ) -> bool:
+        blocked = await self.bot.pool.fetchval(
+            "SELECT 1 FROM post_upload_blocks WHERE user_id = $1", ctx.author.id
+        )
+        if blocked:
+            raise commands.BadArgument(
+                "You are blocked from submitting posts to Fishie."
+            )
         temporary_path: Path | None = None
         upload_path: Path | None = None
         if media_url is not None:
@@ -2219,20 +2234,7 @@ class PostCommands:
         ctx: Context,
         media: str | None = None,
         attachment: discord.Attachment | None = None,
-        *,
-        _allow_message_attachments: bool = True,
-        allowed_media: set[str] | None = None,
-        _enforce_rate_limit: bool = True,
     ) -> None:
-        blocked = await self.bot.pool.fetchval(
-            "SELECT 1 FROM post_upload_blocks WHERE user_id = $1", ctx.author.id
-        )
-        if blocked:
-            await ctx.send(
-                "You are blocked from submitting posts to Fishie.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
         media_urls = (
             tuple(
                 normalize_download_url(candidate)
@@ -2250,14 +2252,10 @@ class PostCommands:
             )
             return
         message = getattr(ctx, "message", None)
-        message_attachments = (
-            tuple(
-                candidate
-                for candidate in getattr(message, "attachments", ())
-                if isinstance(candidate, discord.Attachment)
-            )
-            if _allow_message_attachments
-            else ()
+        message_attachments = tuple(
+            candidate
+            for candidate in getattr(message, "attachments", ())
+            if isinstance(candidate, discord.Attachment)
         )
         if media_urls and (attachment is not None or message_attachments):
             await ctx.send(
@@ -2295,52 +2293,19 @@ class PostCommands:
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        if _enforce_rate_limit:
-            retry_after = consume_manual_uploads(ctx, len(attachments) + len(urls))
-            if retry_after:
-                await ctx.send(
-                    f"You can upload up to 20 media files per minute. Try again in {retry_after:.0f} seconds.",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-        succeeded = 0
-        failures: list[str] = []
-        for candidate in attachments:
-            try:
-                submitted = await self._submit_post(
-                    ctx,
-                    attachment=candidate,
-                    allowed_media=allowed_media,
-                )
-            except commands.BadArgument as error:
-                failures.append(str(error))
-            else:
-                succeeded += int(submitted)
-        for url in urls:
-            try:
-                submitted = await self._submit_post(
-                    ctx,
-                    media_url=url,
-                    allowed_media=allowed_media,
-                )
-            except commands.BadArgument as error:
-                failures.append(str(error))
-            else:
-                succeeded += int(submitted)
-        if allowed_media is not None and not succeeded and not failures:
-            # Automatic channels silently ignore media types disabled in
-            # their server settings.  Manual ``post upload`` retains its
-            # normal explanatory response because it does not pass a filter.
+        total = len(attachments) + len(urls)
+        retry_after = consume_manual_uploads(ctx, total)
+        if retry_after:
+            await ctx.send(
+                f"You can upload up to 20 media files per minute. Try again in {retry_after:.0f} seconds.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
             return
-        if succeeded:
-            response = f"{succeeded} post{'s' if succeeded != 1 else ''} sent for review. I will notify you by DM when approved or denied."
-            if failures:
-                response += "\n" + "\n".join(
-                    f"Skipped: {failure}" for failure in failures[:3]
-                )
-        else:
-            response = failures[0] if failures else "No valid image or GIF was found."
-        await ctx.send(response, allowed_mentions=discord.AllowedMentions.none())
+        progress = UploadProgress(ctx, total)
+        for candidate in attachments:
+            await progress.submit("post", self._submit_post(ctx, attachment=candidate))
+        for url in urls:
+            await progress.submit("post", self._submit_post(ctx, media_url=url))
 
     @post.command(name="delete")
     @app_commands.describe(

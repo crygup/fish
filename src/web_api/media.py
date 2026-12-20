@@ -8,11 +8,13 @@ import json
 import math
 import mimetypes
 import re
+from collections.abc import AsyncIterator
 from typing import Any
 
 from discord.ext import commands
 from fastapi import (
     APIRouter,
+    Depends,
     Header,
     HTTPException,
     Query,
@@ -135,17 +137,31 @@ async def media_audio_effect_catalog(
     }
 
 
-@router.post("/media/effects/{effect}")
+async def _media_request(
+    x_api_key: str | None = Header(None, alias="X-API-Key"),
+) -> AsyncIterator[None]:
+    """Keep admission open from the authenticated request through response delivery."""
+    _require_media_api_key(x_api_key)
+    bot = api_state.bot_ref
+    if bot is None or not bot.operations.accepting:
+        raise HTTPException(
+            503,
+            "Media processing temporarily unavailable",
+            headers={"Retry-After": "30"},
+        )
+    with bot.operations.track("media"):
+        yield
+
+
+@router.post("/media/effects/{effect}", dependencies=[Depends(_media_request)])
 async def apply_media_effect_api(
     effect: str,
     request: Request,
     media_url: str | None = Query(None, max_length=2_048),
     secondary_media_url: str | None = Query(None, max_length=2_048),
     options: str = Query("{}"),
-    x_api_key: str | None = Header(None, alias="X-API-Key"),
 ):
     """Apply one media effect to a public URL or a raw uploaded file."""
-    _require_media_api_key(x_api_key)
     normalized = effect.casefold().strip()
     normalized = api_state.MEDIA_API_ALIASES.get(normalized, normalized)
     if normalized not in api_state.MEDIA_API_EFFECTS:
