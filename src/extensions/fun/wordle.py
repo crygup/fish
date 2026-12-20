@@ -14,6 +14,7 @@ import random
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable, Literal, Sequence
@@ -62,6 +63,7 @@ def load_wordle_words(path: Path = WORDLE_PATH) -> tuple[str, ...]:
 
 
 WORDLE_WORDS = load_wordle_words()
+_VALID_GUESSES = frozenset(WORDLE_WORDS)
 
 
 def evaluate_guess(answer: str, guess: str) -> tuple[LetterState, ...]:
@@ -147,7 +149,9 @@ class WordleGame:
     def duration_seconds(self) -> float:
         return max(0.0, (discord.utils.utcnow() - self.started_at).total_seconds())
 
-    def submit(self, raw_guess: str, words: set[str] | frozenset[str]) -> GuessState:
+    def submit(
+        self, raw_guess: str, words: set[str] | frozenset[str] = _VALID_GUESSES
+    ) -> GuessState:
         """Validate and record a guess, returning its letter states."""
 
         guess = raw_guess.strip().casefold()
@@ -189,7 +193,7 @@ def new_wordle_game(
         raise RuntimeError("The Wordle word list is empty.")
     chooser = rng or random
     selected = answer.casefold() if answer else chooser.choice(words)
-    if selected not in words:
+    if selected not in _VALID_GUESSES:
         raise ValueError("The Wordle answer must be in the configured word list.")
     return WordleGame(
         user_id=user_id,
@@ -219,6 +223,15 @@ def _state_colour(state: LetterState, colourblind: bool) -> tuple[int, int, int]
 
 
 def render_wordle_board(game: WordleGame) -> BytesIO:
+    return _draw_wordle_board(game.guesses, game.colourblind_mode)
+
+
+@lru_cache(maxsize=1)
+def _blank_board() -> bytes:
+    return _draw_wordle_board((), False).getvalue()
+
+
+def _draw_wordle_board(guesses: Sequence[GuessState], colourblind: bool) -> BytesIO:
     """Render a Wordle board to a PNG suitable for a Discord attachment."""
 
     cell = 86
@@ -227,14 +240,15 @@ def render_wordle_board(game: WordleGame) -> BytesIO:
     margin_y = 42
     width = margin_x * 2 + WORD_LENGTH * cell + (WORD_LENGTH - 1) * gap
     height = margin_y * 2 + MAX_ATTEMPTS * cell + (MAX_ATTEMPTS - 1) * gap + 56
-    image = np.full((height, width, 3), (31, 33, 36), dtype=np.uint8)
+    image = np.empty((height, width, 3), dtype=np.uint8)
+    cv2.rectangle(image, (0, 0), (width - 1, height - 1), (31, 33, 36), -1)
 
     # The OpenCV default font is intentionally used here.  Guesses are ASCII
     # letters, so it renders consistently in the container without relying on
     # a host-specific font file.
     for row in range(MAX_ATTEMPTS):
         y = margin_y + row * (cell + gap)
-        guess = game.guesses[row] if row < len(game.guesses) else None
+        guess = guesses[row] if row < len(guesses) else None
         for column in range(WORD_LENGTH):
             x = margin_x + column * (cell + gap)
             if guess is None:
@@ -242,7 +256,7 @@ def render_wordle_board(game: WordleGame) -> BytesIO:
                 letter = ""
             else:
                 word, states = guess
-                fill = _state_colour(states[column], game.colourblind_mode)
+                fill = _state_colour(states[column], colourblind)
                 letter = word[column].upper()
             cv2.rectangle(image, (x, y), (x + cell, y + cell), fill, thickness=-1)
             if letter:
@@ -324,7 +338,6 @@ class WordleBoardView(discord.ui.LayoutView):
         self.on_guess = on_guess
         self.on_timeout_callback = on_timeout
         self.on_give_up_callback = on_give_up
-        self.board_file = discord.File(render_wordle_board(game), filename="wordle.png")
         self.display = discord.ui.TextDisplay(self._text())
         self.guess_button = discord.ui.Button(
             label="Enter guess", style=discord.ButtonStyle.secondary
@@ -358,9 +371,15 @@ class WordleBoardView(discord.ui.LayoutView):
         self.display.content = self._text()
         self.guess_button.disabled = self.game.completed
         self.give_up_button.disabled = self.game.completed
-        self.board_file = discord.File(
-            render_wordle_board(self.game), filename="wordle.png"
-        )
+
+    async def render_file(self) -> discord.File:
+        if self.game.guesses:
+            image = await asyncio.to_thread(
+                _draw_wordle_board, tuple(self.game.guesses), self.game.colourblind_mode
+            )
+        else:
+            image = BytesIO(await asyncio.to_thread(_blank_board))
+        return discord.File(image, filename="wordle.png")
 
     async def _open_modal(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.game.user_id:
@@ -400,7 +419,7 @@ class WordleBoardView(discord.ui.LayoutView):
         self.refresh()
         await interaction.response.edit_message(
             view=self,
-            attachments=[self.board_file],
+            attachments=[await self.render_file()],
             allowed_mentions=discord.AllowedMentions.none(),
         )
 

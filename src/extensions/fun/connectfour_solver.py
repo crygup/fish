@@ -12,11 +12,17 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Literal
 
+try:
+    import fish_native
+except ModuleNotFoundError:  # Source checkouts without a native build.
+    fish_native = None
+
 ROWS = 6
 COLS = 7
 STRIDE = ROWS + 1
 WIN_SCORE = 1_000_000
 INFINITY = WIN_SCORE + 100_000
+_LIVE_TIME_LIMIT = 0.2 if fish_native is not None else 0.6
 
 Board = list[list[str | None]]
 
@@ -169,16 +175,16 @@ class _Solver:
         return tuple(columns)
 
     @staticmethod
-    def _threat_value(empty: int, playable: int, *, owner_is_yellow: bool) -> int:
+    def _threat_value(empty: int, playable: int, *, owner_is_red: bool) -> int:
         if empty & playable:
             return 1_200
         bit_index = empty.bit_length() - 1
         level_from_bottom = bit_index % STRIDE
-        yellow_controls_parity = level_from_bottom % 2 == 0
-        # Odd rows from the bottom favor the opening (yellow) player, while
-        # even rows favor red. This is not a proof by itself, so it remains a
+        red_controls_parity = level_from_bottom % 2 == 0
+        # Odd rows from the bottom favor the opening (red) player, while
+        # even rows favor yellow. This is not a proof by itself, so it remains a
         # modest leaf-evaluation bonus rather than overriding searched tactics.
-        parity_bonus = 90 if yellow_controls_parity == owner_is_yellow else 20
+        parity_bonus = 90 if red_controls_parity == owner_is_red else 20
         return 100 + parity_bonus
 
     @classmethod
@@ -188,7 +194,7 @@ class _Solver:
         opponent: int,
         mask: int,
         *,
-        current_is_yellow: bool,
+        current_is_red: bool,
     ) -> int:
         score = 0
         center_mask = _COLUMN_MASKS[COLS // 2]
@@ -208,7 +214,7 @@ class _Solver:
             if own:
                 if own == 3:
                     score += cls._threat_value(
-                        empty, playable, owner_is_yellow=current_is_yellow
+                        empty, playable, owner_is_red=current_is_red
                     )
                 elif own == 2:
                     score += 36
@@ -217,7 +223,7 @@ class _Solver:
             elif enemy:
                 if enemy == 3:
                     score -= cls._threat_value(
-                        empty, playable, owner_is_yellow=not current_is_yellow
+                        empty, playable, owner_is_red=not current_is_red
                     )
                 elif enemy == 2:
                     score -= 36
@@ -241,7 +247,7 @@ class _Solver:
         alpha: int,
         beta: int,
         ply: int,
-        current_is_yellow: bool,
+        current_is_red: bool,
     ) -> int:
         self._check_time()
         if _has_won(opponent):
@@ -261,10 +267,10 @@ class _Solver:
                 current,
                 opponent,
                 mask,
-                current_is_yellow=current_is_yellow,
+                current_is_red=current_is_red,
             )
 
-        key = (current, opponent, current_is_yellow)
+        key = (current, opponent, current_is_red)
         entry = self.table.get(key)
         if entry is not None and entry.depth >= depth:
             if entry.bound is _Bound.EXACT:
@@ -302,7 +308,7 @@ class _Solver:
                 -beta,
                 -alpha,
                 ply + 1,
-                not current_is_yellow,
+                not current_is_red,
             )
             if score > best_score:
                 best_score = score
@@ -337,7 +343,7 @@ def score_moves(
     ai_color: str,
     *,
     max_depth: int | None = None,
-    time_limit: float | None = 0.6,
+    time_limit: float | None = _LIVE_TIME_LIMIT,
 ) -> tuple[ScoredMove, ...]:
     """Score every legal move, best first, without mutating ``board``.
 
@@ -353,8 +359,6 @@ def score_moves(
     if _has_won(ai_bits) or _has_won(opponent_bits):
         raise ValueError("The Connect Four game has already ended.")
 
-    deadline = None if time_limit is None else time.monotonic() + max(0.01, time_limit)
-    solver = _Solver(deadline)
     empty_cells = ROWS * COLS - mask.bit_count()
     if max_depth is not None:
         target_depth = max_depth
@@ -369,55 +373,28 @@ def score_moves(
 
     immediate_wins = set(_winning_columns(ai_bits, mask))
     opponent_wins = set(_winning_columns(opponent_bits, mask))
-    completed: dict[int, int] = {}
-    completed_depth = 0
-
-    for depth in range(1, target_depth + 1):
-        iteration: dict[int, int] = {}
-        try:
-            for column in columns:
-                if column in immediate_wins:
-                    iteration[column] = WIN_SCORE - 1
-                    continue
-                if opponent_wins and column not in opponent_wins:
-                    iteration[column] = -WIN_SCORE + 2
-                    continue
-                move = _move_bit(mask, column)
-                iteration[column] = -solver.negamax(
-                    opponent_bits,
-                    ai_bits | move,
-                    mask | move,
-                    depth - 1,
-                    -INFINITY,
-                    INFINITY,
-                    1,
-                    ai_color != "yellow",
-                )
-        except _SearchTimeout:
-            break
-        completed = iteration
-        completed_depth = depth
-        if immediate_wins or all(
-            abs(score) >= WIN_SCORE - 42 for score in iteration.values()
-        ):
-            break
-
-    if not completed:
-        # The first pass is deliberately cheap, but retain a deterministic and
-        # tactically safe fallback for an exceptionally tiny scheduling window.
-        for column in columns:
-            if column in immediate_wins:
-                completed[column] = WIN_SCORE - 1
-            elif opponent_wins and column not in opponent_wins:
-                completed[column] = -WIN_SCORE + 2
-            else:
-                move = _move_bit(mask, column)
-                completed[column] = -_Solver._heuristic(
-                    opponent_bits,
-                    ai_bits | move,
-                    mask | move,
-                    current_is_yellow=ai_color != "yellow",
-                )
+    if time_limit is not None:
+        time_limit = max(0.01, time_limit)
+    if fish_native is not None:
+        completed_depth, completed = fish_native.connect_four(
+            ai_bits,
+            opponent_bits,
+            ai_color == "red",
+            target_depth,
+            _WINDOWS,
+            time_limit,
+        )
+    else:
+        completed_depth, completed = _python_scores(
+            ai_bits,
+            opponent_bits,
+            ai_color == "red",
+            target_depth,
+            time_limit,
+            columns,
+            immediate_wins,
+            opponent_wins,
+        )
 
     forced_loss = len(opponent_wins) > 1
     return tuple(
@@ -436,10 +413,60 @@ def score_moves(
             ),
         )
         for column, score in sorted(
-            completed.items(),
+            completed,
             key=lambda item: (-item[1], _CENTER_RANK[item[0]]),
         )
     )
+
+
+def _python_scores(
+    ai_bits: int,
+    opponent_bits: int,
+    ai_is_red: bool,
+    target_depth: int,
+    time_limit: float | None,
+    columns: tuple[int, ...],
+    immediate_wins: set[int],
+    opponent_wins: set[int],
+) -> tuple[int, list[tuple[int, int]]]:
+    deadline = None if time_limit is None else time.monotonic() + time_limit
+    solver = _Solver(deadline)
+    mask = ai_bits | opponent_bits
+    completed: list[tuple[int, int]] = []
+    completed_depth = 0
+
+    for depth in range(1, target_depth + 1):
+        iteration: list[tuple[int, int]] = []
+        try:
+            for column in columns:
+                if column in immediate_wins:
+                    score = WIN_SCORE - 1
+                elif opponent_wins and column not in opponent_wins:
+                    score = -WIN_SCORE + 2
+                else:
+                    move = _move_bit(mask, column)
+                    score = -solver.negamax(
+                        opponent_bits,
+                        ai_bits | move,
+                        mask | move,
+                        depth - 1,
+                        -INFINITY,
+                        INFINITY,
+                        1,
+                        not ai_is_red,
+                    )
+                iteration.append((column, score))
+        except _SearchTimeout:
+            break
+        completed = iteration
+        completed_depth = depth
+        if immediate_wins or all(
+            abs(score) >= WIN_SCORE - 42 for _, score in iteration
+        ):
+            break
+
+    # The first pass takes at most seven nodes; the timer is checked every 1024.
+    return completed_depth, completed
 
 
 def choose_best_move(
@@ -447,7 +474,7 @@ def choose_best_move(
     ai_color: str,
     *,
     max_depth: int | None = None,
-    time_limit: float | None = 0.6,
+    time_limit: float | None = _LIVE_TIME_LIMIT,
 ) -> int:
     """Return the deterministic best move; intentional blunders belong upstream."""
 

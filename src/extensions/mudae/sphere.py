@@ -4,7 +4,8 @@ import asyncio
 import math
 import random
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from functools import lru_cache
 from itertools import combinations
 from typing import TYPE_CHECKING, Optional, Set, Tuple
@@ -33,6 +34,11 @@ from utils.emojis import (
     spY,
     spY2,
 )
+
+try:
+    import fish_native
+except ModuleNotFoundError:
+    fish_native = None
 
 if TYPE_CHECKING:
     from extensions.context import Context
@@ -332,45 +338,34 @@ OQ_NEIGHBORS = tuple(
 )
 
 
-def _oq_layouts(revealed: dict[int, str]) -> list[frozenset[int]]:
-    """Return every four-target layout compatible with the revealed OQ clues."""
-    targets = {
-        position for position, color in revealed.items() if color in {"purple", "red"}
-    }
-    if len(targets) > OQ_TARGET_TOTAL:
-        return []
-    if sum(color == "red" for color in revealed.values()) > 1:
-        return []
+_OQ_MASKS = tuple(sum(1 << cell for cell in row) for row in OQ_NEIGHBORS)
 
-    remaining = OQ_TARGET_TOTAL - len(targets)
-    candidates = [
-        position
-        for position in range(GRID_SIZE * GRID_SIZE)
-        if position not in revealed
-    ]
-    if remaining > len(candidates):
-        return []
 
+def _oq_counts(
+    targets: set[int], unknown: list[int], revealed: dict[int, str]
+) -> list[list[int]]:
+    """Histogram per cell: zero to four adjacent targets, or a direct hit."""
+    fixed = sum(1 << pos for pos in targets)
     clues = [
-        (position, OQ_CLUE_VALUES[color])
-        for position, color in revealed.items()
-        if color in OQ_CLUE_VALUES
+        (_OQ_MASKS[pos], OQ_CLUE_VALUES[colour])
+        for pos, colour in revealed.items()
+        if colour in OQ_CLUE_VALUES
     ]
-    layouts: list[frozenset[int]] = []
-    for selected in combinations(candidates, remaining):
-        layout = frozenset(targets.union(selected))
-        if all(
-            sum(neighbor in layout for neighbor in OQ_NEIGHBORS[position]) == value
-            for position, value in clues
-        ):
-            layouts.append(layout)
-    return layouts
+    if fish_native is not None:
+        return fish_native.oq_counts(
+            fixed, sum(1 << pos for pos in unknown), clues, _OQ_MASKS
+        )
 
-
-def _oq_outcome(layout: frozenset[int], position: int) -> str | int:
-    if position in layout:
-        return "target"
-    return sum(neighbor in layout for neighbor in OQ_NEIGHBORS[position])
+    counts = [[0] * 6 for _ in _OQ_MASKS]
+    for selected in combinations(unknown, OQ_TARGET_TOTAL - len(targets)):
+        mask = fixed | sum(1 << pos for pos in selected)
+        if all((mask & neighbors).bit_count() == n for neighbors, n in clues):
+            for pos in unknown:
+                outcome = (
+                    5 if mask & (1 << pos) else (mask & _OQ_MASKS[pos]).bit_count()
+                )
+                counts[pos][outcome] += 1
+    return counts
 
 
 def _oq_best_clicks(revealed: dict[int, str]) -> list[int]:
@@ -391,22 +386,16 @@ def _oq_best_clicks(revealed: dict[int, str]) -> list[int]:
     ):
         return []
 
-    layouts = _oq_layouts(revealed)
-    if not layouts:
+    unknown = [pos for pos in range(GRID_SIZE**2) if pos not in revealed]
+    if not unknown:
         return []
-
-    unknown = [
-        position
-        for position in range(GRID_SIZE * GRID_SIZE)
-        if position not in revealed
-    ]
-    frequencies = {
-        position: sum(position in layout for layout in layouts) for position in unknown
-    }
+    counts = _oq_counts(targets, unknown, revealed)
+    total = sum(counts[unknown[0]])
+    if not total:
+        return []
+    frequencies = {pos: counts[pos][5] for pos in unknown}
     guaranteed = [
-        position
-        for position, frequency in frequencies.items()
-        if frequency == len(layouts)
+        position for position, frequency in frequencies.items() if frequency == total
     ]
     if guaranteed:
         return sorted(
@@ -416,17 +405,13 @@ def _oq_best_clicks(revealed: dict[int, str]) -> list[int]:
 
     ranked: list[Tuple[int, float, float, float]] = []
     for position in unknown:
-        outcomes: dict[str | int, int] = {}
-        for layout in layouts:
-            outcome = _oq_outcome(layout, position)
-            outcomes[outcome] = outcomes.get(outcome, 0) + 1
-
         entropy = 0.0
-        for count in outcomes.values():
-            probability = count / len(layouts)
-            entropy -= probability * math.log2(probability)
+        for count in counts[position]:
+            if count:
+                probability = count / total
+                entropy -= probability * math.log2(probability)
 
-        target_chance = frequencies[position] / len(layouts)
+        target_chance = frequencies[position] / total
         score = entropy + target_chance * 1.5
         ranked.append((position, score, target_chance, entropy))
 
@@ -462,12 +447,10 @@ OT_COMMON_SHIPS: tuple[tuple[str, int], ...] = (
     ("yellow", 3),
 )
 OT_BOARD_MASK = (1 << (GRID_SIZE * GRID_SIZE)) - 1
-OT_LAYOUT_NODE_LIMIT = 1_000_000
 OT_COLOR_COUNT_RE = re.compile(
     r"number\s+of\s+different\s+colors?\s*:\s*" r"(?:\*\*)?(\d+)(?:\*\*)?",
     re.I,
 )
-OT_INITIAL_SAMPLE_COUNT = 10_000
 
 
 @lru_cache(maxsize=8)
@@ -512,128 +495,70 @@ def _ot_layout_statistics(
     number_colors: int,
     revealed_items: tuple[tuple[int, str], ...],
 ) -> tuple[int, tuple[int, ...], bool]:
-    """Return ``(valid_layouts, blue_counts, complete)`` for an OT board.
-
-    ``blue_counts[position]`` is the number of enumerated valid layouts where
-    that position is blue.  Enumeration is intentionally bounded so a board
-    with no clues cannot block the bot's event loop indefinitely; callers only
-    label cells as guaranteed safe/dangerous when ``complete`` is true.
-    """
-
-    if not 6 <= number_colors <= 9:
-        return 0, (0,) * (GRID_SIZE * GRID_SIZE), True
+    """Count all compatible layouts, without a traversal-order cutoff."""
+    empty = (0,) * (GRID_SIZE**2)
+    if not 6 <= number_colors <= 9 or any(not 0 <= i < 25 for i, _ in revealed_items):
+        return 0, empty, True
 
     required, blue_mask = _ot_required_masks(revealed_items)
-    # ``number_colors`` includes blue and the three fixed ships.  The number
-    # of rare ships is therefore N - 4.
-    rare_count = number_colors - 4
-    common_names = {name for name, _ in OT_COMMON_SHIPS}
-    rare_names = sorted(
-        colour for colour in required if colour not in common_names and colour != "blue"
-    )
-    if len(rare_names) > rare_count:
-        return 0, (0,) * (GRID_SIZE * GRID_SIZE), True
+    named = dict(OT_COMMON_SHIPS)
+    for colour in required:
+        named.setdefault(colour, 2)
+    rares = number_colors - 1 - len(named)
+    if rares < 0:
+        return 0, empty, True
 
-    all_lines = {
-        length: _ot_line_masks(length)
-        for length in {length for _, length in OT_COMMON_SHIPS} | {2}
-    }
-    layouts = 0
-    nodes = 0
-    blue_counts = [0] * (GRID_SIZE * GRID_SIZE)
-    truncated = False
+    # A tag identifies a named line. Tag zero is any unseen rare colour;
+    # counting these as identical avoids counting permutations of unseen names.
+    nonblue = sum(required.values())
+    starts: list[list[tuple[int, int]]] = [[] for _ in empty]
+    for index, (colour, length) in enumerate(named.items()):
+        own = required.get(colour, 0)
+        for mask in _ot_line_masks(length):
+            if mask & (blue_mask | nonblue) == own:
+                starts[(mask & -mask).bit_length() - 1].append((mask, 1 << index))
+    if rares:
+        for mask in _ot_line_masks(2):
+            if not mask & (blue_mask | nonblue):
+                starts[(mask & -mask).bit_length() - 1].append((mask, 0))
 
-    nonblue_mask = 0
-    for mask in required.values():
-        nonblue_mask |= mask
+    tags = (1 << len(named)) - 1
+    if fish_native is not None:
+        count, blue = fish_native.ot_counts(starts, nonblue, tags, rares)
+        return count, tuple(blue), True
 
-    def candidates(colour: str, length: int, occupied: int) -> tuple[int, ...]:
-        required_mask = required.get(colour, 0)
-        # Every revealed non-blue cell belongs to its own colour's line.  A
-        # candidate for another colour must not cross those cells; omitting
-        # this constraint created impossible layouts and made the solver mark
-        # blue cells as safe (or safe cells as dangerous).
-        other_revealed = nonblue_mask ^ required_mask
-        return tuple(
-            mask
-            for mask in all_lines[length]
-            if mask & occupied == 0
-            and mask & blue_mask == 0
-            and mask & other_revealed == 0
-            and mask & required_mask == required_mask
-        )
-
-    def emit(occupied: int) -> None:
-        nonlocal layouts, nodes, truncated
-        if nodes >= OT_LAYOUT_NODE_LIMIT:
-            truncated = True
-            return
-        nodes += 1
-        layouts += 1
-        blue = OT_BOARD_MASK ^ occupied
-        for position in range(GRID_SIZE * GRID_SIZE):
-            if blue & (1 << position):
-                blue_counts[position] += 1
-
-    def choose_unknown_rare(start: int, remaining: int, occupied: int) -> None:
-        nonlocal nodes, truncated
-        if truncated:
-            return
-        if remaining == 0:
-            emit(occupied)
-            return
-        masks = all_lines[2]
-        # Not enough masks remain to fill the requested number of ships.
-        if len(masks) - start < remaining:
-            return
-        for index in range(start, len(masks)):
-            if truncated:
-                return
-            mask = masks[index]
-            if mask & occupied or mask & blue_mask or mask & nonblue_mask:
+    # Local Python-only installs use the same recurrence. Always decide the
+    # first free cell next, so a layout can only be reached in one order.
+    @lru_cache(maxsize=None)
+    def solve(free: int, left: int, unseen: int) -> tuple[int, tuple[int, ...]]:
+        if not free:
+            return int(not left and not unseen), empty
+        bit = free & -free
+        pos = bit.bit_length() - 1
+        total, counts = (0, empty) if nonblue & bit else solve(free ^ bit, left, unseen)
+        blue_counts = list(counts)
+        blue_counts[pos] = total
+        for line, tag in starts[pos]:
+            if free & line != line or not (left & tag if tag else unseen):
                 continue
-            choose_unknown_rare(index + 1, remaining - 1, occupied | mask)
+            n, sub = solve(free ^ line, left ^ tag, unseen - int(not tag))
+            if n:
+                total += n
+                for i, value in enumerate(sub):
+                    blue_counts[i] += value
+        return total, tuple(blue_counts)
 
-    def choose_known_rare(index: int, occupied: int) -> None:
-        if truncated:
-            return
-        if index >= len(rare_names):
-            choose_unknown_rare(0, rare_count - len(rare_names), occupied)
-            return
-        colour = rare_names[index]
-        for mask in candidates(colour, 2, occupied):
-            choose_known_rare(index + 1, occupied | mask)
-            if truncated:
-                return
-
-    def choose_common(index: int, occupied: int) -> None:
-        if truncated:
-            return
-        if index >= len(OT_COMMON_SHIPS):
-            choose_known_rare(0, occupied)
-            return
-        colour, length = OT_COMMON_SHIPS[index]
-        for mask in candidates(colour, length, occupied):
-            choose_common(index + 1, occupied | mask)
-            if truncated:
-                return
-
-    choose_common(0, 0)
-    return layouts, tuple(blue_counts), not truncated
+    try:
+        count, counts = solve(OT_BOARD_MASK, tags, rares)
+        return count, counts, True
+    finally:
+        solve.cache_clear()
 
 
 def _ot_recommendations(
     revealed: dict[int, str], number_colors: int
 ) -> tuple[set[int], set[int], list[int], dict[int, float], bool]:
     """Return safe cells, dangerous cells, ranked moves and blue probabilities."""
-
-    # With no clues every valid board must be considered.  That search is much
-    # larger than the useful incremental searches after the first click, so use
-    # a deterministic sample for the initial ranking.  The result is marked
-    # incomplete and therefore never labels a sampled cell as guaranteed safe
-    # or dangerous.
-    if not revealed:
-        return _ot_initial_recommendations(number_colors)
 
     revealed_items = tuple(
         sorted(
@@ -649,19 +574,8 @@ def _ot_recommendations(
         return set(), set(), [], {}, complete
 
     probabilities = {position: blue_counts[position] / layouts for position in unknown}
-    # A bounded sample is useful for ranking, but not safe enough to claim a
-    # cell is guaranteed.  Only classify strict 0/1 probabilities from a full
-    # enumeration as green/red.
-    safe = (
-        {position for position in unknown if blue_counts[position] == 0}
-        if complete
-        else set()
-    )
-    danger = (
-        {position for position in unknown if blue_counts[position] == layouts}
-        if complete
-        else set()
-    )
+    safe = {position for position in unknown if blue_counts[position] == 0}
+    danger = {position for position in unknown if blue_counts[position] == layouts}
     # Never offer a cell that is provably blue as a recommendation.  When all
     # remaining cells are forced blue there simply is no useful click to show.
     candidates = safe if safe else unknown - danger
@@ -728,41 +642,6 @@ def _ot_random_layout(
     for position in range(GRID_SIZE * GRID_SIZE):
         layout.setdefault(position, "blue")
     return layout
-
-
-@lru_cache(maxsize=8)
-def _ot_initial_recommendations(
-    number_colors: int,
-) -> tuple[set[int], set[int], list[int], dict[int, float], bool]:
-    """Return a quick, deterministic first-click ranking.
-
-    Exact enumeration is useful once clues constrain the board, but an empty
-    board has hundreds of thousands (or millions) of layouts.  Sampling valid
-    layouts keeps the initial command responsive while preserving the
-    conservative contract that only exact probabilities are labelled green or
-    red.
-    """
-
-    if not 6 <= number_colors <= 9:
-        return set(), set(), [], {}, True
-    rng = random.Random(0x4F54494E ^ number_colors)
-    blue_counts = [0] * (GRID_SIZE * GRID_SIZE)
-    for _ in range(OT_INITIAL_SAMPLE_COUNT):
-        layout = _ot_random_layout(number_colors, rng=rng)
-        for position, colour in layout.items():
-            if colour == "blue":
-                blue_counts[position] += 1
-    probabilities = {
-        position: blue_counts[position] / OT_INITIAL_SAMPLE_COUNT
-        for position in range(GRID_SIZE * GRID_SIZE)
-    }
-    lowest_blue_count = min(blue_counts)
-    ranked = [
-        position
-        for position, blue_count in enumerate(blue_counts)
-        if blue_count == lowest_blue_count
-    ]
-    return set(), set(), ranked, probabilities, False
 
 
 def _possible_red_positions(revealed: dict[int, str]) -> Set[int]:
@@ -1211,6 +1090,27 @@ OT_TEXT = "You can click **4** times on the buttons below"
 class SphereCog(Cog):
     """Mudae sphere chest solver."""
 
+    @contextmanager
+    def _board_edits(self, message_id: int) -> Iterator[asyncio.Queue[list]]:
+        """Listen before solving or sending; newer full grids supersede older ones."""
+        edits: asyncio.Queue[list] = asyncio.Queue(maxsize=1)
+
+        async def receive(event: discord.RawMessageUpdateEvent) -> None:
+            if event.message_id != message_id:
+                return
+            components = event.data.get("components")
+            if not components:
+                return
+            if edits.full():
+                edits.get_nowait()
+            edits.put_nowait(components)
+
+        self.bot.add_listener(receive, "on_raw_message_edit")
+        try:
+            yield edits
+        finally:
+            self.bot.remove_listener(receive, "on_raw_message_edit")
+
     def _parse_sphere_components_tolerant(
         self, components: list
     ) -> tuple[Optional[dict[int, str]], dict[int, object]]:
@@ -1425,8 +1325,8 @@ class SphereCog(Cog):
         return revealed
 
     @staticmethod
-    def _ot_components_finished(components: list) -> bool:
-        """Return whether every OT button in a gateway update is disabled."""
+    def _components_finished(components: list) -> bool:
+        """Return whether every button in a gateway update is disabled."""
 
         found = False
         for action_row in components:
@@ -1488,152 +1388,112 @@ class SphereCog(Cog):
         if revealed is None:
             raise commands.BadArgument("Could not parse the OT sphere grid.")
 
-        unknown_error = (
-            str(UnsupportedSphereEmoji(next(iter(unknown.values()))))
-            if unknown
-            else None
-        )
-        await self._show_sphere_ot(
+        await self._show_board(
             ctx,
-            revealed,
             mudae_msg,
-            colour_count,
-            unknown_positions=set(unknown),
-            unknown_error=unknown_error,
+            revealed,
+            unknown,
+            colour_count=colour_count,
             emoji_overrides=emoji_overrides,
         )
 
-    async def _show_sphere_ot(
+    async def _show_board(
         self,
         ctx: Context,
-        revealed: dict[int, str],
         mudae_msg: discord.Message,
-        colour_count: int,
+        revealed: dict[int, str],
+        unknown: dict[int, object],
         *,
-        unknown_positions: set[int] | None = None,
-        unknown_error: str | None = None,
+        colour_count: int | None = None,
         emoji_overrides: Mapping[int, object] | None = None,
     ) -> None:
-        has_unknown = bool(unknown_positions)
-        if has_unknown:
-            safe: set[int] = set()
-            danger: set[int] = set()
-            recommendations: list[int] = []
-        else:
-            # Layout enumeration is CPU-bound and can involve hundreds of
-            # thousands of candidates.  Keep Discord's event loop responsive.
-            safe, danger, recommendations, _probabilities, _complete = (
-                await asyncio.to_thread(_ot_recommendations, revealed, colour_count)
-            )
+        """Follow one OT (palette supplied) or OQ game through its final edit."""
         finished = all(
-            getattr(child, "disabled", False)
-            for row in getattr(mudae_msg, "components", ())
+            child.disabled
+            for row in mudae_msg.components
             if isinstance(row, discord.ActionRow)
             for child in row.children
             if isinstance(child, discord.Button)
         )
-        view = SphereOTView(
-            ctx,
-            revealed,
-            set() if has_unknown else safe,
-            set() if has_unknown else danger,
-            [] if has_unknown else recommendations,
-            unknown_positions=unknown_positions,
-            disabled=has_unknown or finished,
-            emoji_overrides=emoji_overrides,
-        )
-        if unknown_error:
-            view.message = await ctx.send(content=unknown_error, view=view)
-        else:
-            view.message = await ctx.send(view=view)
-        if has_unknown or finished:
-            return
-
-        while True:
-            try:
-                event = await self.bot.wait_for(
-                    "raw_message_edit",
-                    check=lambda payload: payload.message_id == mudae_msg.id,
-                    timeout=120.0,
+        with self._board_edits(mudae_msg.id) as edits:
+            message = None
+            while True:
+                if colour_count is None:
+                    finished = (
+                        finished
+                        or "red" in revealed.values()
+                        or _oq_clicks_used(revealed) >= OQ_MAX_CLICKS
+                    )
+                disabled = finished or bool(unknown)
+                error = (
+                    str(UnsupportedSphereEmoji(next(iter(unknown.values()))))
+                    if unknown
+                    else None
                 )
-            except asyncio.TimeoutError:
-                break
+                recommendations: list[int] = []
+                if colour_count is not None:
+                    safe: set[int] = set()
+                    danger: set[int] = set()
+                    if not disabled:
+                        safe, danger, recommendations, _, _ = await asyncio.to_thread(
+                            _ot_recommendations, revealed, colour_count
+                        )
+                    view = SphereOTView(
+                        ctx,
+                        revealed,
+                        safe,
+                        danger,
+                        recommendations,
+                        unknown_positions=set(unknown),
+                        disabled=disabled,
+                        emoji_overrides=emoji_overrides,
+                    )
+                else:
+                    if not disabled:
+                        recommendations = await asyncio.to_thread(
+                            _oq_best_clicks, revealed
+                        )
+                    view = SphereQView(
+                        ctx,
+                        revealed,
+                        recommendations,
+                        unknown_positions=set(unknown),
+                        disabled=disabled,
+                    )
 
-            components = event.data.get("components", [])
-            if not components:
-                continue
-            new_revealed, unknown, new_emoji_overrides = (
-                self._parse_ot_components_with_emojis(components)
-            )
-            if unknown:
-                if new_revealed is not None:
-                    view.revealed = new_revealed
-                    view.emoji_overrides = {
-                        int(position): partial
-                        for position, emoji in new_emoji_overrides.items()
-                        if (partial := _component_emoji(emoji)) is not None
-                    }
-                view.unknown_positions = set(unknown)
-                view.safe_positions = set()
-                view.danger_positions = set()
-                view.recommendations = []
-                view.disabled = True
-                view._build()
-                error = str(UnsupportedSphereEmoji(next(iter(unknown.values()))))
-                if view.message is not None:
+                if message is None:
+                    message = await ctx.send(content=error, view=view)
+                else:
                     try:
-                        await view.message.edit(content=error, view=view)
+                        await message.edit(content=error, view=view)
                     except discord.HTTPException:
-                        pass
-                break
-            if new_revealed is None:
-                continue
+                        return
+                if disabled:
+                    return
 
-            if new_revealed == view.revealed:
-                # The semantic colours can stay the same while Mudae swaps
-                # the emoji pack (or sends the first full update after a
-                # click).  Keep the source emoji in sync so we never render a
-                # guessed Unicode/custom replacement.
-                view.emoji_overrides = {
-                    int(position): partial
-                    for position, emoji in new_emoji_overrides.items()
-                    if (partial := _component_emoji(emoji)) is not None
-                }
-                # Mudae can disable the final board without changing any
-                # emojis.  Still update our helper so the controls reflect the
-                # completed game instead of waiting for another edit.
-                if not view.disabled and self._ot_components_finished(components):
-                    view.disabled = True
-                    view._build()
-                    if view.message is not None:
-                        try:
-                            await view.message.edit(view=view)
-                        except discord.HTTPException:
-                            pass
-                    break
-                continue
-
-            view.revealed = new_revealed
-            view.emoji_overrides = {
-                int(position): partial
-                for position, emoji in new_emoji_overrides.items()
-                if (partial := _component_emoji(emoji)) is not None
-            }
-            safe, danger, recommendations, _probabilities, _complete = (
-                await asyncio.to_thread(_ot_recommendations, new_revealed, colour_count)
-            )
-            view.safe_positions = safe
-            view.danger_positions = danger
-            view.recommendations = recommendations
-            view.disabled = self._ot_components_finished(components)
-            view._build()
-            if view.message is not None:
-                try:
-                    await view.message.edit(view=view)
-                except discord.HTTPException:
-                    break
-            if view.disabled:
-                break
+                while True:
+                    try:
+                        components = await asyncio.wait_for(edits.get(), timeout=120)
+                    except TimeoutError:
+                        return
+                    if colour_count is not None:
+                        board, unknown, emojis = self._parse_ot_components_with_emojis(
+                            components
+                        )
+                    else:
+                        board, unknown = self._parse_oq_components_tolerant(components)
+                        emojis = None
+                    if board is None:
+                        continue
+                    finished = self._components_finished(components)
+                    if (
+                        board != revealed
+                        or unknown
+                        or finished
+                        or emojis != emoji_overrides
+                    ):
+                        break
+                revealed, emoji_overrides = board, emojis
 
     @commands.command(name="simot")
     @commands.guild_only()
@@ -1846,93 +1706,7 @@ class SphereCog(Cog):
         if revealed is None:
             raise commands.BadArgument("Could not parse the OQ sphere grid.")
 
-        unknown_error = (
-            str(UnsupportedSphereEmoji(next(iter(unknown.values()))))
-            if unknown
-            else None
-        )
-        await self._show_sphereq(
-            ctx,
-            revealed,
-            mudae_msg,
-            unknown_positions=set(unknown),
-            unknown_error=unknown_error,
-        )
-
-    async def _show_sphereq(
-        self,
-        ctx: Context,
-        revealed: dict[int, str],
-        mudae_msg: discord.Message,
-        *,
-        unknown_positions: set[int] | None = None,
-        unknown_error: str | None = None,
-    ) -> None:
-        recommendations = _oq_best_clicks(revealed)
-        has_unknown = bool(unknown_positions)
-        view = SphereQView(
-            ctx,
-            revealed,
-            [] if has_unknown else recommendations,
-            unknown_positions=unknown_positions,
-            disabled=has_unknown,
-        )
-        if unknown_error:
-            view.message = await ctx.send(content=unknown_error, view=view)
-        else:
-            view.message = await ctx.send(view=view)
-        if has_unknown:
-            return
-
-        while True:
-            try:
-                event = await self.bot.wait_for(
-                    "raw_message_edit",
-                    check=lambda payload: payload.message_id == mudae_msg.id,
-                    timeout=120.0,
-                )
-            except asyncio.TimeoutError:
-                break
-
-            components = event.data.get("components", [])
-            if not components:
-                continue
-            new_revealed, unknown = self._parse_oq_components_tolerant(components)
-            if unknown:
-                if new_revealed is not None:
-                    view.revealed = new_revealed
-                view.unknown_positions = set(unknown)
-                view.recommendations = []
-                view.disabled = True
-                view._build()
-                error = str(UnsupportedSphereEmoji(next(iter(unknown.values()))))
-                if view.message is not None:
-                    try:
-                        await view.message.edit(content=error, view=view)
-                    except discord.HTTPException:
-                        pass
-                break
-            if new_revealed is None or new_revealed == view.revealed:
-                continue
-
-            view.revealed = new_revealed
-            view.recommendations = _oq_best_clicks(new_revealed)
-            view._build()
-            if view.message is None:
-                break
-            try:
-                await view.message.edit(view=view)
-            except discord.HTTPException:
-                break
-
-            targets = sum(color in {"purple", "red"} for color in new_revealed.values())
-            clicks_used = _oq_clicks_used(new_revealed)
-            if (
-                "red" in new_revealed.values()
-                or targets >= OQ_TARGET_TOTAL
-                or clicks_used >= OQ_MAX_CLICKS
-            ):
-                break
+        await self._show_board(ctx, mudae_msg, revealed, unknown)
 
     @commands.command(name="simoc")
     async def simoc(self, ctx: Context):

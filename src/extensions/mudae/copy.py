@@ -187,9 +187,7 @@ def _normalise_type(row: Mapping[str, Any] | Any) -> tuple[str, int | None] | No
     if wish_type not in SUPPORTED_WISH_TYPES:
         return None
     if wish_type == "series_kakera" and threshold is None:
-        # The 0085 schema requires a threshold for this type.  Skipping an
-        # incomplete legacy row is safer than creating a row that can never be
-        # inserted or that would notify for every kakera value.
+        # Series kakera wishes require a threshold. Never match every value.
         return None
     return wish_type, threshold
 

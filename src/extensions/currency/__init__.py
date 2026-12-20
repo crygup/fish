@@ -4,9 +4,11 @@ import asyncio
 import random
 import re
 import unicodedata
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Coroutine, Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from functools import wraps
+from io import BytesIO
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, cast
 from uuid import uuid4
 
@@ -263,10 +265,8 @@ def _earnings_source_detail_label(source: str) -> str:
             "click": "Click rewards",
             "lightsout": "Lights Out",
             "wordbomb": "Word Bomb",
-            # These shared sources predate game-specific source keys and may
-            # represent either Tic-Tac-Toe or Connect Four.  Migration 82
-            # resolves unambiguous rows; keep any remaining ambiguous rows
-            # neutral rather than mislabeling them as Tic-Tac-Toe.
+            # Older rewards may come from Tic-Tac-Toe or Connect Four.
+            # Keep their labels neutral when the game is unknown.
             "game_easy": "Game rewards · Easy",
             "game_normal": "Game rewards · Normal",
             "game_hard": "Game rewards · Hard",
@@ -724,9 +724,6 @@ class RingOffer:
     enabled: bool = True
 
 
-RING_OFFERS = tuple(RingOffer(**item) for item in SHOP_CATALOG["rings"])
-
-
 class TitleShopView(discord.ui.LayoutView):
     """Components V2 presentation of the purchasable title catalog."""
 
@@ -756,7 +753,7 @@ class TitleShopView(discord.ui.LayoutView):
         """Return title categories in their stable shop order."""
 
         categories: list[tuple[str, tuple[TitleOffer, ...]]] = []
-        configured = set(TITLE_SHOP_CATEGORY_ORDER)
+        configured = set(_catalog.title_categories)
         extra_categories = sorted(
             {
                 offer.category
@@ -765,7 +762,7 @@ class TitleShopView(discord.ui.LayoutView):
             },
             key=str.casefold,
         )
-        for category in (*TITLE_SHOP_CATEGORY_ORDER, *extra_categories):
+        for category in (*_catalog.title_categories, *extra_categories):
             offers = tuple(
                 sorted(
                     (
@@ -977,23 +974,6 @@ class RacingEmojiCategory:
     enabled: bool = True
 
 
-RACING_EMOJI_CATEGORIES = tuple(
-    RacingEmojiCategory(
-        item["key"],
-        item["label"],
-        item["price"],
-        tuple(item["samples"]),
-        item.get("enabled", True),
-    )
-    for item in SHOP_CATALOG["racing_emoji"]
-    if item["key"] != "custom"
-)
-RACING_EMOJI_CATEGORY_BY_KEY = {
-    category.key: category for category in RACING_EMOJI_CATEGORIES
-}
-RACING_EMOJI_CUSTOM_PRICE = next(
-    item["price"] for item in SHOP_CATALOG["racing_emoji"] if item["key"] == "custom"
-)
 RACING_EMOJI_BLOCKED_MARKERS = frozenset(
     {
         "square",
@@ -1164,7 +1144,7 @@ def _racing_emoji_category(value: str) -> RacingEmojiCategory:
         "sea_animal": "sea",
         "human_face": "face",
     }.get(category, category)
-    return RACING_EMOJI_CATEGORY_BY_KEY[category_key]
+    return _catalog.racing[category_key]
 
 
 class ColorShopView(discord.ui.LayoutView):
@@ -1246,21 +1226,16 @@ class RacingEmojiShopView(discord.ui.LayoutView):
             ),
             discord.ui.Separator(),
             discord.ui.TextDisplay(
-                f"### Custom · **{RACING_EMOJI_CUSTOM_PRICE:,} Coins**\n"
+                f"### Custom · **{_catalog.racing['custom'].price:,} Coins**\n"
                 "Use your own custom emoji!\n"
                 "-# *Fishie needs to be in that server!*"
             ),
         ]
-        # Keep the shop consistent with the other purchase pages: expensive
-        if not next(
-            item.get("enabled", True)
-            for item in SHOP_CATALOG["racing_emoji"]
-            if item["key"] == "custom"
-        ):
+        if not _catalog.racing["custom"].enabled:
             del content[1:]
-        # categories come first, with a stable alphabetical tie-breaker.
+        # Expensive categories come first, with a stable alphabetical tie-breaker.
         for category in sorted(
-            (category for category in RACING_EMOJI_CATEGORIES if category.enabled),
+            (c for c in _catalog.racing.values() if c.key != "custom" and c.enabled),
             key=lambda category: (-category.price, category.label.casefold()),
         ):
             samples = " ".join(category.samples[:10])
@@ -1697,49 +1672,62 @@ class InventoryView(discord.ui.LayoutView):
                 pass
 
 
-PURCHASABLE_BADGES = tuple(BadgeOffer(**item) for item in SHOP_CATALOG["badges"])
-PURCHASABLE_TITLES = tuple(TitleOffer(**item) for item in SHOP_CATALOG["titles"])
+@dataclass(frozen=True, slots=True)
+class ShopOffers:
+    """Prepare a complete shop before publishing any of its prices or labels."""
+
+    titles: tuple[TitleOffer, ...]
+    badges: tuple[BadgeOffer, ...]
+    colors: tuple[ColorOffer, ...]
+    rings: tuple[RingOffer, ...]
+    title_categories: tuple[str, ...]
+    racing: dict[str, RacingEmojiCategory]
+
+    @classmethod
+    def from_document(cls, document: dict[str, Any]) -> ShopOffers:
+        return cls(
+            titles=tuple(TitleOffer(**item) for item in document["titles"]),
+            badges=tuple(BadgeOffer(**item) for item in document["badges"]),
+            colors=tuple(ColorOffer(**item) for item in document["colors"]),
+            rings=tuple(RingOffer(**item) for item in document["rings"]),
+            title_categories=tuple(document["title_categories"]),
+            racing={
+                item["key"]: RacingEmojiCategory(
+                    item["key"],
+                    item["label"],
+                    item["price"],
+                    tuple(item["samples"]),
+                    item.get("enabled", True),
+                )
+                for item in document["racing_emoji"]
+            },
+        )
 
 
-TITLE_SHOP_CATEGORY_ORDER: tuple[str, ...] = tuple(SHOP_CATALOG["title_categories"])
-
-# Catalog tuples are only the built-in seed data.  Once the currency cog has
-# loaded, these caches contain every catalog row (including rows added by an
-# owner command) and preserve each row's enabled flag.  Keeping a static
-# fallback makes the shop helpers useful in tests and while the cog is still
-# starting, without putting a database query on every command lookup or view
-# refresh.
-_TITLE_CATALOG_CACHE: tuple[TitleOffer, ...] | None = None
-_BADGE_CATALOG_CACHE: tuple[BadgeOffer, ...] | None = None
-_COLOR_CATALOG_CACHE: tuple[ColorOffer, ...] | None = None
-_RING_CATALOG_CACHE: tuple[RingOffer, ...] | None = None
+# JSON fallback until the first successful database read, then all rows,
+# including database-only offers and disabled rows needed for ownership.
+_catalog = ShopOffers.from_document(SHOP_CATALOG)
 
 
 def _color_catalog_offers(*, enabled_only: bool = False) -> tuple[ColorOffer, ...]:
-    offers = (
-        _COLOR_CATALOG_CACHE if _COLOR_CATALOG_CACHE is not None else PURCHASABLE_COLORS
-    )
+    offers = _catalog.colors
     return tuple(offer for offer in offers if offer.enabled) if enabled_only else offers
 
 
 def _ring_catalog_offers(*, enabled_only: bool = False) -> tuple[RingOffer, ...]:
-    offers = _RING_CATALOG_CACHE if _RING_CATALOG_CACHE is not None else RING_OFFERS
+    offers = _catalog.rings
     return tuple(offer for offer in offers if offer.enabled) if enabled_only else offers
 
 
 def _title_catalog_offers(*, enabled_only: bool = False) -> tuple[TitleOffer, ...]:
-    offers = (
-        _TITLE_CATALOG_CACHE if _TITLE_CATALOG_CACHE is not None else PURCHASABLE_TITLES
-    )
+    offers = _catalog.titles
     if enabled_only:
         return tuple(offer for offer in offers if offer.enabled)
     return offers
 
 
 def _badge_catalog_offers(*, enabled_only: bool = False) -> tuple[BadgeOffer, ...]:
-    offers = (
-        _BADGE_CATALOG_CACHE if _BADGE_CATALOG_CACHE is not None else PURCHASABLE_BADGES
-    )
+    offers = _catalog.badges
     if enabled_only:
         return tuple(offer for offer in offers if offer.enabled)
     return offers
@@ -1755,8 +1743,6 @@ def _catalog_row_value(row: Any, key: str, default: Any = None) -> Any:
     except (KeyError, IndexError, TypeError):
         return getattr(row, key, default)
 
-
-PURCHASABLE_COLORS = tuple(ColorOffer(**item) for item in SHOP_CATALOG["colors"])
 
 _BADGE_OFFER_ALIASES = {
     "fish": "fish",
@@ -1946,6 +1932,24 @@ def _shop_badge_owned(offer: BadgeOffer, owned: frozenset[str]) -> bool:
     return offer.key in owned or f"purchase:{offer.key}" in owned
 
 
+def _shop_order(
+    callback: Callable[..., Awaitable[None]],
+) -> Callable[..., Coroutine[Any, Any, None]]:
+    """Keep live purchases concurrent, but never span a catalog publication."""
+
+    @wraps(callback)
+    async def order(self: Currency, *args: Any, **kwargs: Any) -> None:
+        if self.catalog_lock.locked():
+            raise commands.BadArgument("The shop is updating. Try again in a moment.")
+        self.active_orders += 1
+        try:
+            await callback(self, *args, **kwargs)
+        finally:
+            self.active_orders -= 1
+
+    return order
+
+
 class Currency(Cog):
     """Check your balance, work, buy items and more."""
 
@@ -1953,6 +1957,8 @@ class Currency(Cog):
 
     def __init__(self, bot: Fishie) -> None:
         self.bot = bot
+        self.catalog_lock = asyncio.Lock()
+        self.active_orders = 0
         for command in self.__cog_commands__:
             if command.name == "lottery":
                 command.extras["help_category"] = "Games"
@@ -1973,14 +1979,21 @@ class Currency(Cog):
         lookups, while shop views filter them out.
         """
 
-        global _BADGE_CATALOG_CACHE, _TITLE_CATALOG_CACHE, _COLOR_CATALOG_CACHE, _RING_CATALOG_CACHE
+        global _catalog
+        async with self.catalog_lock:
+            _catalog = await self.read_catalog(
+                self.bot.pool, ShopOffers.from_document(SHOP_CATALOG)
+            )
 
-        title_rows = await self.bot.pool.fetch("""
+    @staticmethod
+    async def read_catalog(connection: Any, seeds: ShopOffers) -> ShopOffers:
+        """Build a snapshot using the reload transaction's uncommitted rows."""
+        title_rows = await connection.fetch("""
             SELECT title_key, display_name, price, category, enabled
             FROM title_catalog
             ORDER BY title_key
             """)
-        badge_rows = await self.bot.pool.fetch("""
+        badge_rows = await connection.fetch("""
             SELECT badge_key, category, display_name, emoji_name, emoji_id,
                    is_custom, unicode, animated, price, enabled
             FROM badge_catalog
@@ -1988,7 +2001,7 @@ class Currency(Cog):
             ORDER BY badge_key
             """)
 
-        title_seeds = {offer.key: offer for offer in PURCHASABLE_TITLES}
+        title_seeds = {offer.key: offer for offer in seeds.titles}
         titles: list[TitleOffer] = []
         for row in title_rows:
             key = str(_catalog_row_value(row, "title_key", "")).strip()
@@ -2028,7 +2041,7 @@ class Currency(Cog):
                 )
             )
 
-        badge_seeds = {offer.key: offer for offer in PURCHASABLE_BADGES}
+        badge_seeds = {offer.key: offer for offer in seeds.badges}
         badges: list[BadgeOffer] = []
         for row in badge_rows:
             catalog_key = str(_catalog_row_value(row, "badge_key", "")).strip()
@@ -2082,7 +2095,7 @@ class Currency(Cog):
                 )
             )
 
-        color_seeds = {offer.key: offer for offer in PURCHASABLE_COLORS}
+        color_seeds = {offer.key: offer for offer in seeds.colors}
         colors = tuple(
             ColorOffer(
                 key=row["color_key"],
@@ -2096,7 +2109,7 @@ class Currency(Cog):
                 ),
                 enabled=row["enabled"],
             )
-            for row in await self.bot.pool.fetch(
+            for row in await connection.fetch(
                 "SELECT * FROM color_catalog ORDER BY color_key"
             )
         )
@@ -2108,28 +2121,23 @@ class Currency(Cog):
                 row["price"],
                 row["enabled"],
             )
-            for row in await self.bot.pool.fetch(
+            for row in await connection.fetch(
                 "SELECT * FROM ring_catalog ORDER BY ring_key"
             )
         )
-        _TITLE_CATALOG_CACHE = tuple(titles)
-        _BADGE_CATALOG_CACHE = tuple(badges)
-        _COLOR_CATALOG_CACHE = colors
-        _RING_CATALOG_CACHE = rings
+        return replace(
+            seeds, titles=tuple(titles), badges=tuple(badges), colors=colors, rings=rings
+        )
 
     async def sync_catalogs(self) -> None:
         """Seed built-in offers, then cache all database catalog rows.
 
-        Prices, labels, and categories follow the editable JSON seed list.
-        Existing ``enabled`` values remain database-owned so an owner command
-        can retire or restore an offer and that choice survives a restart.
-        Rows not present in the list are preserved for future owner-created
-        offers, which can call :meth:`refresh_catalog_cache` without a
-        migration.
+        Prices, labels and availability follow the editable JSON for managed
+        offers. Database-only offers are preserved.
         """
 
         async with self.bot.pool.acquire() as connection:
-            await sync_shop_catalog(connection)
+            await sync_shop_catalog(connection, document=SHOP_CATALOG)
         await self.refresh_catalog_cache()
 
     async def set_title_catalog_enabled(self, title_key: str, enabled: bool) -> bool:
@@ -3029,12 +3037,14 @@ class Currency(Cog):
             message = "Your profile description was updated."
         await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
 
-    async def _send_profile_card(
+    async def _profile_card_image(
         self,
         ctx: Context,
         profile_user: discord.User | discord.Member | None = None,
-    ) -> None:
-        """Render and send a profile card for the requested user."""
+        *,
+        accent: int | None = None,
+    ) -> BytesIO:
+        """Render a profile card without changing the user's settings."""
 
         user = profile_user or ctx.author
         async with ctx.typing():
@@ -3213,7 +3223,7 @@ class Currency(Cog):
                     xp=xp,
                     reputation=reputation,
                     avatar=avatar,
-                    accent=ctx.embed_color.value,
+                    accent=ctx.embed_color.value if accent is None else accent,
                     badge_images=badge_images,
                 ),
             )
@@ -3224,13 +3234,22 @@ class Currency(Cog):
                 card.getbuffer().nbytes,
             )
 
+        return card
+
+    async def _send_profile_card(
+        self,
+        ctx: Context,
+        profile_user: discord.User | discord.Member | None = None,
+    ) -> None:
+        user = profile_user or ctx.author
+        card = await self._profile_card_image(ctx, user)
         filename = "profile.png"
         file = discord.File(card, filename=filename)
         await ctx.send(
             file=file,
             allowed_mentions=discord.AllowedMentions.none(),
         )
-        logger.info("Profile card sent user_id=%s", user.id)
+        self.bot.logger.info("Profile card sent user_id=%s", user.id)
 
     async def _send_xp(self, ctx: Context, user: discord.User) -> None:
         """Render the XP summary used by the profile command."""
@@ -3643,7 +3662,7 @@ class Currency(Cog):
         try:
             wordle_game.message = await ctx.send(
                 view=wordle_view,
-                file=wordle_view.board_file,
+                file=await wordle_view.render_file(),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except Exception:
@@ -3680,7 +3699,7 @@ class Currency(Cog):
         if isinstance(view, WorkMathView):
             await view.submit_message(message)
 
-    @commands.hybrid_group(name="shop", fallback="help")
+    @commands.hybrid_group(name="shop", fallback="browse")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def shop(self, ctx: Context) -> None:
@@ -3853,6 +3872,7 @@ class Currency(Cog):
 
     @purchase.command(name="ring", aliases=("rings",))
     @app_commands.describe(ring="Ring ID, name, or emoji to purchase.")
+    @_shop_order
     async def purchase_ring(self, ctx: Context, *, ring: str) -> None:
         """Purchase one ring; duplicate purchases increase its quantity."""
 
@@ -3982,11 +4002,7 @@ class Currency(Cog):
             raise commands.BadArgument("Provide a Unicode or custom emoji.")
         partial = discord.PartialEmoji.from_str(raw)
         if partial.id is not None:
-            if not next(
-                item.get("enabled", True)
-                for item in SHOP_CATALOG["racing_emoji"]
-                if item["key"] == "custom"
-            ):
+            if not _catalog.racing["custom"].enabled:
                 raise commands.BadArgument(
                     "Custom racing emojis are not currently for sale."
                 )
@@ -4002,7 +4018,7 @@ class Currency(Cog):
                 False,
                 bool(partial.animated),
                 str(partial),
-                RACING_EMOJI_CUSTOM_PRICE,
+                _catalog.racing["custom"].price,
             )
 
         # Support Discord's familiar :emoji_name: input as a convenience.
@@ -4315,6 +4331,7 @@ class Currency(Cog):
         emoji="A Unicode flag or custom server emoji when required.",
         name="Optional display name for a custom emoji badge.",
     )
+    @_shop_order
     async def purchase_badge(
         self,
         ctx: Context,
@@ -4467,6 +4484,7 @@ class Currency(Cog):
         title="Title name or custom-title.",
         name="The text for a custom title.",
     )
+    @_shop_order
     async def purchase_title(
         self,
         ctx: Context,
@@ -4532,6 +4550,7 @@ class Currency(Cog):
         color="Preset colour name or `custom`.",
         hex_value="Hex or RGB value for a custom colour.",
     )
+    @_shop_order
     async def purchase_color(
         self,
         ctx: Context,
@@ -4618,6 +4637,7 @@ class Currency(Cog):
 
     @purchase.command(name="racing-emoji", aliases=("racingemoji", "remoji"))
     @app_commands.describe(emoji="The Unicode or custom emoji to purchase.")
+    @_shop_order
     async def purchase_racing_emoji(self, ctx: Context, *, emoji: str) -> None:
         """Purchase an emoji to use in Sea Animal Race games."""
 

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import re
 from typing import TYPE_CHECKING, Any, Dict, List
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import discord
 from discord import app_commands
@@ -77,11 +79,26 @@ IMAGE_EXTENSIONS = frozenset(
 )
 
 
-def _looks_like_image_url(value: object) -> bool:
-    if not isinstance(value, str):
+def _looks_like_image_url(value: str, mime: object) -> bool:
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
         return False
-    path = urlsplit(value.strip()).path.casefold()
-    return any(path.endswith(extension) for extension in IMAGE_EXTENSIONS)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+    ):
+        return False
+    if isinstance(mime, str) and mime.casefold().startswith("image/"):
+        return True
+    path = parsed.path.casefold()
+    if any(path.endswith(extension) for extension in IMAGE_EXTENSIONS):
+        return True
+    return any(
+        f".{value.casefold()}" in IMAGE_EXTENSIONS
+        for value in parse_qs(parsed.query).get("format", ())
+    )
 
 
 def _image_source_link(value: object) -> str:
@@ -105,30 +122,164 @@ def _image_source_link(value: object) -> str:
     return f"[{safe_hostname}]({safe_url})"
 
 
+def _image_filters(query: str) -> dict[str, str]:
+    filters = {
+        "-gif": ("fileType", "gif"),
+        "-large": ("imgSize", "large"),
+        "-transparent": ("imgColorType", "trans"),
+    }
+    params: dict[str, str] = {}
+    tokens = iter(query.split())
+    words = []
+    for token in tokens:
+        flag = token.casefold()
+        if flag in filters:
+            key, value = filters[flag]
+            params[key] = value
+        elif flag in {"-color", "-colour"}:
+            colors = (
+                "black blue brown gray green orange pink purple red teal white yellow"
+            )
+            color = next(tokens, "").lower()
+            if color == "grey":
+                color = "gray"
+            if color not in colors.split():
+                raise commands.BadArgument(f"Choose a color: {colors}.")
+            params["imgDominantColor"] = color
+        elif flag == "-site":
+            site = next(tokens, "").lower()
+            if not re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,63}", site):
+                raise commands.BadArgument("Specify a domain like `-site pixiv.net`.")
+            params.update(siteSearch=site, siteSearchFilter="i")
+        else:
+            words.append(token)
+    if not words:
+        raise commands.BadArgument("What images should I search for?")
+    return {"q": " ".join(words), **params}
+
+
+class ImageEditModal(discord.ui.Modal, title="Edit image"):
+    effects = discord.ui.TextInput(
+        label="Effects (same syntax as fish run)",
+        placeholder="grayscale blur -radius 3",
+        max_length=500,
+    )
+
+    def __init__(self, ctx: Context, url: str):
+        super().__init__(timeout=180)
+        self.ctx = ctx
+        self.url = url
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        command = self.ctx.bot.get_command("run")
+        try:
+            run = getattr(getattr(command, "cog", None), "_run_effect_pipeline", None)
+            if (
+                interaction.user.id != self.ctx.author.id
+                or not command
+                or not run
+                or not await command.can_run(self.ctx)
+            ):
+                raise commands.BadArgument("Media effects are unavailable here.")
+            await run(self.ctx, self.effects.value, source=self.url)
+        except (commands.CommandError, ValueError) as error:
+            await interaction.followup.send(
+                str(error)[:1500],
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+
 class GoogleImageLayoutSource:
     """Components V2 page source for Google image result URLs."""
 
-    def __init__(self, entries: list[GoogleImageData]) -> None:
-        self.entries = entries
+    def __init__(self, ctx: Context, params: dict[str, Any]) -> None:
+        self.ctx = ctx
+        self.params = params
+        self.entries: list[GoogleImageData] = []
+        self.next_start: int | None = 1
+        self._lock = asyncio.Lock()
 
     def get_max_pages(self) -> int:
-        return len(self.entries)
+        return 10 if self.next_start is not None else len(self.entries)
+
+    async def prepare_page(self, page: int) -> bool:
+        """Only fetch more results when navigation reaches an unloaded page."""
+        async with self._lock:
+            while page >= len(self.entries) and self.next_start is not None:
+                start = self.next_start
+                try:
+                    data = await google_json(
+                        self.ctx.bot.session,
+                        "https://customsearch.googleapis.com/customsearch/v1",
+                        keys=self.ctx.bot.config["keys"]["google"],
+                        params={**self.params, "start": start},
+                    )
+                except commands.BadArgument:
+                    if not self.entries:
+                        raise
+                    # Preserve the pages already returned by Google.
+                    self.next_start = None
+                    break
+                self.next_start = None
+                query = self.params["q"]
+                for item in data.get("items") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    image_url = str(item.get("link") or "").strip()
+                    if not _looks_like_image_url(image_url, item.get("mime")):
+                        continue
+                    image = item.get("image")
+                    context_url = (
+                        image.get("contextLink") if isinstance(image, dict) else None
+                    )
+                    self.entries.append(
+                        GoogleImageData(
+                            image_url=image_url,
+                            url=str(context_url or image_url),
+                            snippet=str(
+                                item.get("title") or item.get("snippet") or query
+                            ),
+                            query=query,
+                            author=self.ctx.author,
+                        )
+                    )
+                    if len(self.entries) == 10:
+                        return page < 10
+                queries = data.get("queries")
+                pages = queries.get("nextPage") if isinstance(queries, dict) else None
+                if isinstance(pages, list) and pages and isinstance(pages[0], dict):
+                    next_start = pages[0].get("startIndex")
+                    if isinstance(next_start, int) and start + 10 <= next_start <= 91:
+                        self.next_start = next_start
+            return page < len(self.entries)
 
     def format_page(self, page_number: int) -> list[discord.ui.Item[Any]]:
         entry = self.entries[page_number]
         title = _image_display_text(entry.snippet)
         source_link = _image_source_link(entry.url)
         source_suffix = f" · {source_link}" if source_link else ""
+        total = f"/{len(self.entries)}" if self.next_start is None else ""
+
+        async def edit(interaction: discord.Interaction) -> None:
+            await interaction.response.send_modal(
+                ImageEditModal(self.ctx, entry.image_url)
+            )
+
+        button = discord.ui.Button(label="Edit")
+        button.callback = edit
 
         return [
             discord.ui.TextDisplay(f"### {title}"),
             discord.ui.MediaGallery(discord.MediaGalleryItem(entry.image_url)),
             discord.ui.Separator(),
             discord.ui.TextDisplay(
-                f"-# Page {page_number + 1}/{self.get_max_pages()} · "
+                f"-# Page {page_number + 1}{total} · "
                 f"Google Image search: {_image_display_text(entry.query, 300)}"
                 f"{source_suffix}"
             ),
+            discord.ui.ActionRow(button),
         ]
 
 
@@ -197,15 +348,16 @@ class Google(Cog):
         aliases=("img", "i"),
         extras={"google-command": True},
     )
-    @app_commands.describe(query="Search terms to look up in Google Images.")
+    @app_commands.describe(
+        query="Search terms, optionally with -gif, -large, -transparent, -color purple or -site example.com."
+    )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def google_image(self, ctx: Context, *, query: str):
-        """Search Google Images."""
-        url = "https://customsearch.googleapis.com/customsearch/v1"
+        """Search Google Images. Filters: -gif, -large, -transparent, -color purple, -site example.com."""
         params = {
             "cx": self.bot.config["keys"]["google_id"],
-            "q": query,
+            **_image_filters(query),
             "searchType": "image",
             "num": 10,
             "safe": (
@@ -224,59 +376,11 @@ class Google(Cog):
 
         await ctx.typing()
 
-        async def fetch_items(start: int) -> list[object]:
-            request_params = dict(params)
-            if start > 1:
-                request_params["start"] = start
-            data = await google_json(
-                self.bot.session,
-                url,
-                keys=self.bot.config["keys"]["google"],
-                params=request_params,
-            )
-            return data.get("items") or []
-
-        items = await fetch_items(1)
-        if not items:
-            raise commands.BadArgument("No search results found for this query.")
-
-        entries: list[GoogleImageData] = []
-        next_start = 1
-        for _ in range(10):
-            if not items:
-                break
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                image_url = str(item.get("link") or "").strip()
-                if not _looks_like_image_url(image_url):
-                    continue
-                image_info = item.get("image")
-                context_url = (
-                    image_info.get("contextLink")
-                    if isinstance(image_info, dict)
-                    else None
-                )
-                entries.append(
-                    GoogleImageData(
-                        image_url=image_url,
-                        url=str(context_url or image_url),
-                        snippet=str(item.get("title") or item.get("snippet") or query),
-                        query=query,
-                        author=ctx.author,
-                    )
-                )
-                if len(entries) >= 10:
-                    break
-            if len(entries) >= 10:
-                break
-            next_start += 10
-            items = await fetch_items(next_start)
-
-        if not entries:
+        source = GoogleImageLayoutSource(ctx, params)
+        if not await source.prepare_page(0):
             raise commands.BadArgument("No image results found for this query.")
 
-        pager = LayoutPager(GoogleImageLayoutSource(entries), ctx=ctx)
+        pager = LayoutPager(source, ctx=ctx)
         await pager.start(ctx)
 
     async def search_method(

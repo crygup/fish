@@ -14,7 +14,6 @@ from typing import Awaitable, Callable
 import discord
 
 from extensions.fun.wordle import (
-    WORDLE_WORDS,
     WordleBoardView,
     WordleGame,
     message_guess,
@@ -360,7 +359,7 @@ class WorkWordleView(WordleBoardView):
             try:
                 await interaction.response.edit_message(
                     view=self,
-                    attachments=[self.board_file],
+                    attachments=[await self.render_file()],
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             except discord.HTTPException:
@@ -374,7 +373,7 @@ class WorkWordleView(WordleBoardView):
     ) -> None:
         async with game.lock:
             try:
-                game.submit(raw_guess, set(WORDLE_WORDS))
+                game.submit(raw_guess)
             except ValueError as error:
                 await interaction.response.send_message(
                     str(error),
@@ -389,7 +388,7 @@ class WorkWordleView(WordleBoardView):
                 self.stop()
             await interaction.response.edit_message(
                 view=self,
-                attachments=[self.board_file],
+                attachments=[await self.render_file()],
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             if finished:
@@ -403,7 +402,7 @@ class WorkWordleView(WordleBoardView):
             return
         async with self.game.lock:
             try:
-                self.game.submit(guess, set(WORDLE_WORDS))
+                self.game.submit(guess)
             except ValueError as error:
                 try:
                     await message.reply(
@@ -423,7 +422,7 @@ class WorkWordleView(WordleBoardView):
                 try:
                     await self.game.message.edit(
                         view=self,
-                        attachments=[self.board_file],
+                        attachments=[await self.render_file()],
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                 except discord.HTTPException:
@@ -437,7 +436,7 @@ class WorkWordleView(WordleBoardView):
             try:
                 await self.game.message.edit(
                     view=self,
-                    attachments=[self.board_file],
+                    attachments=[await self.render_file()],
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             except discord.HTTPException:

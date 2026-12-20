@@ -392,7 +392,8 @@ class Twitch(Cog):
                 user_id=None,
                 name=channel_name,
                 broadcaster_id=broadcaster_id,
-                channel_id=target.id,
+                actor=ctx.author,
+                channel=target,
                 update_existing=True,
             )
         except ValueError as error:
@@ -420,28 +421,35 @@ class Twitch(Cog):
     ):
         """Set or clear the role/@everyone mention for Twitch alerts."""
         channel_name = self._normalise_channel(channel_name)
-        exists = await self.bot.pool.fetchval(
-            "SELECT 1 FROM notify_twitch_follows "
+        follow = await self.bot.pool.fetchrow(
+            "SELECT id, announce_channel_id FROM notify_twitch_follows "
             "WHERE guild_id = $1 AND lower(channel_name) = lower($2) LIMIT 1",
             ctx.guild.id,
             channel_name,
         )
-        if not exists:
+        if not follow:
             raise commands.BadArgument(
                 f"This server is not following **{channel_name}**."
             )
+        from extensions.settings.notify import require_notification_access
+
         role_id, everyone = _resolve_twitch_mention(ctx, mention)
-        await self.bot.pool.execute(
+        destination = ctx.guild.get_channel_or_thread(follow["announce_channel_id"])
+        require_notification_access(ctx.author, destination, role_id, everyone)
+        result = await self.bot.pool.execute(
             """
             UPDATE notify_twitch_follows
             SET mention_role_id = $3, mention_everyone = $4, updated_at = now()
-            WHERE guild_id = $1 AND lower(channel_name) = lower($2)
+            WHERE guild_id = $1 AND id = $2 AND announce_channel_id = $5
             """,
             ctx.guild.id,
-            channel_name,
+            follow["id"],
             role_id,
             everyone,
+            follow["announce_channel_id"],
         )
+        if result == "UPDATE 0":
+            raise commands.BadArgument("This follow changed. Please try again.")
         await ctx.send(
             f"Twitch mentions for **{channel_name}** were "
             + (

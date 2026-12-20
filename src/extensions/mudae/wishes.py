@@ -239,9 +239,7 @@ parse_series_bundle = parse_mudae_series_bundle
 class MudaeWishRecord:
     """Database representation of one user wish.
 
-    All fields after ``wish_value`` are optional so rows produced by migration
-    0060 (before metadata existed) can still be converted safely.  ``id`` is
-    the stable identifier introduced by migration 0085.
+    Fields after ``wish_value`` are optional for older rows without metadata.
     """
 
     guild_id: int

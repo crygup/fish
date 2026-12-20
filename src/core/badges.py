@@ -206,75 +206,6 @@ class BadgeService:
         query += " ORDER BY id"
         return list(await self.pool.fetch(query, int(user_id)))
 
-    async def award_stat_badge(
-        self,
-        user_id: int,
-        *,
-        badge_key: str,
-        emoji_name: str,
-        text: str,
-        emoji_id: int | None = None,
-        is_custom: bool = False,
-        unicode: bool = True,
-        animated: bool = False,
-    ) -> Any:
-        """Create or refresh one idempotent stat badge assignment.
-
-        ``badge_key`` should be stable (for example
-        ``stat:connectfour_hard_winner``).  Calling this repeatedly for a
-        current leader updates their label without creating duplicates.
-        """
-
-        return await self.pool.fetchrow(
-            """
-            INSERT INTO user_badges (
-                user_id, emoji_name, emoji_id, is_custom, unicode, animated,
-                badge_key, text, badge_source, catalog_key, active,
-                revoked_at, refund_amount, revocation_reason
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'stat', $7, TRUE,
-                    NULL, 0, NULL)
-            ON CONFLICT (user_id, badge_key) DO UPDATE
-            SET emoji_name = EXCLUDED.emoji_name,
-                emoji_id = EXCLUDED.emoji_id,
-                is_custom = EXCLUDED.is_custom,
-                unicode = EXCLUDED.unicode,
-                animated = EXCLUDED.animated,
-                text = EXCLUDED.text,
-                badge_source = 'stat',
-                catalog_key = EXCLUDED.catalog_key,
-                active = TRUE,
-                revoked_at = NULL,
-                refund_amount = 0,
-                revocation_reason = NULL
-            RETURNING *
-            """,
-            int(user_id),
-            str(emoji_name),
-            emoji_id,
-            bool(is_custom),
-            bool(unicode),
-            bool(animated),
-            str(badge_key),
-            str(text),
-        )
-
-    async def remove_stat_badge(self, user_id: int, badge_key: str) -> bool:
-        """Hide a stat badge without affecting owner/purchase badges."""
-
-        result = await self.pool.execute(
-            """
-            UPDATE user_badges
-            SET active = FALSE, revoked_at = now(),
-                revocation_reason = 'stat no longer current'
-            WHERE user_id = $1 AND badge_key = $2
-              AND badge_source = 'stat' AND active
-            """,
-            int(user_id),
-            str(badge_key),
-        )
-        return result.endswith("1")
-
     async def purchase_badge(
         self,
         user_id: int,
@@ -602,12 +533,6 @@ class BadgeService:
         return revoked
 
 
-async def award_stat_badge(pool: Any, user_id: int, **kwargs: Any) -> Any:
-    """Functional wrapper for extensions that do not retain a service."""
-
-    return await BadgeService(pool).award_stat_badge(user_id, **kwargs)
-
-
 async def purchase_badge(pool: Any, user_id: int, **kwargs: Any) -> Any:
     """Functional wrapper for :meth:`BadgeService.purchase_badge`."""
 
@@ -631,7 +556,8 @@ async def collect_stat_badges(
 
     corn_rows = await pool.fetch(
         "SELECT receiver_id AS user_id, COUNT(*) AS total "
-        "FROM corn_reacts GROUP BY receiver_id"
+        "FROM corn_reacts WHERE receiver_id > 0 GROUP BY receiver_id "
+        "ORDER BY total DESC FETCH FIRST ROW WITH TIES"
     )
     corn_leaders, corn_total = _leader_ids(corn_rows)
     badges.extend(
@@ -649,9 +575,9 @@ async def collect_stat_badges(
         "SELECT winner_id AS user_id, COUNT(*) AS total "
         "FROM connectfour_games "
         "WHERE against_bot = TRUE AND bot_difficulty = 'hard' "
-        "AND winner_id IS NOT NULL "
+        "AND winner_id > 0 "
         + ("AND winner_id <> $1 " if bot_id is not None else "")
-        + "GROUP BY winner_id"
+        + "GROUP BY winner_id ORDER BY total DESC FETCH FIRST ROW WITH TIES"
     )
     if bot_id is None:
         connect_rows = await pool.fetch(connect_query)
@@ -669,16 +595,18 @@ async def collect_stat_badges(
         for user_id in connect_leaders
     )
 
-    command_rows = await pool.fetch(
-        "SELECT user_id, split_part(LOWER(command), ' ', 1) AS command, "
-        "COUNT(*) AS total FROM command_logs "
-        "WHERE command IS NOT NULL AND BTRIM(command) <> '' "
-        "GROUP BY user_id, split_part(LOWER(command), ' ', 1)"
-    )
+    command_rows = await pool.fetch("""
+        SELECT user_id, command, total FROM (
+            SELECT user_id, command, total,
+                   max(total) OVER (PARTITION BY command) AS highest
+            FROM command_totals
+        ) ranked WHERE total = highest
+    """)
     badges.extend(command_badge_leaders(command_rows))
 
     richest_rows = await pool.fetch(
-        "SELECT user_id, balance AS total FROM currency_wallets WHERE balance > 0"
+        "SELECT user_id, balance AS total FROM currency_wallets "
+        "WHERE user_id > 0 AND balance > 0 ORDER BY balance DESC FETCH FIRST ROW WITH TIES"
     )
     richest_leaders, richest_total = _leader_ids(richest_rows)
     badges.extend(
@@ -699,33 +627,53 @@ async def reconcile_stat_badges(
 ) -> list[StatBadge]:
     """Refresh only stat badges and revoke rows that no longer qualify.
 
-    ``BadgeService`` marks stale rows inactive rather than deleting them. This
-    preserves an audit trail and keeps purchased/owner-managed rows untouched.
+    Apply both halves of the difference atomically. An unchanged leaderboard
+    consumes no badge IDs and writes no rows.
     """
 
     badges = await collect_stat_badges(pool, bot_id=bot_id)
-    desired = {(badge.user_id, badge.badge_key) for badge in badges}
-    service = BadgeService(pool)
-
-    active_rows = await pool.fetch(
-        "SELECT user_id, badge_key FROM user_badges "
-        "WHERE badge_source = 'stat' AND active"
+    await pool.execute(
+        """
+        WITH desired AS (
+            SELECT * FROM unnest($1::bigint[], $2::text[], $3::text[], $4::text[])
+                AS d(user_id, badge_key, emoji_name, description)
+        ), retired AS (
+            UPDATE user_badges b
+            SET active = FALSE, revoked_at = now(),
+                revocation_reason = 'stat no longer current'
+            WHERE b.badge_source = 'stat' AND b.active
+              AND NOT EXISTS (
+                  SELECT FROM desired d
+                  WHERE (d.user_id, d.badge_key) = (b.user_id, b.badge_key)
+              )
+        )
+        INSERT INTO user_badges (
+            user_id, badge_key, emoji_name, text, badge_source, catalog_key,
+            is_custom, unicode
+        )
+        SELECT d.user_id, d.badge_key, d.emoji_name, d.description, 'stat', d.badge_key,
+               FALSE, TRUE
+        FROM desired d
+        WHERE NOT EXISTS (
+            SELECT FROM user_badges b
+            WHERE (b.user_id, b.badge_key) = (d.user_id, d.badge_key)
+              AND (b.badge_source <> 'stat' OR (
+                   b.active AND b.emoji_name = d.emoji_name AND b.text = d.description
+                   AND NOT b.is_custom AND NOT b.animated AND b.catalog_key = d.badge_key
+              ))
+        )
+        ON CONFLICT (user_id, badge_key) DO UPDATE SET
+            emoji_name = EXCLUDED.emoji_name, emoji_id = NULL, is_custom = FALSE,
+            unicode = TRUE, animated = FALSE, text = EXCLUDED.text,
+            catalog_key = EXCLUDED.catalog_key, active = TRUE, revoked_at = NULL,
+            refund_amount = 0, revocation_reason = NULL
+        WHERE user_badges.badge_source = 'stat'
+        """,
+        [b.user_id for b in badges],
+        [b.badge_key for b in badges],
+        [b.emoji_name for b in badges],
+        [b.text for b in badges],
     )
-    for row in active_rows:
-        identity = (
-            int(_row_value(row, "user_id", 0)),
-            str(_row_value(row, "badge_key", "")),
-        )
-        if identity not in desired:
-            await service.remove_stat_badge(*identity)
-
-    for badge in badges:
-        await service.award_stat_badge(
-            badge.user_id,
-            badge_key=badge.badge_key,
-            emoji_name=badge.emoji_name,
-            text=badge.text,
-        )
     return badges
 
 

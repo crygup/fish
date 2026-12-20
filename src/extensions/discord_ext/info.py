@@ -26,6 +26,7 @@ from discord.ext import commands
 from discord.interactions import Interaction
 
 from core import Cog
+from core.privacy import can_view_statuses, last_seen_statuses, status_label
 from utils import (
     AllChannels,
     AuthorView,
@@ -393,13 +394,16 @@ class UserDropdown(discord.ui.Select):
                 emoji=discord.PartialEmoji(name="\U0001f4d4"),
                 value="reviews",
             ),
-            discord.SelectOption(
-                label="Statuses",
-                description=f"View {user}'s last seen statuses",
-                emoji=discord.PartialEmoji(name="\U0001f7e2"),
-                value="statuses",
-            ),
         ]
+        if can_view_statuses(user_view.ctx, user):
+            options.append(
+                discord.SelectOption(
+                    label="Statuses",
+                    description=f"View {user}'s last seen statuses",
+                    emoji=discord.PartialEmoji(name="\U0001f7e2"),
+                    value="statuses",
+                )
+            )
 
         if user_view.fetched_user.banner:
             options.append(
@@ -453,11 +457,8 @@ class UserView(discord.ui.LayoutView):
         self.accent_color = default_accent if accent_color is None else accent_color
         self.profile_title = profile_title
         self.relationship_line = relationship_line
-        self._guild_id = (
-            user.guild.id
-            if isinstance(user, discord.Member)
-            else ctx.guild.id if ctx.guild else None
-        )
+        self._pet_line: str | None = None
+        self._last_seen: str | None = None
         self._page = "index"
         self._reviews: List[Review] = []
         self._review_index = 0
@@ -465,10 +466,48 @@ class UserView(discord.ui.LayoutView):
         self._review_navigation_buttons: tuple[discord.ui.Button, ...] = ()
         self._bot_data: Dict[Any, Any] | None = None
         self.message: Optional[discord.Message] = None
-        self._render()
+
+    async def load_pet_status(self) -> None:
+        # A public profile would reveal the other person even on a self-lookup.
+        self._pet_line = None
+        pet = await self.ctx.bot.pool.fetchrow(
+            """SELECT requester_id, recipient_id, pet_type FROM social_pets p
+               WHERE p.ended_at IS NULL AND p.members @> $1::bigint AND NOT EXISTS (
+                   SELECT FROM social_user_settings s
+                   WHERE s.user_id IN (p.requester_id, p.recipient_id)
+                     AND s.pet_status_hidden
+               )""",
+            self.user.id,
+        )
+        if pet is None:
+            return
+        is_owner = pet["requester_id"] == self.user.id
+        role = "Pet" if is_owner else "Owner"
+        other = pet["recipient_id"] if is_owner else pet["requester_id"]
+        kind = discord.utils.escape_markdown(pet["pet_type"])
+        self._pet_line = f"**{role}:** <@{other}> · **Pet type:** {kind}"
+
+    async def load_statuses(self) -> None:
+        # A privacy preference or deletion may change while this view is open.
+        rows = await last_seen_statuses(self.ctx, self.user)
+        self._last_seen = None
+        if rows and can_view_statuses(self.ctx, self.user):
+            lines = []
+            for row in rows:
+                status = status_label(row["status"])
+                stamp = discord.utils.format_dt(row["last_seen"], "R")
+                when = f"since {stamp}" if row["active"] else f"last seen {stamp}"
+                lines.append(f"**{status}** • {when}")
+                if self._last_seen is None:
+                    self._last_seen = f"{status} {when}"
+            self._statuses = "\n".join(lines)
+        else:
+            self._statuses = "No status data available."
 
     def _footer(self, extra: str | None = None) -> list[discord.ui.TextDisplay]:
         lines = self.footer_text.splitlines()
+        if self._last_seen and can_view_statuses(self.ctx, self.user):
+            lines[0] += f" · {self._last_seen}"
         if extra:
             lines.extend(extra.splitlines())
 
@@ -497,6 +536,8 @@ class UserView(discord.ui.LayoutView):
             if self.server_tag:
                 title += f" ({self.server_tag})"
             profile_lines = [self.relationship_line or self.user.mention]
+            if self._pet_line:
+                profile_lines.append(self._pet_line)
             if self.profile_title:
                 profile_lines.insert(0, f"-# {self.profile_title}")
             if self.index_body:
@@ -617,27 +658,10 @@ class UserView(discord.ui.LayoutView):
                     self._reviews,
                     user_label=str(self.user),
                 )
-            elif value == "statuses":
-                rows: list[asyncpg.Record] = []
-                if self._guild_id:
-                    rows = await self.ctx.pool.fetch(
-                        "SELECT status, last_seen FROM user_statuses WHERE user_id = $1 AND guild_id = $2 ORDER BY last_seen DESC",
-                        self.user.id,
-                        self._guild_id,
-                    )
-                if not rows:
-                    rows = await self.ctx.pool.fetch(
-                        "SELECT status, last_seen FROM user_statuses WHERE user_id = $1 ORDER BY last_seen DESC",
-                        self.user.id,
-                    )
-                self._statuses = (
-                    "\n".join(
-                        f"**{row['status'].title()}** • {discord.utils.format_dt(row['last_seen'], 'R')}"
-                        for row in rows
-                    )
-                    if rows
-                    else "No status data recorded yet."
-                )
+            elif value in {"statuses", "index"}:
+                await self.load_statuses()
+                if value == "index":
+                    await self.load_pet_status()
             elif value == "bot":
                 url = f"https://discord.com/api/v10/oauth2/applications/{self.user.id}/rpc"
                 async with self.ctx.session.get(url) as response:
@@ -749,6 +773,9 @@ class UserView(discord.ui.LayoutView):
         return False
 
     async def on_timeout(self) -> None:
+        if self._page == "index" and self._pet_line:
+            await self.load_pet_status()
+            self._render()
         self.dropdown.disabled = True
         for item in self.children:
             if isinstance(item, discord.ui.ActionRow):
@@ -1154,8 +1181,7 @@ class Info(Cog):
                 int(user_id),
             )
         except asyncpg.PostgresError:
-            # Keep userinfo usable while a deployment is applying the titles
-            # migration or on an older database that has no title table yet.
+            # Keep userinfo usable if titles are unavailable.
             self.bot.logger.debug(
                 "Could not load profile titles for user %s", user_id, exc_info=True
             )
@@ -1239,7 +1265,7 @@ class Info(Cog):
         return f"json:{user_id}:{index}:{digest}"
 
     async def _badge_order(self, user_id: int) -> list[str]:
-        """Read a saved order, tolerating installations before migration 64."""
+        """Read the saved badge order, falling back to the default order."""
 
         try:
             row = await self.bot.pool.fetchrow(
@@ -1247,8 +1273,6 @@ class Info(Cog):
                 int(user_id),
             )
         except asyncpg.PostgresError:
-            # The command remains usable while an operator is rolling out the
-            # migration; the first successful order save will persist it.
             return []
         if row is None:
             return []
@@ -1442,32 +1466,6 @@ class Info(Cog):
                     f"(#{self.join_pos(user)})"
                 )
 
-        guild_id = (
-            user.guild.id
-            if isinstance(user, discord.Member)
-            else (ctx.guild.id if ctx.guild else None)
-        )
-
-        row = None
-        if guild_id:
-            row = await self.bot.pool.fetchrow(
-                "SELECT status, last_seen FROM user_statuses WHERE user_id = $1 AND guild_id = $2 ORDER BY last_seen DESC LIMIT 1",
-                user.id,
-                guild_id,
-            )
-
-        if row is None:
-            row = await self.bot.pool.fetchrow(
-                "SELECT status, last_seen FROM user_statuses WHERE user_id = $1 ORDER BY last_seen DESC LIMIT 1",
-                user.id,
-            )
-
-        if row:
-            footer_details.append(
-                f"{str(row['status']).title()} "
-                f"{discord.utils.format_dt(row['last_seen'], 'R')}"
-            )
-
         identity_footer = f"-# ID: {user.id}"
         from extensions.fun.birthday import Birthday, birthday_timestamp
 
@@ -1482,7 +1480,7 @@ class Info(Cog):
             identity_footer += f" · Birthday on {birthday.label()} ({discord.utils.format_dt(stamp, 'R')})"
         footer_lines = [f"-# {' · '.join(footer_details)}", identity_footer]
 
-        marriage_line = await self._marriage_profile_line(user)
+        relationship_line = await self._marriage_profile_line(user)
 
         avatar_asset = user.display_avatar
         avatar_filename = (
@@ -1503,8 +1501,11 @@ class Info(Cog):
             # profile accent colour of the user being inspected.
             ctx.embed_color,
             profile_title,
-            relationship_line=marriage_line,
+            relationship_line=relationship_line,
         )
+        await view.load_statuses()
+        await view.load_pet_status()
+        view._render()
         view.message = await ctx.send(
             view=view,
             file=avatar_file,
@@ -1970,7 +1971,7 @@ class Info(Cog):
         # ``get_context`` is parameterized with the concrete Fishie client,
         # while discord.py exposes an unparameterized client on interactions.
         # The runtime object is still the same bot instance.
-        ctx = cast(Context, await self.bot.get_context(cast(Any, interaction)))
+        ctx = cast("Context", await self.bot.get_context(cast(Any, interaction)))
         arguments: list[str] = []
         if user is not None:
             arguments.append(str(user.id))
@@ -2610,7 +2611,7 @@ class Info(Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        ctx = cast(Context, await self.bot.get_context(cast(Any, interaction)))
+        ctx = cast("Context", await self.bot.get_context(cast(Any, interaction)))
         if ctx.guild is None:
             raise commands.NoPrivateMessage(
                 "This command can only be used in a server."

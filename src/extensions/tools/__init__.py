@@ -4,10 +4,12 @@ import asyncio
 import datetime
 import random
 import re
+import shlex
 import time
 from importlib import import_module
 from io import BytesIO
 from typing import TYPE_CHECKING, Annotated, Any, Dict, List, Optional, cast
+from urllib.parse import quote
 
 import discord
 from discord import app_commands
@@ -21,6 +23,7 @@ from extensions.media_effects.processing import repair_gif
 from utils import (
     AuthorView,
     FieldPageSource,
+    LayoutPager,
     MediaConverter,
     Pager,
     SimplePages,
@@ -32,7 +35,10 @@ from utils import (
     translate,
     update_pokemon,
 )
+from utils.converters import is_gif_page
+from utils.discovery import Results, label, lookup
 from utils.network import refresh_discord_attachment_url
+from utils.recognition import sample
 
 from .calculator import Calculator
 from .command_stats import CommandStats
@@ -47,6 +53,38 @@ if TYPE_CHECKING:
     from extensions.context import Context
 
 param = commands.param
+
+
+class DictionaryPages:
+    def __init__(self, word: str, definitions: list[tuple[str, str, str]]) -> None:
+        url = (
+            f"https://www.merriam-webster.com/dictionary/{quote(word.lower(), safe='')}"
+        )
+        self.word = f"[{label(word)}]({url})"
+        self.definitions = definitions
+
+    def get_max_pages(self) -> int:
+        return len(self.definitions)
+
+    def format_page(self, page_number: int) -> list[discord.ui.Item[Any]]:
+        part, definition, example = self.definitions[page_number]
+        title = f"{self.word} · {part}" if part else self.word
+        ui = discord.ui
+        items: list[discord.ui.Item[Any]] = [
+            ui.TextDisplay(f"## {title}"),
+            ui.Separator(),
+            ui.TextDisplay(definition),
+        ]
+        if example:
+            items.append(ui.TextDisplay(f"-# {example}"))
+        if self.get_max_pages() > 1:
+            items.extend(
+                [
+                    ui.Separator(),
+                    ui.TextDisplay(f"-# Page {page_number + 1}/{self.get_max_pages()}"),
+                ]
+            )
+        return items
 
 
 def _qr_safe_text(value: object, limit: int = 1_500) -> str:
@@ -170,6 +208,79 @@ class Tools(
 
     emoji = discord.PartialEmoji(name="\U0001f6e0")
 
+    @commands.hybrid_command(aliases=["pick"], usage="<choice> | <choice> [| ...]")
+    @app_commands.describe(
+        choices="At least two options. Use | to separate multi-word choices."
+    )
+    async def choose(self, ctx: Context, *, choices: str) -> None:
+        """Pick one option. Separate choices with spaces, commas, pipes or newlines."""
+        delimiter = next((s for s in ("|", "\n", ",") if s in choices), None)
+        try:
+            parts = (
+                choices.split(delimiter)
+                if delimiter
+                else shlex.split(choices, comments=False, posix=False)
+            )
+        except ValueError:
+            raise commands.BadArgument(
+                "Close the quote or separate choices with |."
+            ) from None
+        options = [v.strip().strip('"') for v in parts if v.strip().strip('"')]
+        if len(options) < 2:
+            raise commands.BadArgument(
+                "Give me at least two choices, e.g. `fish choose pizza | ice cream`."
+            )
+        await ctx.send(
+            random.choice(options), allowed_mentions=discord.AllowedMentions.none()
+        )
+
+    @commands.hybrid_command(aliases=["define"])
+    @app_commands.describe(word="English word or phrase to look up.")
+    @commands.cooldown(3, 10, commands.BucketType.user)
+    async def dictionary(self, ctx: Context, *, word: str) -> None:
+        """Look up definitions and examples for an English word."""
+        word = word.strip()
+        if not re.fullmatch(r"[a-zA-Z][a-zA-Z' -]{0,79}", word):
+            raise commands.BadArgument("Provide an English word or phrase.")
+        data = await lookup(
+            ctx.session,
+            "The dictionary",
+            f"https://api.dictionaryapi.dev/api/v2/entries/en/{quote(word, safe='')}",
+        )
+        definitions = []
+        for entry in data:
+            for meaning in entry.get("meanings", []):
+                part = label(meaning.get("partOfSpeech"), 30)
+                for definition in meaning.get("definitions", []):
+                    text = label(definition.get("definition"), 1_500)
+                    if text:
+                        definitions.append(
+                            (part, text, label(definition.get("example"), 600))
+                        )
+        if not definitions:
+            raise commands.BadArgument("I couldn't find that word.")
+        await LayoutPager(DictionaryPages(word, definitions), ctx=ctx).start()
+
+    @commands.hybrid_command(aliases=["synonyms"])
+    @app_commands.describe(word="English word or phrase to find synonyms for.")
+    @commands.cooldown(3, 10, commands.BucketType.user)
+    async def synonym(self, ctx: Context, *, word: str) -> None:
+        """Find synonyms for an English word or phrase."""
+        if not 1 <= len(word) <= 80:
+            raise commands.BadArgument("Provide a word or short phrase.")
+        data = await lookup(
+            ctx.session,
+            "Datamuse",
+            "https://api.datamuse.com/words",
+            params={"rel_syn": word, "max": "50"},
+        )
+        words = [label(item["word"], 50) for item in data if item.get("word")]
+        if not words:
+            raise commands.BadArgument("I couldn't find any synonyms for that word.")
+        await Results(
+            f"Synonyms for {label(word)}", [" · ".join(words)], footer="Datamuse"
+        ).send(ctx)
+
     def __init__(self, bot: Fishie) -> None:
         super().__init__(bot)
         self._highlight_activity: dict[tuple[int, int], float] = {}
@@ -183,6 +294,19 @@ class Tools(
     async def text(self, ctx: Context) -> None:
         """Transform text with Fishie's text utilities."""
         await ctx.send_help(ctx.command)
+
+    @text.command(
+        name="render",
+        extras={
+            "usage": "<text> [-font Roboto] [-size 64] [-color white] [-background transparent] [-fullrandom]"
+        },
+    )
+    async def text_render(self, ctx: Context, *, words: str = "") -> None:
+        """Draw styled text on a transparent or colored background."""
+        command = self.bot.get_command("textrender")
+        if not command or not await command.can_run(ctx):
+            raise commands.BadArgument("Text rendering is unavailable.")
+        await command(ctx, argument=words)
 
     @text.command(name="cyrillic", aliases=("cryllic",))
     async def text_cyrillic(self, ctx: Context, *, words: str) -> None:
@@ -364,8 +488,11 @@ class Tools(
             data = await attachment.read()
             if len(data) > 10 * 1024 * 1024:
                 raise commands.BadArgument("The QR image is too large (10 MB maximum).")
+        elif media and is_gif_page(media.strip().strip("<>")):
+            data = await sample(
+                ctx, media, None, audio=False, max_bytes=10 * 1024 * 1024
+            )
         elif media:
-            media = media.strip().strip("<>")
             fetched = await fetch_public_bytes(
                 ctx.session,
                 media,
@@ -427,10 +554,27 @@ class Tools(
         async with ctx.typing():
             await self._send_qr_read(ctx, media, attachment)
 
+    async def cog_load(self) -> None:
+        await super().cog_load()
+        self.bot.tree.add_command(
+            app_commands.ContextMenu(
+                name="Download",
+                callback=self.download_message,
+                allowed_installs=app_commands.AppInstallationType(
+                    guild=True, user=True
+                ),
+                allowed_contexts=app_commands.AppCommandContext(
+                    guild=True, dm_channel=True, private_channel=True
+                ),
+            )
+        )
+
     def cog_unload(self) -> None:
+        self.bot.tree.remove_command("Download", type=discord.AppCommandType.message)
         for task in self._highlight_tasks:
             task.cancel()
-        super().cog_unload()
+        Reputation.cog_unload(self)
+        Reminder.cog_unload(self)
 
     async def _get_highlights(
         self, guild_id: int
@@ -440,8 +584,7 @@ class Tools(
             return cached
 
         rows = await self.bot.pool.fetch(
-            "SELECT user_id, word, word_normalized FROM highlights "
-            "WHERE guild_id = $1",
+            "SELECT user_id, word, word_normalized FROM highlights WHERE guild_id = $1",
             guild_id,
         )
         highlights = []
@@ -840,7 +983,9 @@ class Tools(
 
         started = time.monotonic()
         async with ctx.typing():
-            source = await MediaConverter().convert(ctx, media or "")
+            source = await MediaConverter(gif_limit=50 * 1024 * 1024).convert(
+                ctx, media or ""
+            )
             source = await refresh_discord_attachment_url(self.bot, source)
             fetched = await fetch_public_bytes(
                 ctx.session,
@@ -1108,8 +1253,9 @@ class Tools(
                     ctx.bot.wait_for(
                         "message",
                         timeout=30.0,
-                        check=lambda m: m.author == ctx.author
-                        and m.channel == ctx.channel,
+                        check=lambda m: (
+                            m.author == ctx.author and m.channel == ctx.channel
+                        ),
                     )
                 ),
                 asyncio.create_task(give_up_flag.wait()),
@@ -1167,12 +1313,38 @@ class Tools(
                 return await ctx.send("Missing a message to translate")
             message = reply.content
 
-        try:
-            result = await translate(message, session=self.bot.session)
-        except Exception as error:
-            return await ctx.send(
-                f"An error occurred: {error.__class__.__name__}: {error}"
+        from itertools import cycle
+        from unicodedata import category
+
+        from utils.translate import TranslateResult
+
+        text = message.strip()
+        match = re.search("rawr", text, re.IGNORECASE)
+        if match and all(
+            char.isspace() or category(char).startswith("P")
+            for char in text[: match.start()] + text[match.end() :]
+        ):
+            word = match.group()
+            # Keep sentence case for Rawr, and repeat playful casing like rAwR.
+            casing = cycle(word)
+            translated = (
+                "I love you"
+                if word.istitle()
+                else "".join(
+                    char.upper() if char != " " and next(casing).isupper() else char
+                    for char in "i love you"
+                )
             )
+            result = TranslateResult(
+                text, text.replace(word, translated), "Dinosaur", "English"
+            )
+        else:
+            try:
+                result = await translate(message, session=self.bot.session)
+            except Exception as error:
+                return await ctx.send(
+                    f"An error occurred: {error.__class__.__name__}: {error}"
+                )
 
         await ctx.send(
             view=TranslateView(ctx, result),

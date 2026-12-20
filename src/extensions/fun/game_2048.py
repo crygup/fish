@@ -233,7 +233,8 @@ def render_2048(
 
     width = max(320, int(width))
     height = max(360, int(height))
-    image = np.full((height, width, 3), (239, 248, 250), dtype=np.uint8)
+    image = np.empty((height, width, 3), dtype=np.uint8)
+    cv2.rectangle(image, (0, 0), (width - 1, height - 1), (239, 248, 250), -1)
     margin = max(12, width // 40)
     header = max(52, height // 9)
     gap = max(6, width // 64)
@@ -399,10 +400,10 @@ class TwentyFortyEightView(discord.ui.LayoutView):
             button.disabled = self.game.finished
         self.give_up.disabled = self.game.finished
 
-    def render_file(self) -> discord.File:
-        return discord.File(
-            render_2048(self.game.board, self.game.score), filename=self.filename
-        )
+    async def render_file(self) -> discord.File:
+        board = [row.copy() for row in self.game.board]
+        image = await asyncio.to_thread(render_2048, board, self.game.score)
+        return discord.File(image, filename=self.filename)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.game.owner_id and not self.game.finished:
@@ -432,7 +433,7 @@ class TwentyFortyEightView(discord.ui.LayoutView):
             self.refresh()
             await interaction.response.edit_message(
                 view=self,
-                attachments=[self.render_file()],
+                attachments=[await self.render_file()],
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             finished = self.game.finished

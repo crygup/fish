@@ -14,7 +14,6 @@ from discord import app_commands
 from discord.ext import commands
 from PIL import Image
 
-from core import Cog
 from utils import to_thread
 from utils.anilist import (
     ANILIST_TEMPORARY_OUTAGE_MESSAGE,
@@ -26,6 +25,8 @@ from utils.anilist import (
 )
 from utils.credentials import decrypt_credential
 from utils.formats import plural
+
+from .discovery import AnimeDiscovery
 
 if TYPE_CHECKING:
     from core import Fishie
@@ -3101,7 +3102,7 @@ class AniListRecentView(discord.ui.LayoutView):
                 pass
 
 
-class Anime(Cog):
+class Anime(AnimeDiscovery):
     """Anime related commands"""
 
     emoji = discord.PartialEmoji(name="\U0001f3ac")

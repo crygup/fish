@@ -176,12 +176,13 @@ def choose_ai_move(board: Board, ai_color: str, difficulty: str) -> int:
     if not columns:
         raise ValueError("There are no legal Connect Four moves.")
     difficulty = difficulty.casefold()
-    human_color = "red" if ai_color == "yellow" else "yellow"
-
     if difficulty == "easy":
         return random.choice(columns)
+    if difficulty != "normal":
+        return _select_hard_move(score_moves(board, ai_color))
 
     # Normal mode handles immediate wins and blocks, then prefers the center.
+    human_color = "red" if ai_color == "yellow" else "yellow"
     winning: list[int] = []
     blocking: list[int] = []
     for column in columns:
@@ -193,15 +194,12 @@ def choose_ai_move(board: Board, ai_color: str, difficulty: str) -> int:
         if has_won(board, human_color):
             blocking.append(column)
         _undo_drop(board, column)
-    if difficulty == "normal":
-        if winning:
-            return random.choice(winning)
-        if blocking:
-            return random.choice(blocking)
-        center_options = [column for column in columns if column in (2, 3, 4)]
-        return random.choice(center_options or columns)
-
-    return _select_hard_move(score_moves(board, ai_color))
+    if winning:
+        return random.choice(winning)
+    if blocking:
+        return random.choice(blocking)
+    center_options = [column for column in columns if column in (2, 3, 4)]
+    return random.choice(center_options or columns)
 
 
 def board_text(game: "ConnectFourGame") -> str:

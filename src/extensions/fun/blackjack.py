@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import random
 from dataclasses import dataclass, field
+from functools import lru_cache
 from io import BytesIO
 from typing import (
     TYPE_CHECKING,
@@ -87,6 +88,13 @@ def is_blackjack(hand: list[PlayingCard]) -> bool:
     return len(hand) == 2 and hand_value(hand) == 21
 
 
+@lru_cache(maxsize=52)
+def _card_face(card: PlayingCard) -> Image.Image:
+    with Image.open(card.path) as opened:
+        return opened.convert("RGBA")
+
+
+@lru_cache(maxsize=4)
 def _card_back(size: tuple[int, int]) -> Image.Image:
     """Load the bundled red deck image for the dealer's hidden card."""
 
@@ -177,7 +185,7 @@ def _draw_player_avatar(
     canvas.alpha_composite(avatar, (x, y))
 
 
-def render_blackjack_board(
+async def render_blackjack_board(
     game: "BlackjackGame",
     *,
     viewer_id: int | None = None,
@@ -275,36 +283,34 @@ def render_blackjack_board(
     if not player_rows:
         player_rows = [(int(game.user_id), [None])]
 
+    # Resolve visibility and snapshot the hands before yielding. The worker
+    # never reads mutable game state or receives another player's hidden cards.
+    rows = [(dealer_cards, dealer_avatar)]
+    for user_id, cards in player_rows:
+        avatar = (
+            game.player_avatars.get(user_id)
+            if game.house_player_id is not None
+            else None
+        )
+        rows.append((cards, avatar))
+    return await asyncio.to_thread(_render_blackjack_rows, rows)
+
+
+def _render_blackjack_rows(
+    rows: list[tuple[list[PlayingCard | None], bytes | None]],
+) -> BytesIO:
     source_card = next(
-        (
-            card
-            for card in (
-                *dealer_cards,
-                *(card for _, row in player_rows for card in row),
-            )
-            if card is not None
-        ),
-        None,
+        (card for cards, _ in rows for card in cards if card is not None), None
     )
-    if source_card is None:  # pragma: no cover - a dealt hand always has cards.
+    if source_card is None:
         raise RuntimeError("Blackjack board has no card dimensions")
-    with Image.open(source_card.path) as opened:
-        sample = opened.convert("RGBA")
-    card_width, card_height = sample.size
+    card_width, card_height = _card_face(source_card).size
 
     def row_width(cards: list[PlayingCard | None]) -> int:
         return len(cards) * card_width + (len(cards) - 1) * BLACKJACK_CARD_GAP
 
-    width = (
-        max(
-            [
-                row_width(dealer_cards),
-                *(row_width(row) for _, row in player_rows),
-            ]
-        )
-        + 2 * BLACKJACK_PADDING
-    )
-    row_count = 1 + len(player_rows)
+    width = max(row_width(cards) for cards, _ in rows) + 2 * BLACKJACK_PADDING
+    row_count = len(rows)
     height = (
         2 * BLACKJACK_PADDING
         + row_count * card_height
@@ -323,11 +329,10 @@ def render_blackjack_board(
             if card is None:
                 rendered = _card_back((card_width, card_height))
             else:
-                with Image.open(card.path) as opened:
-                    rendered = opened.convert("RGBA")
+                rendered = _card_face(card)
             canvas.alpha_composite(rendered, (x, top))
             x += card_width + BLACKJACK_CARD_GAP
-        if avatar_data is not None and game.house_player_id is not None:
+        if avatar_data is not None:
             avatar_size = max(
                 BLACKJACK_AVATAR_MIN_SIZE,
                 min(
@@ -343,15 +348,13 @@ def render_blackjack_board(
                 size=avatar_size,
             )
 
-    dealer_cards_top = BLACKJACK_PADDING
-    draw_row(dealer_cards, dealer_cards_top, dealer_avatar)
-    row_top = dealer_cards_top + card_height + BLACKJACK_ROW_GAP
-    for user_id, row in player_rows:
-        draw_row(row, row_top, game.player_avatars.get(user_id))
+    row_top = BLACKJACK_PADDING
+    for cards, avatar in rows:
+        draw_row(cards, row_top, avatar)
         row_top += card_height + BLACKJACK_ROW_GAP
 
     output = BytesIO()
-    canvas.save(output, format="PNG")
+    canvas.save(output, format="PNG", compress_level=3)
     output.seek(0)
     return output
 
@@ -931,10 +934,10 @@ class BlackjackPrivateView(discord.ui.LayoutView):
             state = f"Waiting for **{discord.utils.escape_markdown(name)}** to play."
         return f"## Blackjack · Your cards\n{self.game.private_card_text(self.user_id)}\n{state}"
 
-    def card_files(self) -> list[discord.File]:
+    async def card_files(self) -> list[discord.File]:
         return [
             discord.File(
-                render_blackjack_board(self.game, viewer_id=self.user_id),
+                await render_blackjack_board(self.game, viewer_id=self.user_id),
                 filename=self.filename,
             )
         ]
@@ -1240,17 +1243,19 @@ class BlackjackView(discord.ui.LayoutView):
             return "-# You lost your wager."
         return "\u200b"
 
-    def card_files(self) -> list[discord.File]:
+    async def card_files(self) -> list[discord.File]:
         return [
-            discord.File(render_blackjack_board(self.game), filename="blackjack.png")
+            discord.File(
+                await render_blackjack_board(self.game), filename="blackjack.png"
+            )
         ]
 
-    def private_card_files(self, user_id: int) -> list[discord.File]:
+    async def private_card_files(self, user_id: int) -> list[discord.File]:
         """Return a board image that reveals only ``user_id``'s hand."""
 
         return [
             discord.File(
-                render_blackjack_board(self.game, viewer_id=user_id),
+                await render_blackjack_board(self.game, viewer_id=user_id),
                 filename=BlackjackPrivateView.filename,
             )
         ]
@@ -1308,7 +1313,7 @@ class BlackjackView(discord.ui.LayoutView):
             try:
                 await private_view.message.edit(
                     view=private_view,
-                    attachments=private_view.card_files(),
+                    attachments=await private_view.card_files(),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             except (discord.HTTPException, discord.NotFound):
@@ -1403,14 +1408,14 @@ class BlackjackView(discord.ui.LayoutView):
                 try:
                     await self.message.edit(
                         view=self,
-                        attachments=self.card_files(),
+                        attachments=await self.card_files(),
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                 except discord.HTTPException:
                     pass
             await interaction.response.edit_message(
                 view=private_view,
-                attachments=private_view.card_files(),
+                attachments=await private_view.card_files(),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         if self.game.finished and self.on_finish is not None:
@@ -1451,7 +1456,7 @@ class BlackjackView(discord.ui.LayoutView):
         ):
             kwargs = {
                 "content": self.private_card_text(target_id),
-                "files": self.private_card_files(target_id),
+                "files": await self.private_card_files(target_id),
                 "ephemeral": True,
                 "allowed_mentions": discord.AllowedMentions.none(),
             }
@@ -1463,7 +1468,7 @@ class BlackjackView(discord.ui.LayoutView):
 
         kwargs = {
             "view": private_view,
-            "files": private_view.card_files(),
+            "files": await private_view.card_files(),
             "ephemeral": True,
             "allowed_mentions": discord.AllowedMentions.none(),
         }
@@ -1533,7 +1538,7 @@ class BlackjackView(discord.ui.LayoutView):
         self.refresh()
         await interaction.response.edit_message(
             view=self,
-            attachments=self.card_files(),
+            attachments=await self.card_files(),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -1674,7 +1679,7 @@ class BlackjackView(discord.ui.LayoutView):
                     try:
                         await private_view.message.edit(
                             view=private_view,
-                            attachments=private_view.card_files(),
+                            attachments=await private_view.card_files(),
                             allowed_mentions=discord.AllowedMentions.none(),
                         )
                     except (discord.HTTPException, discord.NotFound):
@@ -1683,7 +1688,7 @@ class BlackjackView(discord.ui.LayoutView):
                 try:
                     await self.message.edit(
                         view=self,
-                        attachments=self.card_files(),
+                        attachments=await self.card_files(),
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                 except discord.HTTPException:
@@ -1803,7 +1808,7 @@ class BlackjackCommands:
         try:
             view.message = await ctx.send(
                 view=view,
-                files=view.card_files(),
+                files=await view.card_files(),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except Exception:
@@ -1868,7 +1873,7 @@ class BlackjackCommands:
                     try:
                         await private_view.message.edit(
                             view=private_view,
-                            attachments=private_view.card_files(),
+                            attachments=await private_view.card_files(),
                             allowed_mentions=discord.AllowedMentions.none(),
                         )
                     except (discord.HTTPException, discord.NotFound):
@@ -1877,7 +1882,7 @@ class BlackjackCommands:
                 try:
                     await game.view.message.edit(
                         view=game.view,
-                        attachments=game.view.card_files(),
+                        attachments=await game.view.card_files(),
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                 except discord.HTTPException:

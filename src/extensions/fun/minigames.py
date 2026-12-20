@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import os
 import random
+import tempfile
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable
 
@@ -123,6 +128,72 @@ def _word_difficulty_buckets(words: tuple[str, ...]) -> dict[str, tuple[str, ...
     }
 
 
+def _bundled_candidates(words: tuple[str, ...]) -> dict[str, tuple[str, ...]]:
+    # Each word occurs only once, but it can contain the same fragment twice.
+    candidates: dict[str, list[str]] = {}
+    for word in words:
+        for length in (2, 3, 4):
+            for index in range(len(word) - length + 1):
+                fragment = word[index : index + length]
+                matches = candidates.setdefault(fragment, [])
+                if not matches or matches[-1] != word:
+                    matches.append(word)
+    return {fragment: tuple(matches) for fragment, matches in candidates.items()}
+
+
+def _extended_examples(words: tuple[str, ...]) -> dict[str, str]:
+    """Cache only the expensive full-dictionary scan, never owner-added words."""
+    cache = Path(
+        os.environ.get("FISHIE_WORD_CACHE_PATH")
+        or Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        / "fishie"
+        / ".wordbomb-index.json"
+    )
+    # Hash the normalized words in order: the first match is the example.
+    digest = hashlib.sha256("\0".join(words).encode()).hexdigest()
+    try:
+        data = json.loads(cache.read_bytes())
+        if data["version"] == 1 and data["digest"] == digest:
+            examples = data["examples"]
+            if (
+                isinstance(examples, dict)
+                and examples
+                and all(
+                    2 <= len(fragment) <= 4
+                    and type(index) is int
+                    and 0 <= index < len(words)
+                    and fragment in words[index]
+                    for fragment, index in examples.items()
+                )
+            ):
+                return {fragment: words[index] for fragment, index in examples.items()}
+    except (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError):
+        pass
+
+    indexes: dict[str, int] = {}
+    for position, word in enumerate(words):
+        for length in (2, 3, 4):
+            for start in range(len(word) - length + 1):
+                indexes.setdefault(word[start : start + length], position)
+
+    # Atomic replacement also supports concurrent startups. A read-only
+    # installation can still play every word game without the disk cache.
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            dir=cache.parent, prefix=".wordbomb-"
+        ) as directory:
+            staging = Path(directory) / "index.json"
+            payload = {"version": 1, "digest": digest, "examples": indexes}
+            staging.write_text(
+                json.dumps(payload, separators=(",", ":")), encoding="utf-8"
+            )
+            staging.replace(cache)
+    except OSError:
+        pass
+    return {fragment: words[index] for fragment, index in indexes.items()}
+
+
 WORD_GAME_WORDS = _load_word_game_words()
 UNSCRAMBLE_WORDS = _word_difficulty_buckets(WORD_GAME_WORDS)
 
@@ -130,11 +201,8 @@ UNSCRAMBLE_WORDS = _word_difficulty_buckets(WORD_GAME_WORDS)
 # Wordle dictionary for its full candidate tuples. The rest of the shared
 # dictionary is indexed through one representative candidate per fragment so
 # importing the game does not allocate a tuple containing every rare match.
-WORD_BOMB_WORDS = tuple(
-    dict.fromkeys(
-        (*WORD_GAME_WORDS[:10_000], *_load_word_game_words(WORDLE_WORD_LIST_PATH))
-    )
-)
+_WORDLE_WORDS = _load_word_game_words(WORDLE_WORD_LIST_PATH)
+WORD_BOMB_WORDS = tuple(dict.fromkeys((*WORD_GAME_WORDS[:10_000], *_WORDLE_WORDS)))
 # Keep this name for callers that use the extended-candidate index; the shared
 # list now contains those entries directly.
 WORD_BOMB_EXTENDED_WORDS = WORD_GAME_WORDS
@@ -144,39 +212,20 @@ WORD_BOMB_EXTENDED_WORDS = WORD_GAME_WORDS
 # fragment selected below has at least one valid answer. Keeping the bundled
 # candidate map in memory avoids scanning the smaller lists for every turn;
 # the large dictionary contributes only a compact word/fragment index.
-WORD_BOMB_CANDIDATES: dict[str, tuple[str, ...]] = {}
-for _word in WORD_BOMB_WORDS:
-    for _length in (2, 3, 4):
-        if len(_word) < _length:
-            continue
-        for _index in range(len(_word) - _length + 1):
-            _fragment = _word[_index : _index + _length]
-            current = WORD_BOMB_CANDIDATES.get(_fragment)
-            if current is None:
-                WORD_BOMB_CANDIDATES[_fragment] = (_word,)
-            elif _word not in current:
-                WORD_BOMB_CANDIDATES[_fragment] = (*current, _word)
+WORD_BOMB_CANDIDATES = _bundled_candidates(WORD_BOMB_WORDS)
 
 # Keep the large dictionary compact: the game only needs a set of valid words,
 # selectable fragments, and one representative candidate per extended
 # fragment. Full candidate tuples remain available for the smaller bundled
 # lists.
-WORD_BOMB_WORD_LOOKUP = set(
-    (*WORD_GAME_WORDS, *_load_word_game_words(WORDLE_WORD_LIST_PATH))
-)
+WORD_BOMB_WORD_LOOKUP = set(WORD_GAME_WORDS).union(_WORDLE_WORDS)
+WORD_BOMB_EXTENDED_CANDIDATE_EXAMPLES = _extended_examples(WORD_BOMB_EXTENDED_WORDS)
+_FRAGMENTS = WORD_BOMB_CANDIDATES.keys() | WORD_BOMB_EXTENDED_CANDIDATE_EXAMPLES.keys()
 WORD_BOMB_FRAGMENT_SETS: dict[int, set[str]] = {
-    length: {fragment for fragment in WORD_BOMB_CANDIDATES if len(fragment) == length}
+    length: {fragment for fragment in _FRAGMENTS if len(fragment) == length}
     for length in (2, 3, 4)
 }
-WORD_BOMB_EXTENDED_CANDIDATE_EXAMPLES: dict[str, str] = {}
-for _word in WORD_BOMB_EXTENDED_WORDS:
-    for _length in (2, 3, 4):
-        if len(_word) < _length:
-            continue
-        for _index in range(len(_word) - _length + 1):
-            _fragment = _word[_index : _index + _length]
-            WORD_BOMB_FRAGMENT_SETS[_length].add(_fragment)
-            WORD_BOMB_EXTENDED_CANDIDATE_EXAMPLES.setdefault(_fragment, _word)
+del _FRAGMENTS
 
 WORD_BOMB_COMMON_WORDS = frozenset(WORD_GAME_WORDS[:1000])
 WORD_BOMB_EASY_FRAGMENTS = tuple(
@@ -222,9 +271,12 @@ def add_word_bomb_words(words: Iterable[str]) -> tuple[str, ...]:
                     WORD_BOMB_CANDIDATES[fragment] = (*candidates, word)
                 WORD_BOMB_FRAGMENT_SETS[length].add(fragment)
                 WORD_BOMB_EXTENDED_CANDIDATE_EXAMPLES.setdefault(fragment, word)
+    if added:
+        word_bomb_fragments.cache_clear()
     return tuple(added)
 
 
+@lru_cache(maxsize=9)
 def word_bomb_fragments(length: int, *, easy: bool = False) -> tuple[str, ...]:
     """Return selectable fragments of ``length`` with valid word matches.
 
@@ -237,10 +289,9 @@ def word_bomb_fragments(length: int, *, easy: bool = False) -> tuple[str, ...]:
 
     if length not in (2, 3, 4):
         raise ValueError("Word Bomb fragments must be two, three, or four letters")
-    fragments = tuple(WORD_BOMB_FRAGMENT_SETS[length])
     if easy and length == 2:
-        fragments = WORD_BOMB_EASY_FRAGMENTS
-    return fragments
+        return WORD_BOMB_EASY_FRAGMENTS
+    return tuple(WORD_BOMB_FRAGMENT_SETS[length])
 
 
 def choose_word_bomb_fragment(length: int, *, easy: bool = False) -> str:

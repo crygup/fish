@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import random
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Awaitable, Callable, Literal
 
@@ -111,6 +112,7 @@ class PlayingCard:
         return f"{self.rank.title()} of {self.suit.title()}"
 
 
+@lru_cache(maxsize=1)
 def quarter_size_cards() -> tuple[PlayingCard, ...]:
     """Return the bundled 25 percent playing-card deck."""
 

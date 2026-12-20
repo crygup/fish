@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import datetime
 import html
+import random
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from urllib.parse import unquote, urlencode, urlparse
 
 import aiohttp
@@ -15,7 +16,11 @@ from discord.ext import commands
 
 from core import Cog
 from utils.converters import SteamConverter, SteamGroupConverter
-from utils.paginator import SimplePages
+from utils.discovery import Results
+from utils.discovery import label as result_label
+from utils.emojis import steam as steam_emoji
+from utils.formats import plural
+from utils.paginator import LayoutPager, SimplePages
 
 if TYPE_CHECKING:
     from core import Fishie
@@ -534,10 +539,79 @@ class SteamUserView(discord.ui.LayoutView):
         return False
 
 
+class SteamGames:
+    """Keep only the sorted data and format links for the visible ten games."""
+
+    def __init__(
+        self,
+        libraries: list[dict[int, tuple[str, int | None]]],
+        steam_id: str | None = None,
+    ):
+        first = libraries[0]
+        if steam_id:
+            self.entries = [
+                (app, name, minutes, False) for app, (name, minutes) in first.items()
+            ]
+            self.title = f"[Steam library](https://steamcommunity.com/profiles/{steam_id}/games/)"
+            self.footer = (
+                f"{len(first):,} {plural(len(first), False):game} · Sorted by playtime"
+            )
+        else:
+            common = set(first).intersection(*libraries[1:])
+            if not common:
+                raise commands.BadArgument(
+                    "No games are shared by all those libraries."
+                )
+            self.entries = []
+            for app in common:
+                visible = [
+                    minutes
+                    for library in libraries
+                    if (minutes := library[app][1]) is not None
+                ]
+                total = sum(visible) if visible else None
+                self.entries.append(
+                    (app, first[app][0], total, len(visible) < len(libraries))
+                )
+            self.title = "Shared Steam games"
+            self.footer = (
+                f"{len(common):,} shared · {len(libraries)} players · Combined playtime"
+            )
+        self.entries.sort(
+            key=lambda row: (row[2] is None, -(row[2] or 0), row[1].casefold(), row[0])
+        )
+
+    def get_max_pages(self) -> int:
+        return (len(self.entries) + 9) // 10
+
+    def format_page(self, page_number: int) -> list[discord.ui.Item]:
+        start = page_number * 10
+        rows = []
+        for n, (app, name, minutes, partial) in enumerate(
+            self.entries[start : start + 10], start + 1
+        ):
+            line = f"{n}. [{result_label(name,85)}](https://store.steampowered.com/app/{app}/)"
+            time = (
+                "Playtime hidden" if minutes is None else _steam_playtime_text(minutes)
+            )
+            if partial and minutes is not None:
+                time += " visible"
+            rows.append(f"{line} · {time}")
+        return [
+            discord.ui.TextDisplay(f"## {self.title}"),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay("\n".join(rows)),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(
+                f"-# Page {page_number+1:,}/{self.get_max_pages():,} · {self.footer}"
+            ),
+        ]
+
+
 class Steam(Cog):
     """Steam profile lookup."""
 
-    emoji = discord.PartialEmoji(name="steam", id=1095791386999132231)
+    emoji = steam_emoji
 
     def __init__(self, bot: Fishie):
         super().__init__()
@@ -761,6 +835,117 @@ class Steam(Cog):
                 raise commands.BadArgument(f"No Steam group found for **{name}**.")
             embed = self._group_embed(data)
             await ctx.send(embed=embed)
+
+    async def _owned_games(self, steam_id: str) -> dict[int, tuple[str, int | None]]:
+        params = urlencode(
+            {
+                "key": self.bot.config["keys"]["steam"],
+                "steamid": steam_id,
+                "include_appinfo": 1,
+                "include_played_free_games": 1,
+            }
+        )
+        payload = await self._steam_json(
+            "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?" + params
+        )
+        if payload is None:
+            raise commands.BadArgument(
+                "Steam couldn't load that library. Try again later."
+            )
+        data = payload.get("response") or {}
+        if "game_count" not in data and not data.get("games"):
+            raise commands.BadArgument(
+                f"[This Steam library](https://steamcommunity.com/profiles/{steam_id}/games/) is private or unavailable. Check Steam’s Game details privacy setting."
+            )
+        games = {}
+        for game in data.get("games") or []:
+            if not game.get("appid") or not game.get("name"):
+                continue
+            minutes = game.get("playtime_forever")
+            games[int(game["appid"])] = (
+                str(game["name"]),
+                minutes if isinstance(minutes, int) else None,
+            )
+        if not games:
+            raise commands.BadArgument("No games were found in that Steam library.")
+        return games
+
+    @steam.command(name="library")
+    @app_commands.describe(
+        query="Steam profile URL, SteamID, vanity name or @user. Defaults to you."
+    )
+    async def steam_library(
+        self, ctx: Context, *, query: str = commands.param(default=commands.Author)
+    ) -> None:
+        """Browse a public Steam library sorted by playtime."""
+        async with ctx.typing():
+            sid = await SteamConverter().convert(ctx, query)
+            games = await self._owned_games(sid)
+            games_page = await asyncio.to_thread(SteamGames, [games], sid)
+            await LayoutPager(games_page, ctx=ctx).start()
+
+    @steam.command(
+        name="shared", extras={"usage": "<@user or Steam profile> [more players...]"}
+    )
+    @app_commands.describe(
+        players="Up to five mentions or Steam profiles, separated by spaces. Includes you."
+    )
+    async def steam_shared(self, ctx: Context, *, players: str) -> None:
+        """Find games shared by you and up to five other Steam users."""
+        targets = players.replace(",", " ").split()
+        if not 1 <= len(targets) <= 5:
+            raise commands.BadArgument(
+                "Provide one to five mentions or Steam profiles separated by spaces."
+            )
+        async with ctx.typing():
+            ids = await asyncio.gather(
+                *(
+                    SteamConverter().convert(ctx, cast(str, value))
+                    for value in [ctx.author, *targets]
+                )
+            )
+            unique = list(dict.fromkeys(ids))
+            if len(unique) < 2:
+                raise commands.BadArgument("Choose at least one other Steam account.")
+            libraries = await asyncio.gather(
+                *(self._owned_games(sid) for sid in unique)
+            )
+            games_page = await asyncio.to_thread(SteamGames, libraries)
+            await LayoutPager(games_page, ctx=ctx).start()
+
+    @commands.hybrid_command(name="backlog")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    @app_commands.describe(
+        query="Steam profile URL, SteamID, vanity name or @user. Defaults to you."
+    )
+    async def backlog(
+        self, ctx: Context, *, query: str = commands.param(default=commands.Author)
+    ) -> None:
+        """Pick a random game with zero recorded playtime from a Steam library."""
+        async with ctx.typing():
+            sid = await SteamConverter().convert(ctx, query)
+            games = await self._owned_games(sid)
+            unplayed = [app for app, (_, minutes) in games.items() if minutes == 0]
+            if not unplayed:
+                raise commands.BadArgument(
+                    "No games with zero recorded playtime found. Check Steam’s playtime privacy setting."
+                )
+            app = random.choice(unplayed)
+            url = f"https://store.steampowered.com/app/{app}/"
+            await Results(
+                f"[{result_label(games[app][0])}]({url})",
+                [],
+                links=(
+                    (
+                        "Open in Steam",
+                        steam_emoji,
+                        f"https://steamcommunity.com/app/{app}",
+                    ),
+                ),
+                image=f"https://cdn.cloudflare.steamstatic.com/steam/apps/{app}/header.jpg",
+                footer=f"Random pick · {len(unplayed):,} {plural(len(unplayed), False):game} with 0 recorded minutes",
+            ).send(ctx)
 
     async def _steam_json(self, url: str) -> dict | None:
         """Fetch one of Steam's fixed public JSON endpoints safely."""

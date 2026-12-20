@@ -7,6 +7,7 @@ import math
 import os
 import random
 import re
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -15,14 +16,20 @@ from urllib.parse import urljoin, urlparse
 
 import aiohttp
 import discord
+from bs4 import BeautifulSoup
+from cachetools import TTLCache
 from discord import app_commands
 from discord.ext import commands
 from PIL import Image
 from playwright.async_api import async_playwright
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from core import Cog
 from utils import to_thread
 from utils.converters import LetterboxdConverter
+from utils.discovery import label as result_label
+from utils.discovery import lookup
 from utils.paginator import LayoutPager
 from utils.paths import FILES_ROOT
 from utils.regexes import LBD_URL_RE
@@ -38,9 +45,35 @@ MAX_IMAGE_DIMENSION = 8_192
 LBD_LOGO = "https://a.ltrbxd.com/logos/letterboxd-decal-dots-pos-rgb-500px.png"
 COOKIE_FILE = FILES_ROOT / "cookies" / "letterboxd-cookies.txt"
 _POSTER_HOSTS = {"a.ltrbxd.com", "s.ltrbxd.com"}
+_BROWSERS = asyncio.Semaphore(2)
+_PROFILE_TASKS: dict[str, asyncio.Task[Any]] = {}
+_POSTER_LOCKS = [asyncio.Lock() for _ in range(4)]
+_POSTER_ROWS = TTLCache[tuple[str, ...], bytes](
+    maxsize=16 * 1024 * 1024, getsizeof=len, ttl=600
+)
+_PUBLIC_PROFILES = TTLCache[
+    str, tuple[list[str], list[str], str | None, dict[str, str], str | None, str]
+](maxsize=100, ttl=120)
 _PROFILE_READER = "https://r.jina.ai/https://letterboxd.com/"
 FILMS_PAGE_SIZE = 50
 FILMS_CACHE_SECONDS = 24 * 60 * 60
+
+
+def _poster_url(value: str) -> str | None:
+    url = html.unescape(value).strip()
+    if url.startswith("//"):
+        url = f"https:{url}"
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    if (
+        parsed.scheme not in {"https", "http"}
+        or parsed.netloc.lower() not in _POSTER_HOSTS
+        or "empty-poster" in parsed.path
+    ):
+        return None
+    return parsed._replace(scheme="https").geturl()
 
 
 def _films_diary_suffix(page_number: int) -> str:
@@ -271,9 +304,95 @@ async def _read_remote_image(response: aiohttp.ClientResponse) -> bytes | None:
     return b"".join(chunks)
 
 
+def _watchlist_page(html: str) -> tuple[int, list[str]]:
+    dom = BeautifulSoup(html, "html.parser")
+    heading = dom.select_one(".section-heading")
+    match = (
+        re.search(
+            r"([\d,]+)\s+(?:titles?|films?)", heading.get_text(" ", strip=True), re.I
+        )
+        if heading
+        else None
+    )
+    rows = []
+    for poster in dom.select(
+        "li.griditem [data-item-link], li.poster-container [data-film-slug]"
+    ):
+        path = str(
+            poster.get("data-item-link") or f"/film/{poster.get('data-film-slug')}/"
+        )
+        if not re.fullmatch(r"/film/[\w-]+/?", path):
+            continue
+        image = poster.select_one("img")
+        title = (
+            poster.get("data-item-full-display-name")
+            or poster.get("data-item-name")
+            or (image and image.get("alt"))
+        )
+        if title:
+            rows.append(f"[{result_label(title,95)}](https://letterboxd.com{path})")
+    total = int(match[1].replace(",", "")) if match else len(rows)
+    return total, rows
+
+
+class WatchlistPages:
+    """Load one Letterboxd grid only when entering its part of the list."""
+
+    def __init__(self, ctx: Context, username: str):
+        self.ctx = ctx
+        self.username = username
+        self.url = f"https://letterboxd.com/{username}/watchlist/"
+        self.total = 0
+        self.grid_size = 28
+        self.pages: dict[int, list[str]] = {}
+        self.page_size = 7
+
+    async def prepare_page(self, page_number: int) -> bool:
+        first = page_number * self.page_size
+        grid, offset = divmod(first, self.grid_size)
+        if grid not in self.pages:
+            url = self.url + (f"page/{grid+1}/" if grid else "")
+            body = await lookup(self.ctx.session, "Letterboxd", url, html=True)
+            total, rows = await asyncio.to_thread(_watchlist_page, body)
+            if not rows:
+                return False
+            if not grid:
+                self.total = max(total, len(rows))
+                self.grid_size = len(rows)
+                self.page_size = (
+                    next(n for n in (7, 8, 6, 5, 4, 3, 2, 1) if self.grid_size % n == 0)
+                    if self.total > len(rows)
+                    else 7
+                )
+            self.pages[grid] = rows
+        return offset < len(self.pages[grid])
+
+    def get_max_pages(self) -> int:
+        return math.ceil(self.total / self.page_size)
+
+    def format_page(self, page_number: int) -> list[discord.ui.Item[Any]]:
+        first = page_number * self.page_size
+        grid, offset = divmod(first, self.grid_size)
+        rows = self.pages[grid][offset : offset + self.page_size]
+        return [
+            discord.ui.TextDisplay(
+                f"## [{result_label(self.username)}’s watchlist]({self.url})"
+            ),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(
+                "\n".join(f"{n:,}. {row}" for n, row in enumerate(rows, first + 1))
+            ),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(
+                f"-# Page {page_number+1:,}/{self.get_max_pages():,} · {self.total:,} titles · Letterboxd"
+            ),
+        ]
+
+
 class Letterboxd(Cog):
     emoji = discord.PartialEmoji(name="\U0001f3ac")
     BASE = "https://letterboxd.com"
+    _profile_retry_at = 0.0
     _letterboxd_films_cache: dict[str, _FilmsCache]
 
     def _films_caches(self) -> dict[str, _FilmsCache]:
@@ -292,6 +411,32 @@ class Letterboxd(Cog):
                 value = match.group(1)
         return await LetterboxdConverter().convert(ctx, cast(Any, value))
 
+    @commands.hybrid_command(name="watchlist")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    @app_commands.describe(
+        username="Letterboxd name, profile URL or @user. Defaults to your linked account."
+    )
+    @commands.cooldown(1, 5, commands.BucketType.user)
+    async def watchlist(
+        self, ctx: Context, username: str = commands.param(default=commands.Author)
+    ) -> None:
+        """Browse a user's public Letterboxd watchlist."""
+        async with ctx.typing():
+            if isinstance(username, str):
+                username = re.sub(r"/watchlist/?$", "", username.strip(), flags=re.I)
+            resolved = await self._resolve_letterboxd_username(ctx, username)
+            if not re.fullmatch(r"[\w-]{2,30}", resolved):
+                raise commands.BadArgument(
+                    "Provide a Letterboxd username or profile link."
+                )
+            pages = WatchlistPages(ctx, resolved)
+            if not await pages.prepare_page(0):
+                raise commands.BadArgument(
+                    "No public watchlist found. It may be empty or private."
+                )
+            await LayoutPager(pages, ctx=ctx).start()
+
     @commands.hybrid_group(
         name="films",
         aliases=("movies",),
@@ -302,6 +447,7 @@ class Letterboxd(Cog):
     @app_commands.describe(
         username="Letterboxd username, profile URL, or Discord user."
     )
+    @commands.cooldown(1, 5, commands.BucketType.user)
     async def films(
         self,
         ctx: Context,
@@ -403,14 +549,19 @@ class Letterboxd(Cog):
         ctx: Context,
         username: str,
         page_number: int,
-        *,
-        _url: str | None = None,
-        _allow_route_fallback: bool = True,
     ) -> tuple[int, list[_DiaryFilm]]:
-        """Read one diary page, falling back to the text mirror on a challenge."""
-        suffix = _films_diary_suffix(page_number)
-        url = _url or f"{self.BASE}/{username}{suffix}"
-        async with async_playwright() as pw:
+        url = f"{self.BASE}/{username}{_films_diary_suffix(page_number)}"
+        result = await self._scrape_diary_route(ctx, username, page_number, url)
+        # Release Chromium and its slot before trying the alternate route.
+        alternate = f"{self.BASE}/{username}/films/diary/page/{page_number}/"
+        if not result[1] and page_number > 1 and alternate != url:
+            return await self._scrape_diary_route(ctx, username, page_number, alternate)
+        return result
+
+    async def _scrape_diary_route(
+        self, ctx: Context, username: str, page_number: int, url: str
+    ) -> tuple[int, list[_DiaryFilm]]:
+        async with _BROWSERS, async_playwright() as pw:
             browser = None
             try:
                 browser = await pw.chromium.launch(
@@ -459,23 +610,6 @@ class Letterboxd(Cog):
                     reader_result = await self._scrape_diary_reader_routes(
                         ctx.session, username, page_number
                     )
-                    if (
-                        reader_result[1]
-                        or page_number <= 1
-                        or not _allow_route_fallback
-                    ):
-                        return reader_result
-                    alternate_url = (
-                        f"{self.BASE}/{username}/films/diary/page/{page_number}/"
-                    )
-                    if alternate_url != url:
-                        return await self._scrape_diary_page(
-                            ctx,
-                            username,
-                            page_number,
-                            _url=alternate_url,
-                            _allow_route_fallback=False,
-                        )
                     return reader_result
                 if await page.query_selector(".error-message"):
                     raise commands.BadArgument(
@@ -680,23 +814,6 @@ class Letterboxd(Cog):
                     len(entries),
                     max(pagination_pages, default=0),
                 )
-                if not entries and page_number > 1 and _allow_route_fallback:
-                    # Letterboxd has served both ``/diary/films/page/N/`` and
-                    # ``/films/diary/page/N/`` over time.  Try the alternate
-                    # public route before treating a page as the end of a
-                    # diary.  This is especially important for entry 51,
-                    # which must load the first row from diary page 2.
-                    alternate_url = (
-                        f"{self.BASE}/{username}/films/diary/page/{page_number}/"
-                    )
-                    if alternate_url != url:
-                        return await self._scrape_diary_page(
-                            ctx,
-                            username,
-                            page_number,
-                            _url=alternate_url,
-                            _allow_route_fallback=False,
-                        )
                 if not entries and page_number > 1:
                     # Some responses omit the row classes above or redirect
                     # the paginated route to a challenge page.  Jina exposes a
@@ -939,7 +1056,7 @@ class Letterboxd(Cog):
             "www.letterboxd.com",
         }:
             return None
-        async with async_playwright() as pw:
+        async with _BROWSERS, async_playwright() as pw:
             browser = None
             try:
                 browser = await pw.chromium.launch(
@@ -975,6 +1092,7 @@ class Letterboxd(Cog):
     @app_commands.describe(
         username="Letterboxd username, profile URL, or Discord user."
     )
+    @commands.cooldown(1, 5, commands.BucketType.user)
     async def letterboxd(
         self,
         ctx: Context,
@@ -997,21 +1115,8 @@ class Letterboxd(Cog):
             if not data:
                 return
             fav_urls, recent_urls, av, stats, dn, bio = data
-            embed = self._make_embed(ctx, dn or username, av, url, stats, bio)
-            fav_file = None
-            if fav_urls:
-                fav_imgs = await self._download_posters(ctx.session, fav_urls)
-                if fav_imgs:
-                    fav_buf = await self._stitch_row(fav_imgs)
-                    fav_file = discord.File(fav_buf, filename="favs.png")
-                    embed.set_image(url="attachment://favs.png")
-            view = ToggleView(
-                self, ctx, username, url, dn, av, stats, bio, fav_file, recent_urls
-            )
-            send_kwargs: dict[str, Any] = {"embed": embed, "view": view}
-            if fav_file is not None:
-                send_kwargs["file"] = fav_file
-            view.message = await ctx.send(**send_kwargs)
+            view = ToggleView(self, ctx, username, url, dn, av, stats, bio, fav_urls, recent_urls)
+            await view.send()
 
     @commands.hybrid_command(name="movie")
     @app_commands.allowed_installs(guilds=True, users=True)
@@ -1194,99 +1299,182 @@ class Letterboxd(Cog):
         return view
 
     async def _scrape_profile(self, username, url, session):
-        async with async_playwright() as pw:
-            browser = None
-            try:
-                browser = await pw.chromium.launch(headless=True)
-                context = await browser.new_context()
-                if os.path.isfile(COOKIE_FILE):
-                    await self._load_cookies(context, COOKIE_FILE)
-                page = await context.new_page()
-                try:
-                    await page.goto(url, wait_until="domcontentloaded", timeout=20000)
-                    await page.wait_for_selector("section#favourites", timeout=15000)
-                    try:
-                        await page.wait_for_function(
-                            """() => Array.from(
-                                document.querySelectorAll('section#favourites li.griditem img')
-                            ).every(img => !img.src.includes('empty-poster'))""",
-                            timeout=15000,
-                        )
-                    except Exception:
-                        pass
-                except Exception as error:
-                    # Letterboxd currently protects the profile home route
-                    # with a Cloudflare challenge. Public child pages such as
-                    # /films/ remain available, so use those pages for a
-                    # read-only fallback instead of failing the command.
-                    self.bot.logger.info(
-                        "Letterboxd profile home unavailable for %s; using public child pages: %s",
-                        username,
-                        error,
-                    )
-                    return await self._scrape_profile_fallback(page, username, session)
-                if await page.query_selector(".error-message"):
-                    raise commands.BadArgument(
-                        f"No Letterboxd user found for **{username}**."
-                    )
-                fav = await self._scrape_posters(page, "section#favourites")
-                recent = await self._scrape_posters(page, "section#recent-activity")
-                av = await self._scrape_avatar(page)
-                stats = await self._scrape_stats(page)
-                dn = await self._scrape_display_name(page)
-                bio = await self._scrape_bio(page)
-                return fav, recent, av, stats, dn, bio
-            except commands.BadArgument:
-                raise
-            except Exception as error:
-                self.bot.logger.exception("Letterboxd scrape failed for %s", username)
+        key = username.casefold()
+        if cached := _PUBLIC_PROFILES.get(key):
+            return cached
+        task = _PROFILE_TASKS.get(key)
+        if task is None:
+            if len(_PROFILE_TASKS) >= 12:
+                raise commands.BadArgument("Letterboxd is busy. Please try again shortly.")
+            task = asyncio.create_task(self._load_profile(username, url, session))
+            _PROFILE_TASKS[key] = task
+            task.add_done_callback(lambda _: _PROFILE_TASKS.pop(key, None))
+        return await asyncio.shield(task)
+
+    async def _load_profile(self, username, url, session):
+        key = username.casefold()
+        profile = None
+        if time.monotonic() >= self._profile_retry_at:
+            profile = await self._browser_profile(url, username)
+
+        # RSS can supply artwork and the member's name, but it doesn't list
+        # favourites or profile counts. Never treat it as a complete profile.
+        feed_name, feed = None, {}
+        if not profile or "films" not in profile[3]:
+            reader, (feed_name, feed) = await asyncio.gather(
+                self._scrape_reader_profile(session, username),
+                self._scrape_rss_posters(session, username),
+            )
+            profile = reader or profile
+        elif not profile[1] or any(
+            src.startswith("/") for src in profile[0] + profile[1]
+        ):
+            feed_name, feed = await self._scrape_rss_posters(session, username)
+
+        if not hasattr(self, "_last_profiles"):
+            self._last_profiles = TTLCache[
+                str,
+                tuple[
+                    list[str], list[str], str | None, dict[str, str], str | None, str
+                ],
+            ](maxsize=100, ttl=1800)
+        if not profile:
+            previous = self._last_profiles.get(key)
+            if previous and feed_name and previous[4] == feed_name:
+                fav, activity, avatar, stats, name, bio = previous
+                return (
+                    fav,
+                    list(feed.values())[:4] or activity,
+                    avatar,
+                    {**stats, "cached": "yes"},
+                    name,
+                    bio,
+                )
+
+            films = await self._browser_profile(f"{url}films/", username, films=True)
+            if films:
+                _, activity, avatar, stats, name, _ = films
+                bio = await self._scrape_profile_bio(session, username)
+                profile = (
+                    [],
+                    list(feed.values())[:4] or activity,
+                    avatar,
+                    stats,
+                    name,
+                    bio,
+                )
+            elif feed:
+                return [], list(feed.values())[:4], None, {}, feed_name or username, ""
+            else:
                 raise commands.BadArgument(
                     f"Could not load profile for **{username}**."
-                ) from error
-            finally:
-                if browser is not None:
-                    await browser.close()
+                )
 
-    async def _scrape_profile_fallback(self, page, username, session):
-        """Read profile data from Letterboxd pages that bypass the home challenge."""
-        reader_profile = await self._scrape_reader_profile(session, username)
-        if reader_profile is not None:
-            fav_urls, reader_recent, avatar, stats, display_name, bio = reader_profile
-            recent = await self._scrape_rss_posters(session, username)
-            if not recent:
-                recent = reader_recent
-            if "followers" not in stats or "following" not in stats:
-                stats.update(await self._scrape_network_stats(session, username))
-            return fav_urls[:4], recent[:4], avatar, stats, display_name, bio
+        fav, activity, avatar, stats, name, bio = profile
+        if "followers" not in stats or "following" not in stats:
+            stats.update(await self._scrape_network_stats(session, username))
 
-        films_url = f"{self.BASE}/{username}/films/"
+        async def resolve(src: str) -> str | None:
+            # LazyPoster sometimes contains only an empty image. Use the exact
+            # linked film, not a title search or a guessed CDN filename.
+            if not src.startswith("/"):
+                return src
+            if src in feed:
+                return feed[src]
+            if not re.fullmatch(r"/film/[\w-]+/", src):
+                return None
+            try:
+                async with session.get(
+                    self.BASE + src,
+                    timeout=aiohttp.ClientTimeout(total=4),
+                    allow_redirects=False,
+                ) as response:
+                    if response.status != 200:
+                        return None
+                    body = await response.text()
+            except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeError):
+                return None
+            for script in re.findall(
+                r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+                body,
+                re.I | re.S,
+            ):
+                match = re.search(r'"image"\s*:\s*"([^"]+)"', script)
+                if match and (poster := _poster_url(match[1])):
+                    return poster
+            return None
+
+        activity = activity or list(feed.values())[:4]
+        sources = list(dict.fromkeys(fav + activity))
+        resolved = dict(
+            zip(sources, await asyncio.gather(*(resolve(s) for s in sources)))
+        )
+        favourites = [poster for s in fav if (poster := resolved[s])]
+        recent = [poster for s in activity if (poster := resolved[s])]
+        result = favourites, recent, avatar, stats, name or feed_name or username, bio
+        complete = {"films", "this year", "followers", "following"}.issubset(stats)
+        if complete and len(favourites) == len(fav) and len(recent) == len(activity):
+            _PUBLIC_PROFILES[key] = result
+            self._last_profiles[key] = result
+        return result
+
+    async def _browser_profile(self, url, username, *, films=False):
         try:
-            await page.goto(films_url, wait_until="domcontentloaded", timeout=20000)
-            await page.wait_for_selector("div.poster-grid", timeout=15000)
-        except Exception as error:
-            self.bot.logger.debug(
-                "Letterboxd fallback navigation failed for %s: %s", username, error
-            )
-            raise commands.BadArgument(
-                f"Could not load profile for **{username}**."
-            ) from error
-        if await page.query_selector(".error-message"):
-            raise commands.BadArgument(f"No Letterboxd user found for **{username}**.")
-
-        avatar = await self._scrape_avatar(page)
-        display_name = await self._scrape_display_name(page)
-        stats = await self._scrape_stats(page)
-        fallback_recent = await self._scrape_posters(page, "div.poster-grid")
-        # Letterboxd's four profile favourites are only exposed on the profile
-        # home page (or through its official API). The films page is a watched
-        # list, so liked or recent posters must not be presented as favourites.
-        favourites: list[str] = []
-        recent = await self._scrape_rss_posters(session, username)
-        if not recent:
-            recent = fallback_recent
-        stats.update(await self._scrape_network_stats(session, username))
-        bio = await self._scrape_profile_bio(session, username)
-        return favourites, recent[:4], avatar, stats, display_name, bio
+            async with _BROWSERS, async_playwright() as pw:
+                browser = await pw.chromium.launch(headless=True)
+                try:
+                    context = await browser.new_context()
+                    if os.path.isfile(COOKIE_FILE):
+                        await self._load_cookies(context, COOKIE_FILE)
+                    page = await context.new_page()
+                    response = await page.goto(
+                        url, wait_until="domcontentloaded", timeout=10000
+                    )
+                    if response and response.status == 404:
+                        raise commands.BadArgument(f"No Letterboxd user found for **{username}**.")
+                    if (response and response.status >= 400) or self._letterboxd_challenge(
+                        "", await page.title()
+                    ):
+                        if not films:
+                            self._profile_retry_at = time.monotonic() + 300
+                        return None
+                    if await page.query_selector(".error-message"):
+                        raise commands.BadArgument(f"No Letterboxd user found for **{username}**.")
+                    selector = "div.poster-grid" if films else "#favourites, #recent-activity"
+                    if not await page.query_selector(selector):
+                        return None
+                    try:
+                        await page.wait_for_function(
+                            """selector => {
+                                const items = Array.from(document.querySelectorAll(selector))
+                                    .flatMap(el => Array.from(el.querySelectorAll('li.griditem')).slice(0, 4));
+                                return items.length > 0 && items.every(el => {
+                                    const img = el.querySelector('img');
+                                    const url = img?.currentSrc || img?.src || '';
+                                    return url && !url.includes('empty-poster');
+                                });
+                            }""",
+                            arg=selector,
+                            timeout=2500,
+                        )
+                    except PlaywrightTimeout:
+                        pass
+                    fav = [] if films else await self._scrape_posters(page, "#favourites")
+                    recent = await self._scrape_posters(
+                        page, "div.poster-grid" if films else "#recent-activity"
+                    )
+                    if not fav and not recent:
+                        return None
+                    return (
+                        fav, recent, await self._scrape_avatar(page),
+                        await self._scrape_stats(page), await self._scrape_display_name(page),
+                        await self._scrape_bio(page),
+                    )
+                finally:
+                    await browser.close()
+        except (PlaywrightError, OSError) as exc:
+            self.bot.logger.debug("Letterboxd navigation unavailable: %s", type(exc).__name__)
+            return None
 
     async def _scrape_reader_profile(self, session, username):
         """Read public profile data through the read-only Jina page reader.
@@ -1296,77 +1484,62 @@ class Letterboxd(Cog):
         as a fallback and returns the rendered public profile, including the
         four favourites that are not present on the films page.
         """
-        try:
-            async with session.get(
-                f"{_PROFILE_READER}{username}/",
-                headers={"User-Agent": "Fishie Letterboxd lookup"},
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as response:
-                if response.status != 200:
-                    return None
-                body = await response.text()
-        except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeError):
-            return None
+        # Markdown can omit the profile header or mislabel a lazy image with
+        # another film's alt text. The rendered HTML retains the film links.
+        for reader in (_PROFILE_READER, _PROFILE_READER.replace("/https:", "/http:")):
+            try:
+                async with session.get(
+                    f"{reader}{username}/",
+                    headers={
+                        "User-Agent": "Fishie Letterboxd lookup",
+                        "X-Return-Format": "html",
+                    },
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as response:
+                    if response.status == 429:
+                        return None
+                    if response.status != 200:
+                        continue
+                    body = await response.text()
+            except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeError):
+                continue
 
-        if "## Favorite films" not in body or "Just a moment" in body:
-            return None
-
-        def _section(start_marker, end_marker):
-            start = body.find(start_marker)
-            if start < 0:
-                return ""
-            start += len(start_marker)
-            end = body.find(end_marker, start) if end_marker else -1
-            return body[start:] if end < 0 else body[start:end]
-
-        def _posters(section):
-            urls = []
-            for match in re.finditer(
-                r"!\[[^]]*?Poster[^]]*\]\((https?://[^)]+)\)",
-                section,
-                re.IGNORECASE,
+            if self._letterboxd_challenge(body[:300], ""):
+                continue
+            dom = await asyncio.to_thread(BeautifulSoup, body, "html.parser")
+            owner = dom.select_one("body[data-owner]")
+            if (
+                not owner
+                or str(owner.get("data-owner")).casefold() != username.casefold()
             ):
-                candidate = html.unescape(match.group(1)).strip()
-                parsed = urlparse(candidate)
-                if parsed.hostname in _POSTER_HOSTS and candidate not in urls:
-                    urls.append(candidate)
-                if len(urls) >= 4:
-                    break
-            return urls
-
-        stats = {}
-        stat_matches = list(re.finditer(r"^#### \[([^]]+)\]\(", body, re.MULTILINE))
-        for match in stat_matches:
-            value = match.group(1)
-            number = re.match(r"([\d,]+)\s+(.+)", value)
-            if not number:
                 continue
-            label = number.group(2).strip().casefold()
-            if label in {"films", "this year", "lists", "following", "followers"}:
-                stats[label] = number.group(1)
-
-        avatar_match = re.search(r"!\[[^]]*\]\((https?://[^)]+)\)", body, re.IGNORECASE)
-        avatar = avatar_match.group(1) if avatar_match else None
-        name_match = re.search(r"^Title:\s*(.+?)[’']s profile\s*$", body, re.MULTILINE)
-        display_name = name_match.group(1).strip() if name_match else None
-
-        stats_end = 0
-        if stat_matches:
-            line_end = body.find("\n", stat_matches[-1].end())
-            stats_end = len(body) if line_end < 0 else line_end + 1
-        bio_section = body[stats_end : body.find("*   [Profile]", stats_end)]
-        bio_lines = []
-        for line in bio_section.splitlines():
-            line = line.strip()
-            if not line or line.startswith("["):
+            stats = {}
+            for stat in dom.select(".profile-stats .statistic"):
+                label = stat.select_one(".definition")
+                value = stat.select_one(".value")
+                if label and value:
+                    stats[label.get_text(strip=True).casefold()] = value.get_text(
+                        strip=True
+                    )
+            if "films" not in stats:
                 continue
-            if line.startswith("!"):
-                continue
-            bio_lines.append(line)
-        bio = "\n".join(bio_lines).strip()
-        favourites = _posters(_section("## Favorite films", "## [Recent activity]"))
-        recent = _posters(_section("## [Recent activity]", "## [Recent reviews]"))
-        return favourites, recent, avatar, stats, display_name, bio
+            avatar = dom.select_one(".profile-avatar img[src]")
+            name = dom.select_one(".person-display-name .label")
+            bio = dom.select_one(".js-bio-content, .profile-bio")
+            fav = await self._scrape_posters(dom, "#favourites")
+            recent = await self._scrape_posters(dom, "#recent-activity")
+            if not hasattr(self, "_profile_reviews"):
+                self._profile_reviews = TTLCache(maxsize=100, ttl=600)
+            self._profile_reviews[username.casefold()] = await self._scrape_reviews(dom)
+            return (
+                fav,
+                recent,
+                _poster_url(str(avatar["src"])) if avatar else None,
+                stats,
+                name.get_text(strip=True) if name else None,
+                bio.get_text(" ", strip=True) if bio else "",
+            )
+        return None
 
     async def _scrape_rss_posters(self, session, username):
         """Read recent poster URLs from Letterboxd's public RSS feed."""
@@ -1374,43 +1547,38 @@ class Letterboxd(Cog):
             async with session.get(
                 f"{self.BASE}/{username}/rss/",
                 headers={"User-Agent": "Fishie Letterboxd lookup"},
-                timeout=aiohttp.ClientTimeout(total=15),
+                timeout=aiohttp.ClientTimeout(total=5),
             ) as response:
                 if response.status != 200:
-                    return []
+                    return None, {}
                 body = await response.text()
-        except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeError):
-            return []
-
-        try:
             root = ET.fromstring(body)
-        except ET.ParseError:
-            return []
+        except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeError, ET.ParseError):
+            return None, {}
 
-        urls: list[str] = []
-        for item in root.findall(".//item"):
-            description = item.findtext("description") or ""
+        name = (
+            (root.findtext("channel/title") or "").removeprefix("Letterboxd - ").strip()
+        )
+        posters: dict[str, str] = {}
+        for item in root.findall("channel/item"):
+            path = urlparse(item.findtext("link") or "").path
+            film = re.fullmatch(r"/[^/]+(/film/[\w-]+/)(?:\d+/)?", path)
+            if not film:
+                continue
             match = re.search(
                 r"<img[^>]+src=[\"']([^\"']+)",
-                html.unescape(description),
+                html.unescape(item.findtext("description") or ""),
                 re.IGNORECASE,
             )
-            if not match:
-                continue
-            candidate = html.unescape(match.group(1)).strip()
-            parsed = urlparse(candidate)
-            if (
-                parsed.scheme in {"http", "https"}
-                and parsed.hostname in _POSTER_HOSTS
-                and candidate not in urls
-            ):
-                urls.append(candidate)
-            if len(urls) >= 4:
-                break
-        return urls
+            if match and (poster := _poster_url(match[1])):
+                posters.setdefault(film[1], poster)
+        return name or None, posters
 
     async def _scrape_reviews_profile(self, username, url):
-        async with async_playwright() as pw:
+        cached = getattr(self, "_profile_reviews", {}).get(username.casefold())
+        if cached is not None:
+            return cached
+        async with _BROWSERS, async_playwright() as pw:
             browser = None
             try:
                 browser = await pw.chromium.launch(headless=True)
@@ -1421,11 +1589,17 @@ class Letterboxd(Cog):
                 # The profile home route is currently challenged by
                 # Letterboxd's edge protection. The reviews child page is
                 # public and contains the same review sections.
-                await page.goto(
+                response = await page.goto(
                     f"{self.BASE}/{username}/reviews/",
                     wait_until="domcontentloaded",
                     timeout=20000,
                 )
+                if (response and response.status >= 400) or self._letterboxd_challenge(
+                    "", await page.title()
+                ):
+                    raise commands.BadArgument(
+                        "Letterboxd reviews are temporarily unavailable. Try again shortly."
+                    )
                 await page.wait_for_selector("body", timeout=15000)
                 if await page.query_selector(".error-message"):
                     raise commands.BadArgument(
@@ -1445,14 +1619,35 @@ class Letterboxd(Cog):
                 if browser is not None:
                     await browser.close()
 
-    async def _scrape_posters(self, page, selector):
-        section = await page.query_selector(selector)
-        if not section:
-            return []
-        urls = []
-        for li in (await section.query_selector_all("li.griditem"))[:4]:
-            urls.append(await self._scrape_poster_item(li))
-        return urls
+    @staticmethod
+    async def _scrape_posters(page, selector) -> list[str]:
+        if not isinstance(page, BeautifulSoup):
+            markup = await page.eval_on_selector_all(
+                selector, "els => els.map(el => el.outerHTML).join('')"
+            )
+            page = await asyncio.to_thread(BeautifulSoup, markup, "html.parser")
+        sources = []
+        for item in page.select(f"{selector} li.griditem")[:4]:
+            image = item.select_one("img")
+            if image:
+                candidates = [
+                    src.strip().split(" ")[0]
+                    for src in reversed(str(image.get("srcset", "")).split(","))
+                ]
+                candidates.extend(
+                    [str(image.get("src", "")), str(image.get("data-src", ""))]
+                )
+                poster = next(
+                    (url for src in candidates if (url := _poster_url(src))), None
+                )
+                if poster:
+                    sources.append(poster)
+                    continue
+            # Keep the slot in order even when the image hasn't lazy-loaded.
+            film = item.select_one("[data-item-link]")
+            if film and re.fullmatch(r"/film/[\w-]+/", str(film["data-item-link"])):
+                sources.append(str(film["data-item-link"]))
+        return sources
 
     async def _scrape_network_stats(self, session, username):
         """Read public follower/following counts from Letterboxd network pages."""
@@ -1463,7 +1658,7 @@ class Letterboxd(Cog):
                     async with session.get(
                         f"{host}/{username}/{kind}/",
                         headers={"User-Agent": "Fishie Letterboxd lookup"},
-                        timeout=aiohttp.ClientTimeout(total=15),
+                        timeout=aiohttp.ClientTimeout(total=3),
                     ) as response:
                         if response.status != 200:
                             continue
@@ -1512,7 +1707,7 @@ class Letterboxd(Cog):
                 async with session.get(
                     f"{host}/{username}/",
                     headers={"User-Agent": "Fishie Letterboxd lookup"},
-                    timeout=aiohttp.ClientTimeout(total=15),
+                    timeout=aiohttp.ClientTimeout(total=3),
                 ) as response:
                     if response.status != 200:
                         continue
@@ -1532,36 +1727,6 @@ class Letterboxd(Cog):
                 value = html.unescape(value).strip()
                 if value:
                     return value
-        return ""
-
-    async def _scrape_poster_item(self, item):
-        img = await item.query_selector("img")
-        if img:
-            ss = await img.get_attribute("srcset")
-            if ss:
-                candidate = ss.split(",")[-1].strip().split()[0]
-                if candidate:
-                    return candidate
-            source = await img.get_attribute("src") or ""
-            if source and "empty-poster" not in source:
-                return source
-        component = await item.query_selector("div.react-component")
-        if component:
-            identifier = await component.get_attribute("data-postered-identifier")
-            slug_value = await component.get_attribute("data-item-slug")
-            film_id = None
-            slug = str(slug_value) if slug_value else None
-            if identifier:
-                match = re.search(r'"uid":"film:(\d+)"', str(identifier))
-                if match:
-                    film_id = match.group(1)
-            if film_id and slug:
-                slug = re.sub(r"-\d{4}$", "-", slug)
-                path = "/".join(film_id)
-                return (
-                    "https://a.ltrbxd.com/resized/film-poster/"
-                    f"{path}/{film_id}-{slug}-0-300-0-450-crop.jpg"
-                )
         return ""
 
     async def _scrape_avatar(self, page):
@@ -1650,67 +1815,41 @@ class Letterboxd(Cog):
         return r
 
     async def _scrape_reviews(self, page):
-        recent = []
-        popular = []
-        for sec in await page.query_selector_all("section"):
-            h2 = await sec.query_selector("h2")
-            if not h2:
+        if not isinstance(page, BeautifulSoup):
+            page = await asyncio.to_thread(
+                BeautifulSoup, await page.content(), "html.parser"
+            )
+        recent, popular = [], []
+        for section in page.select("section.section"):
+            heading = section.select_one("h2")
+            if not heading:
                 continue
-            try:
-                t = ((await h2.inner_text()) or "").lower()
-            except Exception:
-                continue
-            if "recent review" in t:
+            label = heading.get_text(strip=True).casefold()
+            if "recent review" in label:
                 target = recent
-            elif "popular review" in t:
+            elif "popular review" in label:
                 target = popular
             else:
                 continue
-            for art in await sec.query_selector_all("article"):
-                try:
-                    title = ""
-                    fu = ""
-                    for sel in ("h2 a", ".primaryname a", "a[href*='/film/']"):
-                        el = await art.query_selector(sel)
-                        if el:
-                            try:
-                                title = (await el.inner_text()).strip()
-                            except Exception:
-                                pass
-                            h = await el.get_attribute("href")
-                            if h:
-                                fu = (
-                                    f"https://letterboxd.com{h}"
-                                    if h.startswith("/")
-                                    else h
-                                )
-                            break
-                    rating = ""
-                    svg = await art.query_selector("svg[aria-label]")
-                    if svg:
-                        rating = (await svg.get_attribute("aria-label") or "").strip()
-                    txt = ""
-                    for be in await art.query_selector_all(
-                        ".body-text p, .js-review-body p"
-                    ):
-                        try:
-                            t2 = (await be.inner_text()).strip()
-                            if t2:
-                                txt = t2
-                                break
-                        except Exception:
-                            pass
-                    ds = ""
-                    te = await art.query_selector("time")
-                    if te:
-                        try:
-                            ds = (await te.inner_text()).strip()
-                        except Exception:
-                            pass
-                    if title:
-                        target.append(_RE(title, fu, rating, txt, ds))
-                except Exception:
-                    pass
+            for article in section.select("article")[:2]:
+                link = article.select_one(".primaryname a[href], h2 a[href]")
+                if not link:
+                    continue
+                path = str(link["href"])
+                if not re.fullmatch(r"/(?:[\w-]+/)?film/[\w-]+/(?:\d+/)?", path):
+                    continue
+                rating = article.select_one(".inline-rating svg[aria-label]")
+                text = article.select_one(".js-review-body p, .body-text p")
+                date = article.select_one("time")
+                target.append(
+                    _RE(
+                        link.get_text(strip=True),
+                        self.BASE + path,
+                        str(rating["aria-label"]) if rating else "",
+                        text.get_text(" ", strip=True) if text else "",
+                        date.get_text(strip=True) if date else "",
+                    )
+                )
         return recent, popular
 
     @staticmethod
@@ -1783,14 +1922,34 @@ class Letterboxd(Cog):
             image.load()
             return image
 
+    async def _poster_row(self, session, urls: list[str]) -> bytes | None:
+        key = tuple(urls[:4])
+        if not key:
+            return None
+        async with _POSTER_LOCKS[hash(key) % len(_POSTER_LOCKS)]:
+            if row := _POSTER_ROWS.get(key):
+                return row
+            images = await self._download_posters(session, key)
+            if len(images) != len(key):
+                self.bot.logger.debug("Loaded %d of %d Letterboxd posters", len(images), len(key))
+            if not images:
+                return None
+            row = (await self._stitch_row(images)).getvalue()
+            if len(images) == len(key):
+                _POSTER_ROWS[key] = row
+            return row
+
     @staticmethod
     async def _download_posters(session, urls):
         async def _download(url):
+            if not (url := _poster_url(url)):
+                return None
             try:
                 async with session.get(
                     url,
                     headers={"Referer": "https://letterboxd.com/"},
-                    timeout=aiohttp.ClientTimeout(total=20),
+                    timeout=aiohttp.ClientTimeout(total=5),
+                    allow_redirects=False,
                 ) as resp:
                     if resp.status == 200:
                         d = await _read_remote_image(resp)
@@ -1818,7 +1977,7 @@ class Letterboxd(Cog):
         tw = 0
         for img in images:
             r = h / img.height
-            w = int(img.width * r)
+            w = max(1, min(h * 2, int(img.width * r)))
             resized.append(img.resize((w, h), Image.Resampling.LANCZOS))
             tw += w
         c = Image.new("RGB", (tw, h), (255, 255, 255))
@@ -1827,7 +1986,7 @@ class Letterboxd(Cog):
             c.paste(img, (x, 0))
             x += img.width
         b = BytesIO()
-        c.save(b, format="PNG")
+        c.save(b, format="PNG", compress_level=2)
         b.seek(0)
         return b
 
@@ -1940,62 +2099,70 @@ class ToggleView(discord.ui.View):
     message: discord.Message
 
     def __init__(
-        self, cog, ctx, username, url, dn, av, stats, bio, fav_file, recent_urls
+        self, cog, ctx, username, url, dn, av, stats, bio, fav_urls, recent_urls
     ):
         super().__init__(timeout=600)
         self.cog = cog
         self.ctx = ctx
         self.username = username
         self.url = url
-        self.dn = dn
+        self.dn = dn or username
         self.av = av
         self.stats = stats
         self.bio = bio
-        self.recent_urls = recent_urls
-        self._files = {}
-        if fav_file is not None:
-            self._files["favs"] = fav_file
-        name = dn or username
-        base = self._base_embed(name)
-        self._fav_embed = base.copy()
-        if fav_file is not None:
-            self._fav_embed.set_image(url="attachment://favs.png")
-        self._recent_embed = None
+        self._urls = {"favs": fav_urls, "recent": recent_urls}
+        self._rows: dict[str, bytes] = {}
         self._reviews_embed = None
-        self._update_buttons("favs")
+        self._review_lock = asyncio.Lock()
 
-    def _base_embed(self, name):
-        return Letterboxd._make_embed(
-            self.ctx, name, self.av, self.url, self.stats, self.bio
-        )
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self.ctx.author.id:
+            return True
+        await interaction.response.send_message("Run your own Letterboxd lookup to use these buttons.", ephemeral=True)
+        return False
 
     def _update_buttons(self, active):
-        self.favs_btn.disabled = "favs" not in self._files or active == "favs"
-        self.recent_btn.disabled = active == "recent"
+        self.favs_btn.disabled = not self._urls["favs"] or active == "favs"
+        self.recent_btn.disabled = not self._urls["recent"] or active == "recent"
         self.reviews_btn.disabled = active == "reviews"
 
-    async def _load_recent(self, interaction):
-        if self._recent_embed:
-            return True
-        if not self.recent_urls:
-            await interaction.followup.send("No recent activity.", ephemeral=True)
-            return False
-        imgs = await Letterboxd._download_posters(
-            self.ctx.bot.session, self.recent_urls
-        )
-        if not imgs:
-            await interaction.followup.send(
-                "Could not load recent posters.", ephemeral=True
-            )
-            return False
-        buf = await Letterboxd._stitch_row(imgs)
-        self._files["recent"] = discord.File(buf, filename="recent.png")
-        self._recent_embed = (
-            self._base_embed(self.dn or self.username)
-            .copy()
-            .set_image(url="attachment://recent.png")
-        )
-        return True
+    async def _grid(self, tab: str):
+        row = self._rows.get(tab)
+        if not row:
+            row = await self.cog._poster_row(self.ctx.session, self._urls[tab])
+            if not row:
+                return None
+            self._rows[tab] = row
+        embed = self.cog._make_embed(self.ctx, self.dn, self.av, self.url, self.stats, self.bio)
+        label = "Favorites" if tab == "favs" else "Recent"
+        if self.stats.get("cached"):
+            label += " · Cached profile"
+        elif "this year" not in self.stats and not self._urls["favs"]:
+            label += " · Full profile temporarily unavailable"
+        embed.set_footer(text=f"Letterboxd · {label}", icon_url=LBD_LOGO)
+        embed.set_image(url=f"attachment://{tab}.png")
+        self._update_buttons(tab)
+        # discord.File is single-use, even when revisiting an already rendered row.
+        return embed, discord.File(BytesIO(row), filename=f"{tab}.png")
+
+    async def send(self):
+        for tab in ("favs", "recent"):
+            if grid := await self._grid(tab):
+                embed, file = grid
+                self.message = await self.ctx.send(embed=embed, file=file, view=self)
+                return
+        self._update_buttons(None)
+        embed = self.cog._make_embed(self.ctx, self.dn, self.av, self.url, self.stats, self.bio)
+        self.message = await self.ctx.send(embed=embed, view=self)
+
+    async def _show_grid(self, interaction, tab):
+        await interaction.response.defer()
+        grid = await self._grid(tab)
+        if not grid:
+            await interaction.followup.send("Could not load those posters.", ephemeral=True)
+            return
+        embed, file = grid
+        await interaction.edit_original_response(embed=embed, view=self, attachments=[file])
 
     async def _load_reviews(self, interaction):
         if self._reviews_embed:
@@ -2008,8 +2175,6 @@ class ToggleView(discord.ui.View):
             await interaction.followup.send(str(error), ephemeral=True)
             return False
         if not recent and not popular:
-            self.reviews_btn.disabled = True
-            self._update_buttons("favs")
             await interaction.followup.send("No reviews found.", ephemeral=True)
             return False
         self._reviews_embed = Letterboxd._make_reviews_embed(
@@ -2026,35 +2191,18 @@ class ToggleView(discord.ui.View):
 
     @discord.ui.button(label="Favorites", style=discord.ButtonStyle.blurple, row=0)
     async def favs_btn(self, interaction, button):
-        await interaction.response.defer()
-        f = self._files.get("favs")
-        if f is None:
-            return
-        if hasattr(f.fp, "seek"):
-            f.fp.seek(0)
-        self._update_buttons("favs")
-        await interaction.edit_original_response(
-            embed=self._fav_embed, view=self, attachments=[f]
-        )
+        await self._show_grid(interaction, "favs")
 
     @discord.ui.button(label="Recent", style=discord.ButtonStyle.blurple, row=0)
     async def recent_btn(self, interaction, button):
-        await interaction.response.defer()
-        if not await self._load_recent(interaction):
-            return
-        f = self._files["recent"]
-        if hasattr(f.fp, "seek"):
-            f.fp.seek(0)
-        self._update_buttons("recent")
-        await interaction.edit_original_response(
-            embed=self._recent_embed, view=self, attachments=[f]
-        )
+        await self._show_grid(interaction, "recent")
 
     @discord.ui.button(label="Reviews", style=discord.ButtonStyle.green, row=0)
     async def reviews_btn(self, interaction, button):
         await interaction.response.defer()
-        if not await self._load_reviews(interaction):
-            return
+        async with self._review_lock:
+            if not await self._load_reviews(interaction):
+                return
         self._update_buttons("reviews")
         await interaction.edit_original_response(
             embed=self._reviews_embed, view=self, attachments=[]

@@ -9,10 +9,9 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Sequence, cast
 
 import asyncpg
-from cachetools import TTLCache
-
 import dateutil.tz
 import discord
+from cachetools import TTLCache
 from dateutil.zoneinfo import get_zonefile_instance
 from discord import app_commands
 from discord.ext import commands
@@ -49,6 +48,7 @@ class TimeZone(NamedTuple):
 
 
 _REMINDER_JSON_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_RETRY_DELAYS = (30, 120, 600, 3600, 21600)
 
 
 def _reminder_json_filters(kwargs: Mapping[str, Any], *, start: int = 2) -> list[str]:
@@ -288,6 +288,7 @@ class Reminder(Cog):
         self._have_data = asyncio.Event()
         self._current_timer: Optional[Timer] = None
         self._task: asyncio.Task[None] | None = None
+        self._deliveries: set[asyncio.Task[None]] = set()
         if not is_legacy_instance(bot):
             self._task = bot.loop.create_task(self.dispatch_timers())
         self.valid_timezones: set[str] = set(get_zonefile_instance().zones)
@@ -389,6 +390,8 @@ class Reminder(Cog):
     def cog_unload(self) -> None:
         if self._task is not None:
             self._task.cancel()
+        for task in self._deliveries:
+            task.cancel()
 
     async def get_timezone(self, user_id: int, /) -> Optional[str]:
         if user_id in self._timezone_cache:
@@ -453,30 +456,22 @@ class Reminder(Cog):
             TimeZone(label=label, key=self._timezone_aliases[label]) for label in keys
         ]
 
-    async def get_active_timer(
-        self, *, connection: Optional[asyncpg.Connection] = None, days: int = 7
-    ) -> Optional[Timer]:
-        query = """
-            SELECT * FROM reminders
-            ORDER BY expires
-            LIMIT 1;
-        """
-        con = connection or self.bot.pool
-
-        record = await con.fetchrow(query)
-        return Timer(record=record) if record else None
-
-    async def wait_for_active_timers(
-        self, *, connection: Optional[asyncpg.Connection] = None, days: int = 7
-    ) -> Timer:
+    async def wait_for_active_timers(self) -> Timer:
         while True:
             # Clear before querying so an insert racing with the query always
             # leaves the event set and cannot strand the dispatcher. A pooled
             # connection is held only by the query, never by the idle wait.
             self._have_data.clear()
-            timer = await self.get_active_timer(connection=connection, days=days)
-            if timer is not None:
-                return timer
+            row = await self.bot.pool.fetchrow("""
+                SELECT id, event, extra, created, timezone,
+                       GREATEST(expires, (extra->>'retry_at')::timestamptz) AS expires
+                FROM reminders
+                WHERE event = 'reminder' AND expires IS NOT NULL
+                  AND NOT (extra ? 'delivery_failed')
+                ORDER BY expires, id LIMIT 1
+            """)
+            if row is not None:
+                return Timer(record=row)
             self._current_timer = None
             try:
                 await asyncio.wait_for(self._have_data.wait(), timeout=3600)
@@ -484,25 +479,78 @@ class Reminder(Cog):
                 pass
 
     async def call_timer(self, timer: Timer) -> None:
-        # delete the timer
-        query = "DELETE FROM reminders WHERE id=$1 RETURNING id;"
-        deleted = await self.bot.pool.fetchval(query, timer.id)
-        if deleted is None:
+        # Claim only a still-present, due reminder. A process killed mid-send
+        # leaves the record available again after the short lease expires.
+        attempt = await self.bot.pool.fetchval(
+            """UPDATE reminders SET extra = extra || jsonb_build_object(
+                   'retry_at', now() + interval '2 minutes',
+                   'delivery_attempt', COALESCE((extra->>'delivery_attempt')::int, 0) + 1)
+               WHERE id=$1 AND event='reminder' AND NOT (extra ? 'delivery_failed')
+                 AND GREATEST(expires, (extra->>'retry_at')::timestamptz) <= now()
+               RETURNING (extra->>'delivery_attempt')::int""",
+            timer.id,
+        )
+        if attempt is None:
             return
+        task = asyncio.create_task(self._finish_delivery(timer, attempt))
+        self._deliveries.add(task)
+        task.add_done_callback(self._deliveries.discard)
 
-        # dispatch the event
-        event_name = f"{timer.event}_timer_complete"
-        self.bot.dispatch(event_name, timer)
+    async def _finish_delivery(self, timer: Timer, attempt: int) -> None:
+        try:
+            try:
+                async with asyncio.timeout(60):
+                    delivered = await self._deliver_reminder(timer)
+            except Exception:
+                self.bot.logger.exception("Reminder %s delivery failed", timer.id)
+                delivered = False
+            if delivered:
+                await self.bot.pool.execute(
+                    "DELETE FROM reminders WHERE id=$1 AND (extra->>'delivery_attempt')::int=$2",
+                    timer.id,
+                    attempt,
+                )
+            elif attempt <= len(_RETRY_DELAYS):
+                await self.bot.pool.execute(
+                    """UPDATE reminders SET extra = extra || jsonb_build_object(
+                           'retry_at', now() + $3::interval)
+                       WHERE id=$1 AND (extra->>'delivery_attempt')::int=$2""",
+                    timer.id,
+                    attempt,
+                    datetime.timedelta(seconds=_RETRY_DELAYS[attempt - 1]),
+                )
+            else:
+                # Keep undeliverable reminders visible to their owner until
+                # explicitly removed, without retrying forever.
+                await self.bot.pool.execute(
+                    """UPDATE reminders SET extra = extra || '{"delivery_failed":true}'::jsonb
+                       WHERE id=$1 AND (extra->>'delivery_attempt')::int=$2""",
+                    timer.id,
+                    attempt,
+                )
+                self.bot.logger.warning(
+                    "Reminder %s exhausted delivery retries", timer.id
+                )
+        except Exception:
+            self.bot.logger.exception(
+                "Could not save reminder %s delivery result", timer.id
+            )
+        finally:
+            self._have_data.set()
 
     async def dispatch_timers(self) -> None:
+        await self.bot.wait_until_ready()
         backoff = 1.0
         while not self.bot.is_closed():
             try:
+                if len(self._deliveries) >= 8:
+                    await asyncio.wait(
+                        self._deliveries, return_when=asyncio.FIRST_COMPLETED
+                    )
                 timer = self._current_timer = await self.wait_for_active_timers()
                 now = discord.utils.utcnow()
                 delay = max(0.0, (timer.expires - now).total_seconds())
                 if delay:
-                    self._have_data.clear()
                     try:
                         await asyncio.wait_for(
                             self._have_data.wait(), timeout=min(delay, 3600.0)
@@ -519,11 +567,6 @@ class Reminder(Cog):
                 self.bot.logger.exception("Reminder dispatcher failed; retrying")
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 60.0)
-
-    async def short_timer_optimisation(self, seconds: float, timer: Timer) -> None:
-        await asyncio.sleep(seconds)
-        event_name = f"{timer.event}_timer_complete"
-        self.bot.dispatch(event_name, timer)
 
     async def get_timer(self, event: str, /, **kwargs: Any) -> Optional[Timer]:
         r"""Gets a timer from the database.
@@ -583,15 +626,11 @@ class Reminder(Cog):
         when: datetime.datetime
             When the timer should fire.
         event: str
-            The name of the event to trigger.
-            Will transform to 'on_{event}_timer_complete'.
+            The timer type. Only 'reminder' is dispatched here.
         \*args
             Arguments to pass to the event
         \*\*kwargs
             Keyword arguments to pass to the event
-        connection: asyncpg.Connection
-            Special keyword-only argument to use a specific connection
-            for the DB request.
         created: datetime.datetime
             Special keyword-only argument to use as the creation time.
             Should make the timedeltas a bit more consistent.
@@ -902,7 +941,7 @@ class Reminder(Cog):
         )
 
     async def reminders_command(self, ctx: Context):
-        query = """SELECT id, expires, extra #>> '{args,2}'
+        query = """SELECT id, expires, extra #>> '{args,2}', extra ? 'delivery_failed'
                    FROM reminders
                    WHERE event = 'reminder'
                    AND extra #>> '{args,0}' = $1
@@ -917,10 +956,10 @@ class Reminder(Cog):
 
         entries = [
             (
-                f"{_id}: {discord.utils.format_dt(expires, 'R')}",
+                f"{_id}: {'Delivery failed' if failed else discord.utils.format_dt(expires, 'R')}",
                 textwrap.shorten(message, width=512),
             )
-            for _id, expires, message in records
+            for _id, expires, message, failed in records
         ]
 
         p = FieldPageSource(entries, per_page=10)
@@ -1143,13 +1182,19 @@ class Reminder(Cog):
             "Your timezone has been cleared and reset to UTC.", ephemeral=True
         )
 
-    @commands.Cog.listener()
-    async def on_reminder_timer_complete(self, timer: Timer):
-        if is_legacy_instance(self.bot):
-            return
+    async def _deliver_reminder(self, timer: Timer) -> bool:
         author_id, channel_id, message = timer.args
 
         msg = f"<@{author_id}>, reminder from {timer.human_delta}: {message}"
+        # Discord deduplicates recent sends with the same nonce if a process
+        # exits between sending a message and acknowledging its database row.
+        nonce = f"reminder-{timer.id}"
+        mentions = discord.AllowedMentions(
+            users=[discord.Object(id=author_id)],
+            roles=False,
+            everyone=False,
+            replied_user=False,
+        )
 
         # Prefer the original channel so text reminders can reply to the
         # message that created them.  A slash command invoked in a DM that
@@ -1173,13 +1218,15 @@ class Reminder(Cog):
                 if message_id:
                     try:
                         source_message = await channel.fetch_message(message_id)
-                        await source_message.reply(msg)
-                        return
+                        await source_message.reply(
+                            msg, nonce=nonce, allowed_mentions=mentions
+                        )
+                        return True
                     except discord.HTTPException:
                         pass
 
-                await channel.send(msg)
-                return
+                await channel.send(msg, nonce=nonce, allowed_mentions=mentions)
+                return True
             except (discord.HTTPException, AttributeError):
                 pass
 
@@ -1189,22 +1236,12 @@ class Reminder(Cog):
         # contexts.
         author_dm = await self._author_dm(author_id)
         if author_dm is None:
-            self.bot.logger.warning(
-                "Could not deliver reminder %s to channel %s or user DM %s",
-                timer.id,
-                channel_id,
-                author_id,
-            )
-            return
+            return False
         try:
-            await author_dm.send(msg)
+            await author_dm.send(msg, nonce=nonce, allowed_mentions=mentions)
+            return True
         except discord.HTTPException:
-            self.bot.logger.warning(
-                "Could not deliver reminder %s to user DM %s",
-                timer.id,
-                author_id,
-                exc_info=True,
-            )
+            return False
 
 
 async def setup(bot):

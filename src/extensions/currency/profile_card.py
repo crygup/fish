@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from functools import lru_cache
 from io import BytesIO
 from typing import Any, cast
 
@@ -74,7 +75,7 @@ def _first_frame_png(data: bytes) -> bytes | None:
             opened.seek(0)
             frame = opened.convert("RGBA")
             output = BytesIO()
-            frame.save(output, format="PNG", optimize=True)
+            frame.save(output, format="PNG", compress_level=1)
             return output.getvalue()
     except (UnidentifiedImageError, OSError, ValueError, TypeError):
         return None
@@ -184,9 +185,9 @@ def _draw_shadow_right_text(
     )
 
 
-async def render_profile_card(session: Any, data: ProfileCardData) -> BytesIO:
-    """Render a rounded, shadowed profile card as a PNG attachment."""
-
+@lru_cache(maxsize=1)
+def _profile_template() -> Image.Image:
+    """Cache only the static background, never user content."""
     width, height = CARD_SIZE
 
     image = Image.new("RGBA", CARD_SIZE, (0, 0, 0, 0))
@@ -199,7 +200,6 @@ async def render_profile_card(session: Any, data: ProfileCardData) -> BytesIO:
 
     # Keep a soft avatar shadow separate from the avatar mask so the edges
     # remain rounded even when Discord returns a transparent PNG/WebP.
-    avatar = _rounded_avatar(data.avatar)
     shadow = Image.new("RGBA", CARD_SIZE, (0, 0, 0, 0))
     shadow_mask = Image.new("L", (AVATAR_SIZE, AVATAR_SIZE), 0)
     ImageDraw.Draw(shadow_mask).rounded_rectangle(
@@ -208,7 +208,28 @@ async def render_profile_card(session: Any, data: ProfileCardData) -> BytesIO:
     shadow.paste((0, 0, 0, 180), (52, 55), shadow_mask)
     shadow = shadow.filter(ImageFilter.GaussianBlur(11))
     image.alpha_composite(shadow)
-    image.alpha_composite(avatar, (52, 48))
+    return image
+
+
+async def render_profile_card(session: Any, data: ProfileCardData) -> BytesIO:
+    """Resolve missing badges asynchronously, then draw and encode off-loop."""
+    badges = _safe_text(data.badges, limit=300)
+    assets: dict[str, bytes] = {}
+    if not data.badge_images and badges and session is not None:
+        try:
+            assets = await resolve_inline_images(session, [badges])
+        except Exception:
+            pass
+    return await asyncio.to_thread(_render_profile_card, data, badges, assets)
+
+
+def _render_profile_card(
+    data: ProfileCardData, badges: str, assets: dict[str, bytes]
+) -> BytesIO:
+    width, height = CARD_SIZE
+    image = _profile_template().copy()
+    image.alpha_composite(_rounded_avatar(data.avatar), (52, 48))
+    draw = ImageDraw.Draw(image)
 
     content_x = 380
     content_width = 550
@@ -236,7 +257,6 @@ async def render_profile_card(session: Any, data: ProfileCardData) -> BytesIO:
         y += 62
 
     title = _safe_text(data.title, limit=100)
-    badges = _safe_text(data.badges, limit=300)
     if title:
         # Center the optional title beneath the username rather than leaving
         # it flush with the content column.  Use the widest rendered name
@@ -290,13 +310,6 @@ async def render_profile_card(session: Any, data: ProfileCardData) -> BytesIO:
         y = badge_y + badge_size + 1
     elif badges:
         y += 16
-        if session is None:
-            assets = {}
-        else:
-            try:
-                assets = await resolve_inline_images(session, [badges])
-            except Exception:
-                assets = {}
         badge_font = text_font(badges, 29)
         badge_lines = wrap_inline_text(
             badges,
@@ -357,7 +370,7 @@ async def render_profile_card(session: Any, data: ProfileCardData) -> BytesIO:
     )
 
     output = BytesIO()
-    image.save(output, format="PNG", optimize=True)
+    image.save(output, format="PNG")
     output.seek(0)
     return output
 
@@ -450,7 +463,7 @@ async def resolve_badge_images(
         """
 
         if token in assets:
-            normalized = _first_frame_png(assets[token])
+            normalized = await asyncio.to_thread(_first_frame_png, assets[token])
             if normalized is not None:
                 assets[token] = normalized
                 return
@@ -478,7 +491,7 @@ async def resolve_badge_images(
             except Exception:
                 continue
             if 0 < len(data) <= 4 * 1024 * 1024:
-                normalized = _first_frame_png(data)
+                normalized = await asyncio.to_thread(_first_frame_png, data)
                 if normalized is not None:
                     assets[token] = normalized
                 return
@@ -531,21 +544,10 @@ async def resolve_badge_images(
             data = await asyncio.wait_for(cast(Any, emoji).url.read(), timeout=4)
         except Exception:
             return
-        if isinstance(data, bytes):
-            assets[token] = data
-
-    await asyncio.gather(
-        *(read_cached(entry) for entry in entries if not _is_discord_flag(entry))
-    )
-    # Cached Discord emoji objects are read after the HTTP attempts. Normalize
-    # those too, so animated/custom assets always use their first frame.
-    for token in tokens:
-        raw = assets.get(token)
-        if raw is None:
-            continue
-        normalized = _first_frame_png(raw)
+        if not isinstance(data, bytes):
+            return
+        normalized = await asyncio.to_thread(_first_frame_png, data)
         if normalized is None:
-            assets.pop(token, None)
             log(
                 "warning",
                 "%s asset could not be decoded user_id=%s token=%s",
@@ -555,6 +557,10 @@ async def resolve_badge_images(
             )
         else:
             assets[token] = normalized
+
+    await asyncio.gather(
+        *(read_cached(entry) for entry in entries if not _is_discord_flag(entry))
+    )
     unresolved = [token for token in tokens if token not in assets]
     log(
         "info" if not unresolved else "warning",

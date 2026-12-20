@@ -1,17 +1,19 @@
 from __future__ import annotations
 
-import asyncpg
-
 import asyncio
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Collection
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Literal
+
+import asyncpg
 from dateutil import tz
 from dateutil.relativedelta import relativedelta
+
 from utils.credentials import birthday_reward_subject
 
 MAX_COIN_BALANCE = 9_000_000_000_000_000_000
@@ -2665,16 +2667,20 @@ class CurrencyService:
         source: str,
         *,
         now: datetime | None = None,
+        transaction: Any = None,
     ) -> int:
-        """Credit up to a source's remaining UTC-day allowance."""
+        """Credit up to the daily allowance, optionally inside a shared transaction."""
 
-        await self._flush_click_rewards(int(user_id))
+        # A caller holding locks must not acquire another connection to flush clicks.
+        if transaction is None:
+            await self._flush_click_rewards(int(user_id))
         if amount <= 0 or daily_cap <= 0:
             raise InvalidAmount("Reward amount and daily cap must be positive.")
         if not source:
             raise ValueError("Daily reward source cannot be empty")
         period_start = claim_period_start("daily", now)
-        async with self.pool.acquire() as connection:
+        scope = self.pool.acquire() if transaction is None else nullcontext(transaction)
+        async with scope as connection:
             async with connection.transaction():
                 wallet = await self._locked_wallet(connection, int(user_id))
                 row = await connection.fetchrow(

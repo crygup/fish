@@ -81,6 +81,7 @@ from .minigames import (
     scramble_word,
     unscramble_content,
 )
+from .pets import PetCommands
 from .post import PostCommands
 from .pvp import (
     DUEL_MIN_BID,
@@ -111,7 +112,6 @@ from .upload import UploadCommands
 from .video import VideoCommands
 from .wordbomb import WordBombCommands
 from .wordle import (
-    WORDLE_WORDS,
     WordleBoardView,
     WordleGame,
     WordleSettingsView,
@@ -119,7 +119,6 @@ from .wordle import (
     message_guess,
     new_wordle_game,
     record_wordle_result,
-    render_wordle_board,
     save_wordle_settings,
 )
 
@@ -390,6 +389,7 @@ class Fun(
     VideoCommands,
     BurgerCommands,
     SocialCommands,
+    PetCommands,
     BirthdayCommands,
     About,
     Corn,
@@ -470,6 +470,34 @@ class Fun(
         )
         self._tictactoe_controller = TicTacToeController(self)
         self._connectfour_controller = ConnectFourController(self)
+
+    def active_game_count(self) -> int:
+        """Count each live round once, even when registered under both players."""
+        def active(name: str, game: Any) -> bool:
+            # Only these two retain completed rounds. They mark a winner
+            # before settling wagers and posting the final message.
+            if name in {"_race_games", "_luckyroll_games"}:
+                task = game.race_task if name == "_race_games" else game.roll_task
+                if task is not None:
+                    return not task.done()
+                return not (game.finished or game.cancelled)
+            return True
+
+        games = {
+            id(game)
+            for name, sessions in vars(self).items()
+            if name.endswith(("_games", "_duels")) and isinstance(sessions, dict)
+            for game in sessions.values()
+            if active(name, game)
+        }
+        for controller in (self._connectfour_controller, self._tictactoe_controller):
+            games.update(id(game) for game in controller.games.values())
+        games.update(
+            id(view)
+            for view in DuelBidView._active.values()
+            if view.ctx.bot is self.bot and view.message is not None and not view.is_finished()
+        )
+        return len(games)
 
     async def _require_currency_tracking(self, ctx: Context) -> bool:
         """Return whether a currency-using game may be started for *ctx*."""
@@ -1499,14 +1527,14 @@ class Fun(
             if components_v2:
                 view.message = await interaction.edit_original_response(
                     view=view,
-                    attachments=view.card_files(),
+                    attachments=await view.card_files(),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             else:
                 view.message = await interaction.edit_original_response(
                     content=None,
                     embed=None,
-                    attachments=view.card_files(),
+                    attachments=await view.card_files(),
                     view=view,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
@@ -1595,7 +1623,7 @@ class Fun(
                 try:
                     await game.view.message.edit(
                         view=game.view,
-                        attachments=game.view.card_files(),
+                        attachments=await game.view.card_files(),
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                 except discord.HTTPException:
@@ -2265,7 +2293,6 @@ class Fun(
         async def expire() -> None:
             """Return reserved bids when a choice duel times out."""
 
-            self._pvp_duels.pop(key, None)
             for user_id, wager_id in wager_ids.items():
                 try:
                     await self.bot.currency.settle_wager(
@@ -2277,6 +2304,7 @@ class Fun(
                     self.bot.logger.exception(
                         "Failed to refund timed-out player duel wager"
                     )
+            self._pvp_duels.pop(key, None)
 
         choice_view = DuelChoiceView(
             ctx.author,
@@ -2579,7 +2607,7 @@ class Fun(
         try:
             view.message = await ctx.send(
                 view=view,
-                file=view.render_file(),
+                file=await view.render_file(),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except Exception:
@@ -3671,7 +3699,7 @@ class Fun(
         try:
             game.message = await ctx.send(
                 view=view,
-                file=view.board_file,
+                file=await view.render_file(),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except Exception:
@@ -3724,7 +3752,7 @@ class Fun(
             self._wordle_games.pop(self._wordle_key(game), None)
             await interaction.response.edit_message(
                 view=view,
-                attachments=[view.board_file],
+                attachments=[await view.render_file()],
                 allowed_mentions=discord.AllowedMentions.none(),
             )
 
@@ -3747,7 +3775,7 @@ class Fun(
                     )
                 return False
             try:
-                game.submit(guess, set(WORDLE_WORDS))
+                game.submit(guess)
             except ValueError as error:
                 if interaction is not None:
                     await interaction.response.send_message(str(error), ephemeral=True)
@@ -3766,7 +3794,7 @@ class Fun(
             if not isinstance(view, WordleBoardView):
                 return False
             view.refresh()
-            attachment = view.board_file
+            attachment = await view.render_file()
             finished = game.completed
             if finished:
                 view.stop()
@@ -3802,7 +3830,7 @@ class Fun(
                 try:
                     await game.message.edit(
                         view=view,
-                        attachments=[view.board_file],
+                        attachments=[await view.render_file()],
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                 except discord.HTTPException:
