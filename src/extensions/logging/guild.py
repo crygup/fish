@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from io import BytesIO
-from typing import TYPE_CHECKING
 
-import asyncpg
 import discord
 from discord.ext import commands
 
@@ -14,9 +12,6 @@ from utils import resize_to_limit
 
 from .webhooks import send_tracked_image
 
-if TYPE_CHECKING:
-    pass
-
 
 class Guild(Cog):
     async def add_icon(
@@ -24,33 +19,38 @@ class Guild(Cog):
         guild: discord.Guild,
         asset: discord.Asset,
     ):
+        if await self.bot.pool.fetchval(
+            "SELECT 1 FROM guild_icons WHERE guild_id=$1 AND icon_key=$2",
+            guild.id,
+            asset.key,
+        ):
+            return
         try:
             image = await asyncio.to_thread(
                 resize_to_limit, BytesIO(await asset.read()), 8388608
             )
             message = await send_tracked_image(
                 self.bot,
-                f"{guild.name} | {guild.id} | {guild.member_count:,} | {discord.utils.format_dt(discord.utils.utcnow())}",
+                f"{guild.name} | {guild.id} | {guild.member_count or 0:,} | {discord.utils.format_dt(discord.utils.utcnow())}",
                 image,
                 f"{guild.id}_{asset.key}.png",
             )
         except discord.HTTPException:
             return
+        if message is None:
+            return
 
         sql = """
         INSERT INTO guild_icons(guild_id, icon_key, created_at, icon)
-        VALUES($1, $2, $3, $4)"""
+        VALUES($1, $2, $3, $4) ON CONFLICT DO NOTHING"""
 
-        try:
-            await self.bot.pool.execute(
-                sql,
-                guild.id,
-                asset.key,
-                discord.utils.utcnow(),
-                message.attachments[0].url,
-            )
-        except asyncpg.UniqueViolationError:
-            pass
+        await self.bot.pool.execute(
+            sql,
+            guild.id,
+            asset.key,
+            discord.utils.utcnow(),
+            message.attachments[0].url,
+        )
 
     @commands.Cog.listener("on_guild_update")
     async def icon_update(self, before_g: discord.Guild, after_g: discord.Guild):
@@ -64,7 +64,7 @@ class Guild(Cog):
         if before_g.icon and before_g.icon == after_g.icon:
             return
 
-        if "icon" in self.bot.db_cache.get_opted_out(after_g.id):
+        if not self.bot.db_cache.guild_tracking_enabled(after_g.id, "icon"):
             return
 
         await self.add_icon(after_g, after_g.icon)
@@ -85,7 +85,7 @@ class Guild(Cog):
         if before_g.name == after_g.name:
             return
 
-        if "name" in self.bot.db_cache.get_opted_out(after_g.id):
+        if not self.bot.db_cache.guild_tracking_enabled(after_g.id, "name"):
             return
 
         await self.add_name(after_g)

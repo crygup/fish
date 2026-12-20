@@ -21,7 +21,6 @@ from fastapi import (
     APIRouter,
     Body,
     Cookie,
-    Header,
     HTTPException,
     Query,
     Request,
@@ -605,11 +604,10 @@ def _schedule_discord_accounts_refresh(
 @router.get("/lastfm/connect")
 async def lastfm_connect(
     response: Response,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Create a Last.fm authorization URL for the authenticated Discord user."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     # Bind the OAuth redirect to this browser.  The nonce is returned only in
     # the HttpOnly cookie; the callback must present both it and the original
     # Fishie session before the one-time state can be consumed.
@@ -703,11 +701,10 @@ async def lastfm_callback(
 @router.get("/steam/connect")
 async def steam_connect(
     response: Response,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Create a Steam OpenID URL for the authenticated Discord user."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if not session_id:
         raise HTTPException(401, "A browser session is required to connect Steam")
     browser_nonce = secrets.token_urlsafe(32)
@@ -824,11 +821,10 @@ async def steam_callback(
 @router.get("/spotify/connect")
 async def spotify_connect(
     response: Response,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Create a Spotify authorization URL for the authenticated user."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if not session_id:
         raise HTTPException(401, "A browser session is required to connect Spotify")
     browser_nonce = secrets.token_urlsafe(32)
@@ -1036,11 +1032,10 @@ async def spotify_callback(
 @router.get("/anilist/connect")
 async def anilist_connect(
     response: Response,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Create an AniList authorization URL for the authenticated Discord user."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if not session_id:
         raise HTTPException(401, "A browser session is required to connect AniList")
     browser_nonce = secrets.token_urlsafe(32)
@@ -1140,11 +1135,10 @@ async def anilist_callback(
 @router.get("/user/{user_id}/reminders")
 async def get_user_reminders(
     user_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get reminders for a user. Requires OAuth."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if int(me["id"]) != user_id:
         raise HTTPException(403, "You can only view your own reminders")
     pool = api_state._check_pool()
@@ -1169,11 +1163,10 @@ async def get_user_reminders(
 @router.get("/user/{user_id}/first-command")
 async def get_user_first_command(
     user_id: int,
-    authorization: str | None = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get the date of a user's first command use."""
-    await api_auth._require_self(user_id, authorization, session_id)
+    await api_auth._require_self(user_id, session_id)
     pool = api_state._check_pool()
     row = await pool.fetchrow(
         "SELECT created_at FROM command_logs WHERE user_id = $1 ORDER BY created_at ASC LIMIT 1",
@@ -1185,11 +1178,10 @@ async def get_user_first_command(
 @router.get("/user/{user_id}/accounts")
 async def get_user_accounts(
     user_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get connected accounts for a user. Requires OAuth."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if int(me["id"]) != user_id:
         raise HTTPException(403, "You can only view your own accounts")
     pool = api_state._check_pool()
@@ -1210,11 +1202,10 @@ async def get_user_accounts(
 async def set_user_accounts(
     user_id: int,
     payload: dict = Body(...),
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Set connected accounts. Requires OAuth."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if int(me["id"]) != user_id:
         raise HTTPException(403, "Not your account")
     # Last.fm and Steam can only be changed through their authorization flows.
@@ -1236,11 +1227,10 @@ async def set_user_accounts(
 @router.delete("/user/{user_id}/lastfm")
 async def disconnect_lastfm(
     user_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Disconnect Last.fm for the authenticated Discord user."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if int(me["id"]) != user_id:
         raise HTTPException(403, "Not your account")
     pool = api_state._check_pool()
@@ -1256,11 +1246,10 @@ async def disconnect_lastfm(
 @router.delete("/user/{user_id}/steam")
 async def disconnect_steam(
     user_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Disconnect Steam for the authenticated Discord user."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if int(me["id"]) != user_id:
         raise HTTPException(403, "Not your account")
     pool = api_state._check_pool()
@@ -1271,11 +1260,10 @@ async def disconnect_steam(
 @router.delete("/user/{user_id}/anilist")
 async def disconnect_anilist(
     user_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Disconnect AniList for the authenticated Discord user."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if int(me["id"]) != user_id:
         raise HTTPException(403, "Not your account")
     pool = api_state._check_pool()

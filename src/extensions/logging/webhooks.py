@@ -6,11 +6,18 @@ import random
 from io import BytesIO
 from typing import TYPE_CHECKING
 
+import aiohttp
 import discord
-from discord.ext import commands
+from cachetools import TTLCache
 
 if TYPE_CHECKING:
     from core import Fishie
+
+
+# Deleted webhook URLs cannot recover. Replacement URLs are immediately usable;
+# temporary failures are only skipped for a minute.
+_retired: set[str] = set()
+_cooldown = TTLCache[str, bool](maxsize=256, ttl=60)
 
 
 def _image_webhook_urls(bot: Fishie) -> tuple[str, ...]:
@@ -27,7 +34,7 @@ async def send_tracked_image(
     content: str,
     image: BytesIO,
     filename: str,
-) -> discord.Message:
+) -> discord.Message | None:
     """Send an image, rotating past deleted image webhooks when necessary.
 
     Image-history webhooks are a shared static pool.  A deleted webhook should
@@ -37,45 +44,45 @@ async def send_tracked_image(
     """
 
     urls = _image_webhook_urls(bot)
-    if not urls:
-        raise commands.BadArgument("No image logging webhooks are configured.")
-
+    _retired.intersection_update(urls)
     payload = image.getvalue()
-    start = random.randrange(len(urls))
-    last_not_found: discord.NotFound | None = None
-
-    for offset in range(len(urls)):
-        index = (start + offset) % len(urls)
-        url = urls[index]
+    candidates = list(enumerate(urls, start=1))
+    random.shuffle(candidates)
+    for index, url in candidates:
+        if url in _retired or url in _cooldown:
+            continue
         try:
             webhook = discord.Webhook.from_url(url, session=bot.session)
+        except ValueError:
+            _retired.add(url)
+            bot.logger.warning("Image webhook %d/%d is invalid", index, len(urls))
+            continue
+        try:
             return await webhook.send(
                 content,
                 file=discord.File(BytesIO(payload), filename=filename),
                 wait=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        except discord.NotFound as error:
-            # Discord uses 10015 (Unknown Webhook) for a deleted webhook.  A
-            # 404 from this endpoint is not recoverable for this URL, so move
-            # on to the next configured webhook without exposing its token.
-            last_not_found = error
+        except (discord.HTTPException, aiohttp.ClientError, TimeoutError) as error:
+            if url in _retired or url in _cooldown:
+                continue
+            if isinstance(error, discord.HTTPException):
+                if error.code == 10015:
+                    _retired.add(url)
+                    bot.logger.warning(
+                        "Image webhook %d/%d was deleted", index, len(urls)
+                    )
+                    continue
+                if error.status in (400, 413):
+                    # A different endpoint will not fix an invalid payload.
+                    raise
+            _cooldown[url] = True
             bot.logger.warning(
-                "Image logging webhook %d/%d is unavailable; trying another",
-                index + 1,
-                len(urls),
-            )
-        except ValueError:
-            # Ignore malformed legacy entries and continue with the pool.
-            bot.logger.warning(
-                "Image logging webhook %d/%d has an invalid URL; trying another",
-                index + 1,
-                len(urls),
+                "Image webhook %d/%d temporarily unavailable", index, len(urls)
             )
 
-    if last_not_found is not None:
-        raise last_not_found
-    raise commands.BadArgument("No valid image logging webhooks are available.")
+    return None
 
 
 __all__ = ["send_tracked_image"]

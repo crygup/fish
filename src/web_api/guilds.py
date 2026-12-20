@@ -14,14 +14,21 @@ from fastapi import (
     APIRouter,
     Body,
     Cookie,
-    Header,
     HTTPException,
     Query,
 )
 from pydantic import BaseModel, ConfigDict, StrictBool
 
+from core.cache import guild_category
+from core.deletions import deletion, invalidate, pending_status, restore
+from core.honeypots import (
+    HoneypotError,
+    Warning,
+    can_manage,
+    get_honeypots,
+    save_honeypot,
+)
 from core.privacy import erase_guild
-from core.deletions import deletion, restore, pending_status, invalidate
 
 from . import auth as api_auth
 from . import state as api_state
@@ -32,11 +39,10 @@ router = APIRouter()
 @router.get("/user/{user_id}/guilds")
 async def get_user_guilds(
     user_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get guilds where the user has Manage Server. Requires OAuth."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if int(me["id"]) != user_id:
         raise HTTPException(403, "You can only view your own guilds")
     if not api_state.bot_ref:
@@ -53,7 +59,10 @@ async def get_user_guilds(
         "SELECT guild_id, items FROM guild_opted_out WHERE guild_id = ANY($1::BIGINT[])",
         [guild.id for guild in manageable],
     )
-    opted_out_by_guild = {row["guild_id"]: row["items"] for row in opt_out_rows}
+    opted_out_by_guild = {
+        row["guild_id"]: sorted({guild_category(item) for item in row["items"] or ()})
+        for row in opt_out_rows
+    }
     pending_rows = await pool.fetch(
         """SELECT DISTINCT d.subject_id FROM privacy_deletions d
            JOIN privacy_deleted_rows r ON r.deletion_id=d.id
@@ -86,11 +95,10 @@ async def get_user_guilds(
 @router.get("/guild/{guild_id}/opted-out")
 async def get_guild_opted_out(
     guild_id: int,
-    authorization: str | None = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get opted-out tracking items for a guild."""
-    await api_auth._require_guild_manager(guild_id, authorization, session_id)
+    await api_auth._require_guild_manager(guild_id, session_id)
     pool = api_state._check_pool()
     row = await pool.fetchrow(
         "SELECT items FROM guild_opted_out WHERE guild_id = $1", guild_id
@@ -100,7 +108,7 @@ async def get_guild_opted_out(
         guild_id,
     )
     return {
-        "items": row["items"] if row else [],
+        "items": sorted({guild_category(item) for item in row["items"] or ()}) if row else [],
         "tracking_enabled": settings["tracking_enabled"] if settings else True,
         "history_public": settings["history_public"] if settings else True,
     }
@@ -109,11 +117,10 @@ async def get_guild_opted_out(
 @router.get("/user/{user_id}/highlights")
 async def get_user_highlights(
     user_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Return a user's highlights for every guild they share with Fishie."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if int(me["id"]) != user_id:
         raise HTTPException(403, "You can only view your own highlights")
     if not api_state.bot_ref:
@@ -157,11 +164,10 @@ async def get_user_highlights(
 async def set_user_highlights(
     user_id: int,
     payload: dict = Body(...),
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Replace a user's highlights for one shared guild."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if int(me["id"]) != user_id:
         raise HTTPException(403, "You can only manage your own highlights")
     if not api_state.bot_ref:
@@ -221,11 +227,10 @@ async def set_user_highlights(
 async def set_guild_opted_out(
     guild_id: int,
     payload: dict = Body(...),
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Set opted-out tracking for a guild. Requires OAuth + Manage Server."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if not api_state.bot_ref:
         raise HTTPException(503, "Bot not ready")
 
@@ -265,12 +270,16 @@ async def set_guild_opted_out(
                 "SELECT items FROM guild_opted_out WHERE guild_id=$1", guild_id
             )
             assert settings is not None
-            items: set[str] = set(stored or ())
+            items = {guild_category(item) for item in stored or ()}
             if "items" in payload:
-                items = (items - api_state.VALID_GUILD_OPTOUTS) | set(
-                    payload["items"]
-                ) & api_state.VALID_GUILD_OPTOUTS
+                # Legacy lists that predate message tracking cannot enable it.
+                items = (items - (api_state.VALID_GUILD_OPTOUTS - {"messages"})) | {
+                    guild_category(item)
+                    for item in payload["items"]
+                    if item in api_state.VALID_GUILD_OPTOUTS
+                }
             for key, enabled in changes.items():
+                key = guild_category(key)
                 if enabled:
                     items.discard(key)
                 else:
@@ -322,11 +331,10 @@ class GuildSettingsPayload(BaseModel):
 @router.get("/guild/{guild_id}/settings")
 async def get_guild_settings(
     guild_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get guild settings. Requires OAuth."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if not api_state.bot_ref:
         raise HTTPException(503, "Bot not ready")
     guild = api_state.bot_ref.get_guild(guild_id)
@@ -339,21 +347,18 @@ async def get_guild_settings(
     row = await pool.fetchrow(
         "SELECT * FROM guild_settings WHERE guild_id = $1", guild_id
     )
-    hp = await pool.fetchrow(
-        "SELECT channel_id FROM honeypot_channels WHERE guild_id = $1", guild_id
-    )
+    honeypots = await get_honeypots(api_state.bot_ref, guild_id)
     settings = {
         "auto_download": None,
         "poketwo": False,
         "auto_reactions": False,
         "pinboard": None,
-        "honeypot": None,
+        "honeypot": str(next(iter(honeypots))) if len(honeypots) == 1 else None,
+        "honeypots": [str(channel_id) for channel_id in honeypots],
     }
     if row:
         for k in ("auto_download", "poketwo", "auto_reactions", "pinboard"):
             settings[k] = row[k]
-    if hp:
-        settings["honeypot"] = hp["channel_id"]
     return settings
 
 
@@ -361,10 +366,9 @@ async def get_guild_settings(
 async def set_guild_settings(
     guild_id: int,
     payload: "GuildSettingsPayload",
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if not api_state.bot_ref:
         raise HTTPException(503, "Bot not ready")
     guild = api_state.bot_ref.get_guild(guild_id)
@@ -383,34 +387,37 @@ async def set_guild_settings(
         guild_id,
     )
     if "honeypot" in payload_data:
-        hp_val = payload_data["honeypot"]
-        if hp_val:
+        # The legacy dashboard has one input. Never infer which channel an
+        # administrator meant to move or clear when several are active.
+        if len(payload_data) != 1:
+            raise HTTPException(400, "Save honeypot changes separately.")
+        if not can_manage(member):
+            raise HTTPException(403, "Manage Channels and Ban Members are required for honeypots")
+        configured = await get_honeypots(api_state.bot_ref, guild_id)
+        if len(configured) > 1:
+            raise HTTPException(409, "Manage individual honeypots with /config honeypot.")
+        previous = next(iter(configured.values()), None)
+        target = None
+        if payload_data["honeypot"]:
             try:
-                hp_val = int(hp_val)
+                channel_id = int(payload_data["honeypot"])
             except (TypeError, ValueError):
-                raise HTTPException(400, "honeypot must be a channel ID")
-            channel = await _resolve_guild_text_channel(guild, hp_val)
-            if channel is None:
+                raise HTTPException(400, "Honeypot must be a channel ID") from None
+            target = await _resolve_guild_text_channel(guild, channel_id)
+            if target is None:
                 raise HTTPException(400, "Honeypot channel must belong to this server")
-            if not (
-                member.guild_permissions.manage_channels
-                and member.guild_permissions.ban_members
-            ):
-                raise HTTPException(
-                    403, "Manage Channels and Ban Members are required for honeypots"
+        if previous or target:
+            try:
+                await save_honeypot(
+                    api_state.bot_ref, member, previous, target,
+                    previous.warning if previous else Warning(), single=True,
                 )
-            me_member = guild.me
-            if me_member is None or not (
-                me_member.guild_permissions.manage_channels
-                and me_member.guild_permissions.ban_members
-            ):
-                raise HTTPException(400, "The bot lacks channel or ban permissions")
-        updates["honeypot"] = hp_val
+            except HoneypotError as error:
+                raise HTTPException(400, str(error)) from error
+        return {"settings": {"honeypot": str(target.id) if target else None}}
 
     gs_updates = {}
     for key, value in payload_data.items():
-        if key == "honeypot":
-            continue
         if key in {"auto_download", "pinboard"}:
             if value in (None, ""):
                 value = None
@@ -431,18 +438,6 @@ async def set_guild_settings(
 
     async with pool.acquire() as connection:
         async with connection.transaction():
-            if "honeypot" in updates:
-                if updates["honeypot"]:
-                    await connection.execute(
-                        "INSERT INTO honeypot_channels (guild_id, channel_id) VALUES ($1, $2) "
-                        "ON CONFLICT (guild_id) DO UPDATE SET channel_id = $2",
-                        guild_id,
-                        updates["honeypot"],
-                    )
-                else:
-                    await connection.execute(
-                        "DELETE FROM honeypot_channels WHERE guild_id = $1", guild_id
-                    )
             if gs_updates:
                 keys = ", ".join(gs_updates.keys())
                 placeholders = ", ".join(f"${i + 2}" for i in range(len(gs_updates)))
@@ -479,12 +474,6 @@ async def set_guild_settings(
         cache.pinboard.pop(guild_id, None)
         if gs_updates["pinboard"]:
             cache.add_pinboard(guild_id, gs_updates["pinboard"])
-    if "honeypot" in updates:
-        if updates["honeypot"]:
-            api_state.bot_ref.cached_honeypots[guild_id] = updates["honeypot"]
-        else:
-            api_state.bot_ref.cached_honeypots.pop(guild_id, None)
-
     return {"settings": updates}
 
 
@@ -512,28 +501,17 @@ def _dashboard_command_list():
     return sorted(commands_by_name.values(), key=lambda item: item["name"].casefold())
 
 
-async def _managed_guild(
-    guild_id: int, authorization: str | None, session_id: str | None
-):
-    me = await api_auth._verify_token(authorization, session_id)
-    if not api_state.bot_ref:
-        raise HTTPException(503, "Bot not ready")
-    guild = api_state.bot_ref.get_guild(guild_id)
-    if not guild:
-        raise HTTPException(404, "Guild not found")
-    member = guild.get_member(int(me["id"]))
-    if not member or not member.guild_permissions.manage_guild:
-        raise HTTPException(403, "Need Manage Server permission")
+async def _managed_guild(guild_id: int, session_id: str | None) -> discord.Guild:
+    _, guild, _ = await api_auth._require_guild_manager(guild_id, session_id)
     return guild
 
 
 @router.get("/guild/{guild_id}/command-disables")
 async def get_command_disables(
     guild_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    guild = await _managed_guild(guild_id, authorization, session_id)
+    _, guild, member = await api_auth._require_guild_manager(guild_id, session_id)
     pool = api_state._check_pool()
     rows = await pool.fetch(
         "SELECT command, channel_id FROM command_disables WHERE guild_id = $1",
@@ -543,7 +521,7 @@ async def get_command_disables(
         "commands": _dashboard_command_list(),
         "channels": [
             {"id": str(channel.id), "name": channel.name}
-            for channel in guild.text_channels
+            for channel in guild.text_channels if channel.permissions_for(member).view_channel
         ],
         "disabled": [
             {"command": row["command"], "channel_id": int(row["channel_id"])}
@@ -556,10 +534,9 @@ async def get_command_disables(
 async def set_command_disable(
     guild_id: int,
     payload: dict = Body(...),
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    guild = await _managed_guild(guild_id, authorization, session_id)
+    guild = await _managed_guild(guild_id, session_id)
     if not api_state.bot_ref:
         raise HTTPException(503, "Bot not ready")
 
@@ -638,16 +615,15 @@ async def _resolve_guild_text_channel(guild: Any, channel_id: int) -> Any | None
 @router.get("/guild/{guild_id}/twitch-follows")
 async def get_twitch_follows(
     guild_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    guild = await _managed_guild(guild_id, authorization, session_id)
+    _, guild, member = await api_auth._require_guild_manager(guild_id, session_id)
     rows = await api_state._check_pool().fetch(
         "SELECT id, channel_name, announce_channel_id, mention_role_id, mention_everyone, broadcaster_id "
         "FROM notify_twitch_follows WHERE guild_id = $1 ORDER BY channel_name",
         guild_id,
     )
-    channels = {str(channel.id): channel.name for channel in guild.text_channels}
+    channels = {str(channel.id): channel.name for channel in guild.text_channels if channel.permissions_for(member).view_channel}
     return {
         "follows": [
             {
@@ -680,7 +656,7 @@ async def get_twitch_follows(
         ],
         "channels": [
             {"id": str(channel.id), "name": channel.name}
-            for channel in guild.text_channels
+            for channel in guild.text_channels if channel.permissions_for(member).view_channel
         ],
         "roles": [
             {"id": str(role.id), "name": role.name}
@@ -694,10 +670,9 @@ async def get_twitch_follows(
 async def set_twitch_follow(
     guild_id: int,
     payload: dict = Body(...),
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    guild = await _managed_guild(guild_id, authorization, session_id)
+    _, guild, member = await api_auth._require_guild_manager(guild_id, session_id)
     from extensions.settings.notify import normalize_twitch_channel
 
     try:
@@ -752,28 +727,24 @@ async def set_twitch_follow(
     from extensions.settings.notify import save_twitch_follow
 
     try:
-        follow = await save_twitch_follow(
+        await save_twitch_follow(
             pool,
             guild_id=guild_id,
             user_id=None,
             name=channel_name,
             broadcaster_id=broadcaster_id,
-            channel_id=announce_channel_id,
+            actor=member,
+            channel=announce_channel,
             update_existing=True,
+            mention=(role_id, everyone) if any(
+                key in payload
+                for key in ("message_template", "mention_role_id", "mention_everyone")
+            ) else None,
         )
-    except ValueError as error:
+    except commands.CheckFailure as error:
+        raise HTTPException(403, str(error)) from error
+    except (commands.BadArgument, ValueError) as error:
         raise HTTPException(400, str(error)) from error
-    if any(
-        key in payload
-        for key in ("message_template", "mention_role_id", "mention_everyone")
-    ):
-        await pool.execute(
-            "UPDATE notify_twitch_follows SET mention_role_id = $2, mention_everyone = $3, "
-            "updated_at = now() WHERE id = $1",
-            follow["id"],
-            role_id,
-            everyone,
-        )
     try:
         await events.ensure_twitch_eventsub_subscription(broadcaster_id)
     except Exception as error:
@@ -787,10 +758,9 @@ async def set_twitch_follow(
 async def delete_twitch_follow(
     guild_id: int,
     channel_name: str,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    await _managed_guild(guild_id, authorization, session_id)
+    await _managed_guild(guild_id, session_id)
     channel_name = channel_name.strip().lstrip("@").lower()
     pool = api_state._check_pool()
     broadcaster_id = await pool.fetchval(
@@ -814,20 +784,19 @@ async def delete_twitch_follow(
 @router.get("/guild/{guild_id}/logger")
 async def get_logger_settings(
     guild_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    guild = await _managed_guild(guild_id, authorization, session_id)
+    _, guild, member = await api_auth._require_guild_manager(guild_id, session_id)
     rows = await api_state._check_pool().fetch(
         "SELECT event, channel_id FROM guild_log_channels WHERE guild_id = $1",
         guild_id,
     )
-    channels = {str(channel.id): channel.name for channel in guild.text_channels}
+    channels = {str(channel.id): channel.name for channel in guild.text_channels if channel.permissions_for(member).view_channel}
     return {
         "events": api_state.LOGGER_EVENT_LABELS,
         "channels": [
             {"id": str(channel.id), "name": channel.name}
-            for channel in guild.text_channels
+            for channel in guild.text_channels if channel.permissions_for(member).view_channel
         ],
         "configured": [
             {
@@ -844,10 +813,9 @@ async def get_logger_settings(
 async def set_logger_setting(
     guild_id: int,
     payload: dict = Body(...),
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    guild = await _managed_guild(guild_id, authorization, session_id)
+    _, guild, member = await api_auth._require_guild_manager(guild_id, session_id)
     event = str(payload.get("event", "")).strip().casefold()
     if event not in api_state.LOGGER_EVENT_LABELS:
         raise HTTPException(400, "Unknown logger event")
@@ -866,17 +834,13 @@ async def set_logger_setting(
     )
     if moderation is None or not hasattr(moderation, "_set_logger_channel"):
         raise HTTPException(503, "Logger is unavailable")
-    actor_id = None
+    ctx = SimpleNamespace(guild=guild, author=member, bot=api_state.bot_ref)
     try:
-        actor_id = int((await api_auth._verify_token(authorization, session_id))["id"])
-    except HTTPException:
-        pass
-    ctx = SimpleNamespace(
-        guild=guild, author=SimpleNamespace(id=actor_id), bot=api_state.bot_ref
-    )
-    await moderation._set_logger_channel(
-        ctx, event, channel, announce=False, actor_id=actor_id
-    )
+        await moderation._set_logger_channel(
+            ctx, event, channel, announce=False, actor_id=member.id
+        )
+    except commands.CheckFailure as error:
+        raise HTTPException(403, str(error)) from error
     return {"event": event, "channel_id": channel_id}
 
 
@@ -884,10 +848,9 @@ async def set_logger_setting(
 async def delete_logger_setting(
     guild_id: int,
     event: str,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    await _managed_guild(guild_id, authorization, session_id)
+    await _managed_guild(guild_id, session_id)
     event = event.strip().casefold()
     if event not in api_state.LOGGER_EVENT_LABELS:
         raise HTTPException(400, "Unknown logger event")
@@ -913,17 +876,17 @@ async def delete_logger_setting(
 @router.get("/guild/{guild_id}/prefixes")
 async def get_guild_prefixes(
     guild_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get custom prefixes for a guild managed by the authenticated user."""
-    await _managed_guild(guild_id, authorization, session_id)
+    _, _, member = await api_auth._require_guild_manager(guild_id, session_id)
     pool = api_state._check_pool()
     rows = await pool.fetch(
         "SELECT prefix, author_id, time FROM guild_prefixes WHERE guild_id = $1 ORDER BY time",
         guild_id,
     )
     return {
+        "can_edit": member.guild_permissions.manage_messages,
         "prefixes": [
             {"prefix": r["prefix"], "author_id": r["author_id"], "time": str(r["time"])}
             for r in rows
@@ -935,19 +898,18 @@ async def get_guild_prefixes(
 async def add_guild_prefix(
     guild_id: int,
     payload: dict = Body(...),
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    """Add a custom prefix. Requires OAuth + Manage Server."""
-    me, _, _ = await api_auth._require_guild_manager(
-        guild_id, authorization, session_id
-    )
-    prefix = payload.get("prefix", "").strip()
+    """Add a custom prefix. Requires Manage Server and Manage Messages."""
+    me, _, member = await api_auth._require_guild_manager(guild_id, session_id)
+    if not member.guild_permissions.manage_messages:
+        raise HTTPException(403, "You need Manage Messages in this guild")
+    prefix = payload.get("prefix", "").strip().lower()
     if not prefix or len(prefix) > 10:
         raise HTTPException(400, "Prefix must be 1-10 characters")
     pool = api_state._check_pool()
     await pool.execute(
-        "INSERT INTO guild_prefixes (guild_id, prefix, author_id, time) VALUES ($1, $2, $3, NOW()) ON CONFLICT (guild_id, prefix) DO UPDATE SET author_id = EXCLUDED.author_id, time = NOW()",
+        "INSERT INTO guild_prefixes (guild_id, prefix, author_id, time) VALUES ($1, $2, $3, NOW()) ON CONFLICT DO NOTHING",
         guild_id,
         prefix,
         int(me["id"]),
@@ -961,12 +923,13 @@ async def add_guild_prefix(
 async def remove_guild_prefix(
     guild_id: int,
     payload: dict = Body(...),
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    """Remove a custom prefix. Requires OAuth + Manage Server."""
-    await api_auth._require_guild_manager(guild_id, authorization, session_id)
-    prefix = payload.get("prefix", "").strip()
+    """Remove a custom prefix. Requires Manage Server and Manage Messages."""
+    me, _, member = await api_auth._require_guild_manager(guild_id, session_id)
+    if not member.guild_permissions.manage_messages:
+        raise HTTPException(403, "You need Manage Messages in this guild")
+    prefix = payload.get("prefix", "").strip().lower()
     pool = api_state._check_pool()
     await pool.execute(
         "DELETE FROM guild_prefixes WHERE guild_id = $1 AND prefix = $2",
@@ -982,11 +945,10 @@ async def remove_guild_prefix(
 async def delete_guild_data(
     guild_id: int,
     table: str | None = Query(None),
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Delete all tracking data for a guild. Requires OAuth + Manage Server."""
-    await api_auth._require_guild_manager(guild_id, authorization, session_id)
+    await api_auth._require_guild_manager(guild_id, session_id)
     if api_state.bot_ref is None:
         raise HTTPException(503, "Bot not ready")
     pool = api_state._check_pool()
@@ -1023,10 +985,9 @@ async def delete_guild_data(
 @router.get("/guild/{guild_id}/anime-follows")
 async def get_anime_follows(
     guild_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    guild = await _managed_guild(guild_id, authorization, session_id)
+    _, guild, member = await api_auth._require_guild_manager(guild_id, session_id)
     rows = await api_state._check_pool().fetch(
         "SELECT id, title, anilist_id, announce_channel_id, mention_role_id, mention_everyone, "
         "next_airing_at, release_at, next_episode FROM notify_anime_follows "
@@ -1049,7 +1010,7 @@ async def get_anime_follows(
         ],
         "channels": [
             {"id": str(channel.id), "name": channel.name}
-            for channel in guild.text_channels
+            for channel in guild.text_channels if channel.permissions_for(member).view_channel
         ],
         "roles": [
             {"id": str(role.id), "name": role.name}
@@ -1092,10 +1053,9 @@ async def _dashboard_anime(query: str, *, suggest: bool = False):
 async def search_anime_follow(
     guild_id: int,
     q: str = Query(..., min_length=1, max_length=200),
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    await _managed_guild(guild_id, authorization, session_id)
+    await _managed_guild(guild_id, session_id)
     from extensions.settings.notify import anilist_notification_schedule, media_title
 
     media = await _dashboard_anime(q, suggest=True)
@@ -1116,10 +1076,9 @@ async def search_anime_follow(
 async def set_anime_follow(
     guild_id: int,
     payload: dict = Body(...),
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    guild = await _managed_guild(guild_id, authorization, session_id)
+    _, guild, member = await api_auth._require_guild_manager(guild_id, session_id)
     try:
         channel_id = int(payload.get("announce_channel_id") or 0)
         role_id = (
@@ -1139,8 +1098,17 @@ async def set_anime_follow(
         role_id and (everyone or role_id == guild_id or guild.get_role(role_id) is None)
     ):
         raise HTTPException(400, "Choose one role from this server or @everyone")
-    if await _resolve_guild_text_channel(guild, channel_id) is None:
+    from extensions.settings.notify import require_notification_access
+
+    channel = await _resolve_guild_text_channel(guild, channel_id)
+    if channel is None:
         raise HTTPException(400, "Announcement channel must belong to this server")
+    try:
+        require_notification_access(member, channel, role_id, everyone)
+    except commands.CheckFailure as error:
+        raise HTTPException(403, str(error)) from error
+    except commands.BadArgument as error:
+        raise HTTPException(400, str(error)) from error
     pool = api_state._check_pool()
     if follow_id is None:
         if not media_id or not 0 < media_id <= 2147483647:
@@ -1176,10 +1144,9 @@ async def set_anime_follow(
 async def delete_anime_follow(
     guild_id: int,
     follow_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    await _managed_guild(guild_id, authorization, session_id)
+    await _managed_guild(guild_id, session_id)
     result = await api_state._check_pool().execute(
         "DELETE FROM notify_anime_follows WHERE guild_id=$1 AND id=$2",
         guild_id,
@@ -1192,19 +1159,19 @@ async def delete_anime_follow(
 
 @router.get("/guild/{guild_id}/pending-deletions")
 async def guild_pending_deletions(
-    guild_id: int, authorization: str = Header(None),
+    guild_id: int,
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    await api_auth._require_guild_manager(guild_id, authorization, session_id)
+    await api_auth._require_guild_manager(guild_id, session_id)
     return await pending_status(api_state._check_pool(), guild_id, "guild")
 
 
 @router.post("/guild/{guild_id}/restore")
 async def restore_guild_data(
-    guild_id: int, authorization: str = Header(None),
+    guild_id: int,
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    await api_auth._require_guild_manager(guild_id, authorization, session_id)
+    await api_auth._require_guild_manager(guild_id, session_id)
     if api_state.bot_ref is None:
         raise HTTPException(503, "Bot not ready")
     result = await restore(api_state._check_pool(), guild_id, scope="guild")

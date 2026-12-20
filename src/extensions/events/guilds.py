@@ -495,6 +495,38 @@ class Guilds(Cog):
                     exc_info=True,
                 )
 
+    async def _initialize_guild_settings(self, guild_ids: list[int]) -> None:
+        # Only seed new settings rows. An empty prefix list can be intentional.
+        if self.bot.testing or not guild_ids:
+            return
+        rows = await self.bot.pool.fetch(
+            """
+            WITH new_guilds AS (
+                INSERT INTO guild_settings (guild_id)
+                SELECT id FROM unnest($1::bigint[]) AS guilds(id)
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM privacy_deletions
+                    WHERE scope = 'guild' AND subject_id = guilds.id AND full_account
+                      AND restored_at IS NULL AND expires_at > now()
+                )
+                ON CONFLICT DO NOTHING RETURNING guild_id
+            )
+            INSERT INTO guild_prefixes (guild_id, prefix, time)
+            SELECT guild_id, 'fish', now() FROM new_guilds
+            ON CONFLICT DO NOTHING RETURNING guild_id
+            """,
+            guild_ids,
+        )
+        for row in rows:
+            self.bot.db_cache.add_prefix(row["guild_id"], "fish")
+
+    @commands.Cog.listener("on_ready")
+    async def on_guild_settings_ready(self) -> None:
+        # Covers guilds added while offline and older ones without settings.
+        await self._initialize_guild_settings(
+            [guild.id for guild in self.bot.guilds if not is_operational_guild(guild)]
+        )
+
     @commands.Cog.listener("on_guild_join")
     async def on_guild_join(self, guild: discord.Guild):
         # If the retiring process is invited after the replacement is already
@@ -558,14 +590,7 @@ class Guilds(Cog):
             await self.guild_too_small(guild)
             return
 
-        # Server history is public by default.  Keep this row separate from
-        # the automation settings so a newly joined guild is visible even
-        # before an administrator opens the settings panel.
-        await self.bot.pool.execute(
-            "INSERT INTO guild_settings (guild_id, history_public) VALUES ($1, TRUE) "
-            "ON CONFLICT (guild_id) DO NOTHING",
-            guild.id,
-        )
+        await self._initialize_guild_settings([guild.id])
 
         embed = discord.Embed(title=guild.name, timestamp=discord.utils.utcnow())
         embed.set_author(
@@ -575,6 +600,8 @@ class Guilds(Cog):
 
         await self.post_guild(embed, guild)
 
+        if not self.bot.db_cache.guild_tracking_enabled(guild.id, "joins"):
+            return
         sql = """
         INSERT INTO guild_join_logs(guild_id, owner_id, added_by, time)
         VALUES($1, $2, $3, $4)

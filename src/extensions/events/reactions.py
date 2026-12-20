@@ -38,6 +38,8 @@ class ReactionLogs(Cog):
             return
         if payload.user_id == receiver_id:
             return
+        if not self.bot.db_cache.guild_tracking_enabled(guild_id, "reactions"):
+            return
 
         emoji_id = payload.emoji.id
         emoji_name = payload.emoji.name or str(payload.emoji)
@@ -52,6 +54,8 @@ class ReactionLogs(Cog):
         }
         fishie_id = getattr(getattr(self.bot, "user", None), "id", None)
         is_fishie_corn = is_corn and payload.user_id == fishie_id
+        if is_corn and not self.bot.db_cache.guild_tracking_enabled(guild_id, "corn"):
+            return
         is_fishie_special = (
             payload.user_id == fishie_id
             and is_special_reaction_target(receiver_id, guild_id)

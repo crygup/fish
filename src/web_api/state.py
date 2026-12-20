@@ -259,6 +259,7 @@ VALID_GUILD_OPTOUTS = {
     "downloads",
     "corn",
     "reactions",
+    "messages",
     "tags",
     "mudae",
 }

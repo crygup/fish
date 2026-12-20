@@ -121,9 +121,10 @@ class Tags(Cog):
         if result is None:
             raise commands.BadArgument("That tag does not exist.")
         row, _ = result
-        await self.bot.pool.execute(
-            "UPDATE tags SET uses = uses + 1 WHERE id = $1", row["id"]
-        )
+        if self.bot.db_cache.guild_tracking_enabled(ctx.guild.id, "tags"):
+            await self.bot.pool.execute(
+                "UPDATE tags SET uses = uses + 1 WHERE id = $1", row["id"]
+            )
         await ctx.send(
             str(row["content"]),
             allowed_mentions=discord.AllowedMentions.none(),
@@ -144,6 +145,7 @@ class Tags(Cog):
     @commands.guild_only()
     async def tag_create(self, ctx: GuildContext, name: str, *, content: str) -> None:
         """Create a tag owned by you."""
+        self._require_tag_tracking(ctx)
         name = self._clean_name(name)
         content = self._clean_content(content)
         if await self._name_taken(ctx.guild.id, name):
@@ -374,6 +376,7 @@ class Tags(Cog):
         self, ctx: GuildContext, member: discord.Member, tag_name: str
     ) -> None:
         """Transfer a tag to another member."""
+        self._require_tag_tracking(ctx)
         result = await self._resolve_tag(ctx.guild.id, tag_name)
         if result is None:
             raise commands.BadArgument("That tag does not exist.")
@@ -446,6 +449,7 @@ class Tags(Cog):
         if result is None:
             raise commands.BadArgument("That tag does not exist.")
         row, _ = result
+        self._require_tag_tracking(ctx)
         if row["claimed"]:
             raise commands.BadArgument("That tag is already claimed.")
         updated = await self.bot.pool.fetchrow(
@@ -483,6 +487,10 @@ class Tags(Cog):
             f"Updated **{escape_markdown(str(row['name']))}**.",
             allowed_mentions=discord.AllowedMentions.none(),
         )
+
+    def _require_tag_tracking(self, ctx: GuildContext) -> None:
+        if not self.bot.db_cache.guild_tracking_enabled(ctx.guild.id, "tags"):
+            raise commands.BadArgument("Tag tracking is disabled in this server.")
 
     @commands.Cog.listener("on_member_remove")
     async def _tag_member_remove(self, member: discord.Member) -> None:

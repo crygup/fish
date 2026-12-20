@@ -18,6 +18,7 @@ from discord.ext import commands
 
 from core import Cog
 from utils import plural
+from utils.channel_permissions import require_channel_access
 
 if TYPE_CHECKING:
     from extensions.context import GuildContext
@@ -289,6 +290,7 @@ class PurgeCog(Cog):
             amount = 100
 
         channel: PurgeChannels = flags.channel if flags.channel else ctx.channel  # type: ignore
+        require_channel_access(ctx.author, channel, "read_message_history", "manage_messages")
         confirmation_message: Optional[discord.Message] = None
         needs_confirmation = not flags.skip and (
             amount > 100 or (not amount_was_given and not has_filter_flags)
@@ -301,6 +303,7 @@ class PurgeCog(Cog):
             )
             if not confirmation_message:
                 return await ctx.send("Purge cancelled.")
+            require_channel_access(ctx.author, channel, "read_message_history", "manage_messages")
 
         async with ctx.typing():
             predicate = _message_predicate(ctx, flags)
@@ -422,6 +425,7 @@ class PurgeCog(Cog):
             amount = 100
 
         channel: PurgeChannels = flags.channel if flags.channel else ctx.channel  # type: ignore
+        require_channel_access(ctx.author, channel, "read_message_history", "manage_messages")
         confirmation_message: Optional[discord.Message] = None
         needs_confirmation = not flags.skip and (
             amount > 100 or (not amount_was_given and not has_filter_flags)
@@ -435,6 +439,7 @@ class PurgeCog(Cog):
             if not confirmation_message:
                 await ctx.send("Reaction purge cancelled.")
                 return
+            require_channel_access(ctx.author, channel, "read_message_history", "manage_messages")
 
         async with ctx.typing():
             if ctx.interaction is None or not ctx.interaction.response.is_done():

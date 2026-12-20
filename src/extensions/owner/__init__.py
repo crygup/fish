@@ -6,7 +6,7 @@ import difflib
 import os
 import re
 import time
-from pathlib import Path
+from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, Any, List, Literal, Optional, Union, cast
 from uuid import uuid4
 
@@ -14,7 +14,7 @@ import discord
 from discord.abc import Messageable
 from discord.ext import commands
 
-from core import Cog
+from core import Cog, is_operational_guild
 from core.currency import (
     EVERYTHING_AMOUNT,
     BalanceOverflow,
@@ -23,6 +23,7 @@ from core.currency import (
     InvalidAmount,
     parse_coin_amount,
 )
+from core.message_tracking import save_messages
 from extensions.fun.burger import add_burger_asset, remove_burger_asset
 from extensions.fun.minigames import add_word_bomb_words, normalize_word_bomb_words
 from utils import (
@@ -36,6 +37,8 @@ from utils import (
     render_user_badge,
     set_user_badge,
 )
+from utils.channel_permissions import require_channel_access
+from utils.converters import resolve_gif_page
 
 if TYPE_CHECKING:
     from core import Fishie
@@ -318,7 +321,6 @@ class Owner(Cog):
     def __init__(self, bot: Fishie):
         super().__init__()
         self.bot = bot
-        self._last_reload: float = time.time()
 
     @classmethod
     def _badge_emoji(cls, value: str) -> tuple[str, int | None, bool, str, bool]:
@@ -732,6 +734,193 @@ class Owner(Cog):
         """Owner-only development and maintenance commands."""
         await ctx.send_help(ctx.command)
 
+    @dev.command(
+        name="logmessages",
+        aliases=("backfillmessages",),
+        usage="[channel or server ID]",
+    )
+    @commands.guild_only()
+    @commands.max_concurrency(1, wait=False)
+    async def dev_logmessages(
+        self,
+        ctx: Context,
+        *,
+        channel: AllMsgbleChannels | int = commands.CurrentChannel,
+    ) -> None:
+        """Import opted-in history from a channel, thread, or server ID."""
+        if isinstance(channel, int):
+            guild = self.bot.get_guild(channel)
+            if guild is None or guild.unavailable:
+                raise commands.BadArgument("Fishie can't access that server.")
+            if ctx.guild != guild and guild.get_member(ctx.author.id) is None:
+                try:
+                    await guild.fetch_member(ctx.author.id)
+                except (discord.NotFound, discord.Forbidden):
+                    raise commands.BadArgument("You must be in that server.") from None
+            destination = f"server `{guild.id}`"
+        else:
+            require_channel_access(ctx.author, channel, "read_message_history")
+            guild = channel.guild
+            destination = channel.mention
+        guild_id = guild.id
+        cache = self.bot.db_cache
+        if is_operational_guild(guild_id) or not cache.guild_tracking_enabled(
+            guild_id, "messages"
+        ):
+            raise commands.BadArgument("Message tracking is disabled in this server.")
+        if not any(cache.message_tracking_users.values()):
+            raise commands.BadArgument("No users have opted into past message imports.")
+
+        started = discord.utils.utcnow()
+        status = await ctx.send(
+            f"Checking message history in {destination}…",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        scanned = saved = completed = skipped = failed = 0
+        last_update = time.monotonic()
+
+        def summary() -> str:
+            counts = f"Checked {scanned:,} messages in {destination} · Saved {saved:,} new or updated messages"
+            if isinstance(channel, int):
+                counts += f"\nChannels and threads: {completed:,} completed · {skipped:,} skipped · {failed:,} failed"
+            return counts
+
+        def check_tracking() -> None:
+            if not cache.guild_tracking_enabled(guild_id, "messages"):
+                raise commands.BadArgument(
+                    "Message tracking was disabled during the import."
+                )
+
+        def can_read(target: AllMsgbleChannels | discord.ForumChannel) -> bool:
+            if not isinstance(channel, int):
+                require_channel_access(ctx.author, target, "read_message_history")
+                return True
+            # Server imports use Fishie's access and only report aggregate counts.
+            if guild.me is None or (
+                isinstance(target, discord.Thread) and target.parent is None
+            ):
+                return False
+            permissions = target.permissions_for(guild.me)
+            return permissions.view_channel and permissions.read_message_history
+
+        async def import_channel(target: AllMsgbleChannels) -> bool:
+            nonlocal scanned, saved, last_update
+            history = target.history(limit=None, before=ctx.message, oldest_first=True)
+            try:
+                async for batch in discord.utils.as_chunks(history, 100):
+                    check_tracking()
+                    if not can_read(target):
+                        return False
+                    updated = await save_messages(
+                        self.bot, guild_id, batch, import_started=started
+                    )
+                    saved += updated
+                    scanned += len(batch)
+                    if time.monotonic() - last_update >= 15:
+                        last_update = time.monotonic()
+                        await status.edit(content=summary() + "…")
+                    check_tracking()
+            finally:
+                if isinstance(history, AsyncGenerator):
+                    await history.aclose()
+            return True
+
+        async def import_server() -> None:
+            pending: asyncio.Queue[AllMsgbleChannels | discord.ForumChannel] = (
+                asyncio.Queue()
+            )
+            seen: set[int] = set()
+
+            def enqueue(item: AllMsgbleChannels | discord.ForumChannel) -> None:
+                # A thread can move from active to archived during a long scan.
+                if item.id not in seen:
+                    seen.add(item.id)
+                    pending.put_nowait(item)
+
+            for item in guild.channels:
+                if isinstance(
+                    item,
+                    (
+                        discord.TextChannel,
+                        discord.VoiceChannel,
+                        discord.StageChannel,
+                        discord.ForumChannel,
+                    ),
+                ):
+                    enqueue(item)
+            for thread in guild.threads:
+                enqueue(thread)
+
+            async def add_archives(
+                parent: discord.TextChannel | discord.ForumChannel,
+            ) -> None:
+                archives = [parent.archived_threads(limit=None)]
+                if isinstance(parent, discord.TextChannel) and not parent.is_news():
+                    archives.append(
+                        parent.archived_threads(
+                            limit=None,
+                            private=True,
+                            joined=not parent.permissions_for(guild.me).manage_threads,
+                        )
+                    )
+                for archive in archives:
+                    check_tracking()
+                    async for thread in archive:
+                        check_tracking()
+                        enqueue(thread)
+
+            async def worker() -> None:
+                nonlocal completed, skipped, failed
+                while True:
+                    target = await pending.get()
+                    try:
+                        check_tracking()
+                        if not can_read(target):
+                            skipped += 1
+                            continue
+                        if not isinstance(target, discord.ForumChannel):
+                            if not await import_channel(target):
+                                skipped += 1
+                                continue
+                        if isinstance(
+                            target, (discord.TextChannel, discord.ForumChannel)
+                        ) and can_read(target):
+                            await add_archives(target)
+                        if not isinstance(target, discord.ForumChannel):
+                            completed += 1
+                    except (discord.Forbidden, discord.NotFound):
+                        skipped += 1
+                    except (discord.HTTPException, discord.RateLimited):
+                        failed += 1
+                    finally:
+                        pending.task_done()
+
+            # discord.py handles rate-limit buckets and retries. Bound how many
+            # history pages we fetch and write concurrently across the server.
+            try:
+                async with asyncio.TaskGroup() as group:
+                    workers = [group.create_task(worker()) for _ in range(3)]
+                    await pending.join()
+                    for task in workers:
+                        task.cancel()
+            except* commands.BadArgument as errors:
+                raise errors.exceptions[0]
+
+        try:
+            if isinstance(channel, int):
+                await import_server()
+            else:
+                await import_channel(channel)
+        except Exception:
+            await status.edit(
+                content=f"Import stopped after {scanned:,} messages. Saved {saved:,}."
+            )
+            raise
+        await status.edit(
+            content=summary() + ".",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
     @dev.group(name="burger", invoke_without_command=True)
     async def dev_burger(self, ctx: Context) -> None:
         """Manage the anime burger image catalogue."""
@@ -748,6 +937,7 @@ class Owner(Cog):
 
         try:
             async with ctx.typing():
+                image_url = await resolve_gif_page(ctx, image_url)
                 asset = await add_burger_asset(self.bot, image_url, source_url)
         except commands.BadArgument:
             raise
@@ -1004,7 +1194,7 @@ class Owner(Cog):
         if not normalised:
             return None
 
-        command = self.bot.get_command(value.strip().strip("`"))
+        command = self.bot.resolve_command_name(value)
         if command is None:
             command = next(
                 (
@@ -1408,69 +1598,43 @@ class Owner(Cog):
         await self.bot.change_presence(activity=activity)
         await ctx.send(f"Custom status updated to: {text}")
 
+    async def _management_result(self, ctx: Context, args: list[str]) -> None:
+        result = await self.bot.reload_manager.execute(args)
+        pages = commands.Paginator(prefix=None, suffix=None, max_size=3800)
+        for line in result.splitlines():
+            for offset in range(0, max(1, len(line)), 3600):
+                pages.add_line(line[offset:offset+3600])
+        for page in pages.pages:
+            message = await ctx.send(
+                embed=discord.Embed(
+                    title=f"Fishie · {args[0].title()}",
+                    description=page,
+                    color=self.bot.embedcolor,
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            if args[0] == "restart" and result.startswith(("Restart scheduled.", "Restarting now.")):
+                self.bot.reload_manager.restart_message = (message.channel.id, message.id)
+
     @commands.command(name="shutdown")
     async def shutdown(self, ctx: Context) -> None:
-        """Gracefully stop Fishie so Docker can restart it."""
-        message = await ctx.send("Restarting Fishie...")
-        await self.bot.pool.execute(
-            """
-            INSERT INTO bot_restart_state (
-                singleton,
-                channel_id,
-                message_id,
-                requested_at
-            )
-            VALUES (TRUE, $1, $2, now())
-            ON CONFLICT (singleton) DO UPDATE
-            SET channel_id = EXCLUDED.channel_id,
-                message_id = EXCLUDED.message_id,
-                requested_at = EXCLUDED.requested_at
-            """,
-            message.channel.id,
-            message.id,
-        )
-        await asyncio.sleep(1)
-        await self.bot.close()
+        """Wait for active work before restarting Fishie."""
+        await self._management_result(ctx, ["restart"])
 
-    @commands.command(name="reload")
-    async def reload(self, ctx: Context, *extensions: str):
-        """Reload extensions. '~' reloads all. No args reloads recently modified."""
+    @dev.command(name="restart")
+    async def dev_restart(
+        self, ctx: Context, mode: Literal["safe", "cancel", "force"] = "safe"
+    ) -> None:
+        """Drain active work, cancel a scheduled restart, or force an immediate restart."""
+        await self._management_result(ctx, ["restart", mode])
 
-        if extensions == ("~",):
-            extensions = tuple(self.bot._extensions)
-
-        if not extensions:
-            modified = []
-            extension_root = Path(__file__).resolve().parents[1]
-            for ext in self.bot._extensions:
-                pkg_dir = extension_root / ext.split(".", 1)[1]
-                if not pkg_dir.is_dir():
-                    continue
-                for py_file in pkg_dir.rglob("*.py"):
-                    if py_file.stat().st_mtime > self._last_reload:
-                        modified.append(ext)
-                        break
-
-            if not modified:
-                await ctx.send("No extensions modified since last reload.")
-                return
-
-            extensions = tuple(modified)
-
-        results = []
-        for ext in extensions:
-            if ext not in self.bot.extensions:
-                results.append(f"\u274c `{ext}` not loaded")
-                continue
-            try:
-                await self.bot.reload_extension(ext)
-                results.append(f"\U0001f504 `{ext}`")
-            except Exception as e:
-                results.append(f"\u274c `{ext}` \n```{e}```")
-
-        self._last_reload = time.time()
-        e = discord.Embed(color=self.bot.embedcolor, description="\n".join(results))
-        await ctx.send(embed=e)
+    @commands.command(name="reload", usage="[target... | pending | status | history | rollback | catalog]")
+    async def reload(self, ctx: Context, *targets: str) -> None:
+        """Apply compatible code changes, inspect pending work, or restore the last code revision."""
+        args = list(targets)
+        if not args or args[0] not in {"pending", "status", "history", "rollback", "catalog"}:
+            args.insert(0, "reload")
+        await self._management_result(ctx, args)
 
     async def cog_check(self, ctx: commands.Context[Fishie]) -> bool:
         if await ctx.bot.is_owner(ctx.author):

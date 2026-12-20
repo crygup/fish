@@ -8,7 +8,16 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import Cog
-from core.deletions import deletion, delete_account, restore, invalidate, RESTORE_NOTICE
+from core.cache import guild_category
+from core.deletions import (
+    RESTORE_NOTICE,
+    delete_account,
+    delete_statuses,
+    deletion,
+    invalidate,
+    restore,
+)
+from core.message_tracking import set_message_tracking
 from utils import AuthorLayoutView, interaction_only, to_image
 from utils.formats import plural
 
@@ -29,6 +38,53 @@ format_table = {
     "emoji_stats": "author_id",
     "download_stats": "user_id",
 }
+
+
+class MessageTrackingView(AuthorLayoutView):
+    """Only the account owner can opt into collection or historical imports."""
+
+    def __init__(self, ctx: Context) -> None:
+        super().__init__(ctx, timeout=180)
+        self._render()
+
+    def _render(self) -> None:
+        self.clear_items()
+        cache = self.ctx.bot.db_cache
+        self.enabled = self.ctx.author.id in cache.message_tracking_users
+        paused = self.ctx.author.id in cache.tracking_disabled_users
+        state = "On" if self.enabled and not paused else "Off"
+        label = "Turn off" if self.enabled else "Turn on"
+        if paused and self.enabled:
+            label = "Remove opt-in"
+        button = discord.ui.Button(
+            label=label,
+            style=(
+                discord.ButtonStyle.danger
+                if self.enabled
+                else discord.ButtonStyle.success
+            ),
+        )
+        button.callback = self._toggle
+        self.add_item(
+            discord.ui.Container(
+                discord.ui.TextDisplay(f"## Message tracking\n**Status:** {state}"),
+                discord.ui.ActionRow(button),
+                accent_color=self.ctx.bot.embedcolor,
+            )
+        )
+
+    async def _toggle(self, interaction: discord.Interaction) -> None:
+        cache = self.ctx.bot.db_cache
+        if not self.enabled and self.ctx.author.id in cache.tracking_disabled_users:
+            await interaction.response.send_message(
+                "Enable global tracking in `settings tracking` first.", ephemeral=True
+            )
+            return
+        await set_message_tracking(
+            self.ctx.bot, self.ctx.author.id, enabled=not self.enabled
+        )
+        self._render()
+        await interaction.response.edit_message(view=self)
 
 
 class ReactionTrackingView(discord.ui.LayoutView):
@@ -228,6 +284,8 @@ class DropdownView(AuthorLayoutView):
         )
 
 
+_VOICE_LABEL = "Voice calls, screen sharing, mutes, deafens and music"
+
 TRACKING_CATEGORY_LABELS: dict[str, str] = {
     "avatar": "Avatars",
     "username": "Usernames",
@@ -236,6 +294,7 @@ TRACKING_CATEGORY_LABELS: dict[str, str] = {
     "nickname": "Nicknames",
     "discrim": "Discriminators",
     "joins": "Server joins",
+    "voice": _VOICE_LABEL,
     "xp": "XP and message counts",
     "commands": "Command usage",
     "status": "Presence status",
@@ -270,7 +329,8 @@ _DELETE_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
     "discrim": (("discrim_logs", "user_id"),),
     "discriminators": (("discrim_logs", "user_id"),),
     "joins": (("member_join_logs", "member_id"),),
-    "status": (("user_status_history", "user_id"), ("user_statuses", "user_id")),
+    "voice": (("voice_sessions", "user_id"), ("voice_plays", "user_id")),
+    "status": (("user_status_history", "user_id"), ("user_status_active", "user_id"), ("user_statuses", "user_id")),
     "commands": (("command_logs", "user_id"),),
     "xp": (("message_xp", "user_id"),),
     "pokemon": (("pokemon_solves", "user_id"), ("pokemon_guesses", "author_id")),
@@ -278,6 +338,7 @@ _DELETE_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
     "emoji": (("emoji_stats", "author_id"),),
     "downloads": (("download_stats", "user_id"), ("download_events", "user_id")),
     "reactions": (("reaction_logs", "giver_id"), ("reaction_logs", "receiver_id")),
+    "messages": (("tracked_messages", "user_id"),),
     "games": (
         ("game_2048_stats", "user_id"),
         ("game_2048_games", "user_id"),
@@ -305,6 +366,7 @@ _DELETE_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 _DELETE_ALIASES = {
+    "display-name": "display_name",
     "avatars": "avatar",
     "display-names": "display_name",
     "display names": "display_name",
@@ -312,9 +374,11 @@ _DELETE_ALIASES = {
     "server-tags": "servertag",
     "discriminator": "discriminators",
     "join": "joins",
+    "calls": "voice",
     "game": "games",
     "game-history": "games",
     "reaction": "reactions",
+    "message": "messages",
     "download": "downloads",
     "commands": "commands",
 }
@@ -330,6 +394,7 @@ _DELETE_CATEGORY_OPTIONS: tuple[tuple[str, str], ...] = (
     ("Server tags", "servertag"),
     ("Discriminators", "discriminator"),
     ("Server joins", "joins"),
+    (_VOICE_LABEL, "voice"),
     ("Status history", "status"),
     ("Command logs", "commands"),
     ("XP history", "xp"),
@@ -338,24 +403,34 @@ _DELETE_CATEGORY_OPTIONS: tuple[tuple[str, str], ...] = (
     ("Emoji statistics", "emoji"),
     ("Download statistics", "downloads"),
     ("Reaction history", "reactions"),
+    ("Message history", "messages"),
     ("Game statistics", "games"),
     ("Currency history", "currency"),
 )
+
+_LOG_CHOICES = [
+    app_commands.Choice(name=label, value=value)
+    for label, value in _DELETE_CATEGORY_OPTIONS
+]
+_ENTRY_CHOICES = [c for c in _LOG_CHOICES if c.value not in {"messages", "voice"}]
 
 _SERVER_DELETE_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
     "avatars": (("guild_avatars", "guild_id"),),
     "icons": (("guild_icons", "guild_id"),),
     "names": (("guild_name_logs", "guild_id"),),
     "joins": (("member_join_logs", "guild_id"), ("guild_join_logs", "guild_id")),
-    "status": (("user_status_history", "guild_id"), ("user_statuses", "guild_id")),
+    "voice": (("voice_sessions", "guild_id"), ("voice_plays", "guild_id")),
+    "status": (("user_status_history", "guild_id"), ("user_status_active", "guild_id"), ("user_statuses", "guild_id")),
     "commands": (("command_logs", "guild_id"),),
     "emoji": (("emoji_stats", "guild_id"),),
     "downloads": (("download_events", "guild_id"),),
     "corn": (("corn_reacts", "guild_id"),),
     "reactions": (("reaction_logs", "guild_id"),),
+    "messages": (("tracked_messages", "guild_id"),),
     "tags": (("tags", "guild_id"),),
     "mudae": (
         ("mudae_wishes", "guild_id"),
+        ("mudae_recent_claims", "guild_id"),
         ("mudae_timers", "guild_id"),
         ("mudae_series_bundles", "guild_id"),
         ("mudae_series", "source_guild_id"),
@@ -365,16 +440,20 @@ _SERVER_DELETE_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
         ("guild_icons", "guild_id"),
         ("guild_name_logs", "guild_id"),
         ("member_join_logs", "guild_id"),
+        ("voice_sessions", "guild_id"),
+        ("voice_plays", "guild_id"),
         ("guild_join_logs", "guild_id"),
-        ("user_status_history", "guild_id"),
+        ("user_status_history", "guild_id"), ("user_status_active", "guild_id"),
         ("user_statuses", "guild_id"),
         ("command_logs", "guild_id"),
         ("emoji_stats", "guild_id"),
         ("download_events", "guild_id"),
         ("corn_reacts", "guild_id"),
         ("reaction_logs", "guild_id"),
+        ("tracked_messages", "guild_id"),
         ("tags", "guild_id"),
         ("mudae_wishes", "guild_id"),
+        ("mudae_recent_claims", "guild_id"),
         ("mudae_timers", "guild_id"),
         ("mudae_series_bundles", "guild_id"),
         ("mudae_series", "source_guild_id"),
@@ -387,12 +466,14 @@ _SERVER_DELETE_CATEGORY_OPTIONS: tuple[tuple[str, str], ...] = (
     ("Icons", "icons"),
     ("Server names", "names"),
     ("Member joins", "joins"),
+    (_VOICE_LABEL, "voice"),
     ("Status history", "status"),
     ("Command logs", "commands"),
     ("Emoji statistics", "emoji"),
     ("Download statistics", "downloads"),
     ("Corn reactions", "corn"),
     ("Reaction history", "reactions"),
+    ("Message history", "messages"),
     ("Server tags", "tags"),
     ("Mudae data", "mudae"),
 )
@@ -422,6 +503,10 @@ class TrackingCategorySelect(discord.ui.Select):
                     ),
                 )
             )
+        options.append(discord.SelectOption(
+            label="Message tracking…", value="messages",
+            description="Manage message content separately from All",
+        ))
         super().__init__(
             placeholder="Choose tracking to enable or disable",
             min_values=1,
@@ -432,6 +517,8 @@ class TrackingCategorySelect(discord.ui.Select):
     def refresh_options(self) -> None:
         for option in self.options:
             key = option.value
+            if key == "messages":
+                continue
             option.emoji = (
                 "\u26aa"
                 if key == "all" and self.parent_view.all_state() is None
@@ -444,6 +531,11 @@ class TrackingCategorySelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         value = self.values[0] if self.values else ""
+        if value == "messages":
+            await interaction.response.send_message(
+                view=MessageTrackingView(self.parent_view.ctx), ephemeral=True
+            )
+            return
         await self.parent_view.toggle_category(value)
         self.refresh_options()
         await interaction.response.edit_message(
@@ -594,6 +686,8 @@ class TrackingSettingsView(AuthorLayoutView):
         self.ctx.bot.db_cache.set_tracking_enabled(
             self.ctx.author.id, self.tracking_enabled
         )
+        if self.tracking_enabled:
+            self.ctx.bot.dispatch("voice_tracking_enabled", self.ctx.author.id, None)
         self._render()
         await interaction.response.edit_message(
             view=self, allowed_mentions=discord.AllowedMentions.none()
@@ -610,6 +704,7 @@ class TrackingSettingsView(AuthorLayoutView):
                 self.ctx.author.id,
             )
             cache.set_tracking_consent(self.ctx.author.id)
+            self.ctx.bot.dispatch("voice_tracking_enabled", self.ctx.author.id, None)
         self._render()
         await interaction.response.edit_message(
             view=self, allowed_mentions=discord.AllowedMentions.none()
@@ -638,6 +733,7 @@ class TrackingSettingsView(AuthorLayoutView):
                 self.ctx.author.id,
             )
             self.ctx.bot.db_cache.set_tracking_consent(self.ctx.author.id)
+            self.ctx.bot.dispatch("voice_tracking_enabled", self.ctx.author.id, None)
         self._render()
         await interaction.response.edit_message(
             view=self, allowed_mentions=discord.AllowedMentions.none()
@@ -651,6 +747,8 @@ class TrackingSettingsView(AuthorLayoutView):
             self.currency_tracking_enabled = target
             self.reaction_tracking_enabled = target
             self.opted_out = set() if target else set(_TRACKING_DB_ITEMS)
+            if not target and self.ctx.author.id in self.ctx.bot.db_cache.message_tracking_users:
+                await set_message_tracking(self.ctx.bot, self.ctx.author.id, enabled=False)
             await self._save_settings(
                 tracking_enabled=target,
                 game_tracking_enabled=target,
@@ -717,19 +815,24 @@ class TrackingSettingsView(AuthorLayoutView):
         else:
             cache.disable_reaction_tracking(self.ctx.author.id)
         cache.opted_out[self.ctx.author.id] = sorted(self.opted_out)
+        if key in {"all", "voice"} and self.category_enabled("voice"):
+            self.ctx.bot.dispatch("voice_tracking_enabled", self.ctx.author.id, None)
         self._render()
 
 
 SERVER_TRACKING_CATEGORY_LABELS: dict[str, str] = {
+    "avatar": "Server avatar history",
     "icon": "Server icon history",
     "name": "Server name history",
     "joins": "Member join history",
+    "voice": _VOICE_LABEL,
     "status": "Member status history",
     "commands": "Server command logs",
     "emoji": "Emoji statistics",
     "downloads": "Download statistics",
     "corn": "Corn reactions",
     "reactions": "Reaction history",
+    "messages": "Message history",
     "tags": "Server tags",
     "mudae": "Mudae wishes and timers",
 }
@@ -759,6 +862,7 @@ class GuildTrackingCategorySelect(discord.ui.Select):
             min_values=1,
             max_values=1,
             options=options,
+            disabled=not parent.tracking_enabled,
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
@@ -789,7 +893,7 @@ class GuildTrackingSettingsView(AuthorLayoutView):
         self.guild_ctx = ctx
         self.tracking_enabled = tracking_enabled
         self.history_public = history_public
-        self.opted_out = opted_out
+        self.opted_out = {guild_category(item) for item in opted_out}
         self.status = discord.ui.TextDisplay("")
         self._render()
 
@@ -906,7 +1010,7 @@ class GuildTrackingSettingsView(AuthorLayoutView):
                 sorted(self.opted_out),
             )
         elif key in SERVER_TRACKING_CATEGORY_LABELS:
-            target = not self.category_enabled(key)
+            target = key in self.opted_out
             if target:
                 self.opted_out.discard(key)
             else:
@@ -923,6 +1027,8 @@ class GuildTrackingSettingsView(AuthorLayoutView):
         self.guild_ctx.bot.db_cache.set_guild_tracking_enabled(
             self.guild_ctx.guild.id, self.tracking_enabled
         )
+        if key in {"all", "voice"} and self.category_enabled("voice"):
+            self.guild_ctx.bot.dispatch("voice_tracking_enabled", None, self.guild_ctx.guild.id)
         self._render()
 
     async def _toggle_tracking(self, interaction: discord.Interaction) -> None:
@@ -936,6 +1042,8 @@ class GuildTrackingSettingsView(AuthorLayoutView):
         self.guild_ctx.bot.db_cache.set_guild_tracking_enabled(
             self.guild_ctx.guild.id, self.tracking_enabled
         )
+        if self.tracking_enabled:
+            self.guild_ctx.bot.dispatch("voice_tracking_enabled", None, self.guild_ctx.guild.id)
         self._render()
         await interaction.response.edit_message(
             view=self, allowed_mentions=discord.AllowedMentions.none()
@@ -1091,6 +1199,8 @@ class Logging(Cog):
         result = await restore(self.bot.pool, subject, scope=scope)
         await invalidate(self.bot, {"scope": scope, "id": subject, "full": True, "restored": True})
         text = f"Restored {result['restored']:,} {plural(result['restored'], return_count=False):record}."
+        if result["skipped"]:
+            text += f" Kept newer data for {result['skipped']:,} {plural(result['skipped'], return_count=False):record}."
         if result["pending"]:
             text += f" Still pending: {result['pending']:,} {plural(result['pending'], return_count=False):record}, due to expired tasks, current data conflicts or another deletion request."
         await ctx.send(text, ephemeral=ctx.interaction is not None, allowed_mentions=discord.AllowedMentions.none())
@@ -1104,7 +1214,7 @@ class Logging(Cog):
             "## Delete saved data\n\n"
             "Use `settings delete all` to delete your entire Fishie account "
             "(including wallet, inventory, linked accounts and settings), or choose a category such as `avatar`, `username`, `joins`, "
-            "`downloads`, `reactions`, `games`, or `currency`.\n\n"
+            "`voice`, `downloads`, `reactions`, `messages`, `games`, or `currency`.\n\n"
             "Deleted data is hidden immediately and can be restored for 31 days with `settings restore`.\n\n"
             "Individual records can be removed with `settings delete avatar <id>` "
             "or the matching category command. Every deletion requires confirmation.\n\n"
@@ -1157,6 +1267,8 @@ class Logging(Cog):
         choices: list[app_commands.Choice[int]] = []
         specs = _DELETE_SPECS.get(category, ())
         for table, column in specs:
+            if table == "user_statuses":
+                continue  # Last-seen cache entries do not have history IDs.
             try:
                 rows = await self.bot.pool.fetch(
                     f"SELECT id FROM {table} WHERE {column} = $1 "
@@ -1209,6 +1321,8 @@ class Logging(Cog):
 
     async def _delete_user_category(self, user_id: int, category: str) -> int:
         async with deletion(self.bot.pool, user_id) as conn:
+            if category == "status":
+                return await delete_statuses(conn, user_id)
             deleted = 0
             seen: set[tuple[str, str]] = set()
             for table, column in _DELETE_SPECS[category]:
@@ -1230,6 +1344,12 @@ class Logging(Cog):
                 await conn.execute(
                     "DELETE FROM reaction_tracking WHERE user_id = $1", user_id
                 )
+            elif category == "messages":
+                await conn.execute(
+                    "DELETE FROM message_tracking WHERE user_id = $1", user_id
+                )
+        if category == "messages":
+            self.bot.db_cache.message_tracking_users.pop(user_id, None)
         return deleted
 
     async def _confirm_delete_categories(
@@ -1262,6 +1382,39 @@ class Logging(Cog):
             removed += await self._delete_user_category(ctx.author.id, category)
         await prompt.edit(content=f"Deleted {removed:,} saved record(s). {RESTORE_NOTICE}")
 
+    @settings_delete.command(name="account")
+    async def settings_delete_account(self, ctx: Context) -> None:
+        """Delete your entire Fishie account after confirmation. Restorable for 31 days."""
+        await self.settings_delete_all(ctx)
+
+    @settings_delete.command(name="log")
+    @app_commands.describe(category="Which history to delete after confirmation.")
+    @app_commands.choices(category=_LOG_CHOICES)
+    async def settings_delete_log(self, ctx: Context, category: str) -> None:
+        """Delete one category of saved data. Restorable for 31 days."""
+        if not self._delete_category(category):
+            raise commands.BadArgument("Select a log category.")
+        await self.settings_delete_all(ctx, category)
+
+    @settings_delete.command(name="entry")
+    @app_commands.describe(category="Log containing the entry.", id="Your saved record ID.")
+    @app_commands.choices(category=_ENTRY_CHOICES)
+    async def settings_delete_entry(self, ctx: Context, category: str, id: int) -> None:
+        """Review and delete a single entry from your saved history."""
+        selected = self._delete_category(category)
+        if not selected or selected in {"messages", "voice"}:
+            raise commands.BadArgument("Select a log with individual entries.")
+        await self._delete_single_record(ctx, selected, id)
+
+    @settings_delete_entry.autocomplete("id")
+    async def settings_delete_entry_choices(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[int]]:
+        category = self._delete_category(interaction.namespace.category)
+        if not category or category in {"messages", "voice"}:
+            return []
+        return await self._delete_id_choices(interaction, current, category)
+
     @settings_delete.command(name="all")
     @app_commands.describe(
         category="Optional category to delete instead of everything."
@@ -1274,8 +1427,8 @@ class Logging(Cog):
         if category and selected is None:
             raise commands.BadArgument(
                 "Unknown category. Use avatar, username, display-name, nickname, "
-                "servertag, discrim, joins, status, commands, xp, pokemon, corn, "
-                "emoji, downloads, reactions, games, or currency."
+                "servertag, discrim, joins, voice, status, commands, xp, pokemon, corn, "
+                "emoji, downloads, reactions, messages, games, or currency."
             )
         if selected is None:
             prompt = await ctx.prompt(
@@ -1307,6 +1460,8 @@ class Logging(Cog):
         specs = _DELETE_SPECS[category]
         rows: list[Any] = []
         for table, column in specs:
+            if table == "user_statuses":
+                continue
             # Every individual command currently exposed by this group uses a
             # serial/identity ``id`` column.  A missing table/column is handled
             # as an absent record rather than leaking a database error.
@@ -1361,6 +1516,9 @@ class Logging(Cog):
         await prompt.edit(content="Deleting the selected record…", view=None)
         removed = 0
         async with deletion(self.bot.pool, ctx.author.id) as conn:
+            if category == "status":
+                removed = await delete_statuses(conn, ctx.author.id, record_id)
+                specs = ()
             for table, column in specs:
                 result = await conn.execute(
                     f"DELETE FROM {table} WHERE {column} = $1 AND id = $2",
@@ -1624,7 +1782,7 @@ class Logging(Cog):
             ephemeral=ctx.interaction is not None,
         )
 
-    @settings.group(name="server", invoke_without_command=True)
+    @settings.group(name="server", fallback="view", invoke_without_command=True)
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     @app_commands.allowed_installs(guilds=True)
@@ -1641,6 +1799,93 @@ class Logging(Cog):
             allowed_mentions=discord.AllowedMentions.none(),
             ephemeral=ctx.interaction is not None,
         )
+
+    @settings_server.command(name="restore")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def settings_server_restore(self, ctx: GuildContext) -> None:
+        """Restore server data pending deletion from the last 31 days."""
+        await self.settings_restore(ctx, server=True)
+
+    @settings_server.command(name="auto-download")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def config_auto_download(self, ctx: GuildContext) -> None:
+        """Choose, change or remove the automatic download channel."""
+        await self._edit_server_destination(ctx, "auto_download")
+
+    @settings_server.command(name="auto-upload")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def config_auto_upload(self, ctx: GuildContext) -> None:
+        """Choose the upload channel and media filters."""
+        await self._edit_server_destination(ctx, "auto_upload")
+
+    @settings_server.command(name="poketwo")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def config_poketwo(self, ctx: GuildContext) -> None:
+        """Choose or remove the Pokétwo auto-solving channel."""
+        await self._edit_server_destination(ctx, "poketwo")
+
+    @settings_server.command(name="dehoist")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def config_dehoist(self, ctx: GuildContext) -> None:
+        """Manage automatic nickname dehoisting."""
+        await self.settings_server_manage(ctx, "dehoist")
+
+    @settings_server.command(name="clownboard")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def config_clownboard(self, ctx: GuildContext) -> None:
+        """Manage the server clownboard."""
+        await self.settings_server_manage(ctx, "clownboard")
+
+    @settings_server.command(name="pinboard")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def config_pinboard(self, ctx: GuildContext) -> None:
+        """Manage the server pinboard."""
+        await self.settings_server_manage(ctx, "pinboard")
+
+    @settings_server.command(name="custom-role")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    async def config_custom_role(self, ctx: GuildContext) -> None:
+        """View custom role setup options."""
+        await self.settings_server_manage(ctx, "custom-role")
+
+    @settings_server.command(name="honeypot")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    @commands.has_guild_permissions(manage_channels=True, ban_members=True)
+    @app_commands.describe(
+        action="Manage a honeypot or set up an additional channel.",
+        channel="The honeypot to manage, or the channel to enable for setup.",
+        destination="Where to move the selected honeypot and its warning.",
+    )
+    async def config_honeypot(
+        self, ctx: GuildContext,
+        action: Literal["edit", "list", "setup", "move", "disable"] = "edit",
+        channel: discord.TextChannel | None = None,
+        destination: discord.TextChannel | None = None,
+    ) -> None:
+        """Manage honeypot channels and customize their warnings."""
+        from extensions.moderation.honeypot import show_honeypots
+
+        await show_honeypots(ctx, action, channel, destination)
+
+    @settings_server.command(name="snipe")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
+    @app_commands.describe(history="Type of message history.", action="Enable or disable tracking.")
+    async def config_snipe(
+        self, ctx: GuildContext, history: Literal["deleted", "edited"], action: Literal["enable", "disable"]
+    ) -> None:
+        """Enable or disable deleted or edited message history."""
+        kind = "snipe" if history == "deleted" else "editsnipe"
+        await self.settings_server_manage(ctx, kind, arguments=action)
 
     @settings_server.command(name="manage", extras={"usage": "<feature> [arguments]"})
     @commands.guild_only()
@@ -1661,13 +1906,7 @@ class Logging(Cog):
         *,
         arguments: str | None = None,
     ) -> None:
-        """Manage server features from one guild-only command surface.
-
-        Discord only permits one nested subcommand group.  ``settings server``
-        is therefore a hybrid group and ``manage`` accepts the feature name as
-        an argument, yielding ``/settings server manage feature:<name>`` while
-        retaining the natural text form ``fish settings server manage <name>``.
-        """
+        """Manage a server feature by name or open the settings panel."""
         if not feature:
             await self._send_server_settings_panel(ctx)
             return
@@ -1675,37 +1914,10 @@ class Logging(Cog):
         kind = feature.casefold().strip().replace("_", "-")
         # These settings already share the channel/media picker implementation
         # used by ``settings server`` and ``settings edit``.
-        honeypot_action = (arguments or "").strip().casefold()
-        if kind == "honeypot" and honeypot_action in {
-            "setup",
-            "remove",
-            "delete",
-            "disable",
-        }:
-            if not (
-                ctx.author.guild_permissions.manage_channels
-                and ctx.author.guild_permissions.ban_members
-            ):
-                raise commands.MissingPermissions(["manage_channels", "ban_members"])
-            if ctx.guild.me is None or not (
-                ctx.guild.me.guild_permissions.manage_channels
-                and ctx.guild.me.guild_permissions.ban_members
-            ):
-                raise commands.BotMissingPermissions(["manage_channels", "ban_members"])
-            moderation = self.bot.get_cog("Moderation")
-            if moderation is None:
-                raise commands.BadArgument(
-                    "Moderation management is unavailable right now."
-                )
-            command = getattr(moderation, "honeypot", None)
-            if honeypot_action in {"remove", "delete", "disable"}:
-                command = getattr(moderation, "honeypot_remove", None)
-            callback = getattr(command, "callback", None)
-            if callback is None:
-                raise commands.BadArgument(
-                    "Honeypot management is unavailable right now."
-                )
-            await callback(moderation, ctx)
+        if kind == "honeypot":
+            from extensions.moderation.honeypot import show_honeypots
+
+            await show_honeypots(ctx, (arguments or "manage").strip().casefold())
             return
 
         destination_kinds = {
@@ -1721,7 +1933,6 @@ class Logging(Cog):
             "poketwo": "poketwo",
             "auto-solve": "poketwo",
             "autosolve": "poketwo",
-            "honeypot": "honeypot",
         }
         if kind in destination_kinds:
             await self._edit_server_destination(ctx, destination_kinds[kind])
@@ -1762,24 +1973,6 @@ class Logging(Cog):
             if callback is None:
                 raise commands.BadArgument(
                     "Dehoist management is unavailable right now."
-                )
-            await callback(moderation, ctx)
-            return
-
-        if kind == "honeypot":
-            if not (
-                ctx.author.guild_permissions.manage_channels
-                and ctx.author.guild_permissions.ban_members
-            ):
-                raise commands.MissingPermissions(["manage_channels", "ban_members"])
-            action = honeypot_action
-            command = getattr(moderation, "honeypot", None)
-            if action in {"remove", "delete", "disable"}:
-                command = getattr(moderation, "honeypot_remove", None)
-            callback = getattr(command, "callback", None)
-            if callback is None:
-                raise commands.BadArgument(
-                    "Honeypot management is unavailable right now."
                 )
             await callback(moderation, ctx)
             return
@@ -1883,11 +2076,15 @@ class Logging(Cog):
     @commands.has_guild_permissions(manage_guild=True)
     @app_commands.allowed_installs(guilds=True)
     @app_commands.allowed_contexts(guilds=True)
-    @app_commands.describe(category="Optional server-data category.")
+    @app_commands.describe(category="Which saved server data to remove after confirmation.")
+    @app_commands.choices(category=[
+        app_commands.Choice(name=label, value=value)
+        for label, value in _SERVER_DELETE_CATEGORY_OPTIONS
+    ])
     async def settings_server_delete(
         self, ctx: GuildContext, category: str | None = None
     ) -> None:
-        """Explain how administrators delete saved server data."""
+        """Review and delete a category of server data, or all server data."""
         if category:
             await self.settings_server_delete_all(ctx, category)
             return
@@ -1895,7 +2092,7 @@ class Logging(Cog):
             "## Delete server data\n\n"
             "Use `settings server delete all` to review all saved server records, "
             "or specify a category such as `avatars`, `icons`, `names`, `joins`, "
-            "`status`, `commands`, `emoji`, `downloads`, `corn`, `reactions`, "
+            "`voice`, `status`, `commands`, `emoji`, `downloads`, `corn`, `reactions`, "
             "`tags`, or `mudae`. Every deletion requires confirmation."
         )
         view = discord.ui.LayoutView(timeout=300)
@@ -1910,12 +2107,6 @@ class Logging(Cog):
             ephemeral=ctx.interaction is not None,
             allowed_mentions=discord.AllowedMentions.none(),
         )
-
-    @settings_server_delete.autocomplete("category")
-    async def settings_server_delete_category_autocomplete(
-        self, _interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return self._category_choices(current, _SERVER_DELETE_CATEGORY_OPTIONS)
 
     async def _server_delete_counts(
         self, guild_id: int, category: str | None
@@ -1969,6 +2160,8 @@ class Logging(Cog):
                         continue
                 self.bot.db_cache.set_guild_history_public(guild_id, True)
                 self.bot.db_cache.guild_tracking_disabled.discard(guild_id)
+        if category == "all":
+            self.bot.cached_honeypots.pop(guild_id, None)
         return deleted
 
     async def settings_server_delete_all(
@@ -1979,7 +2172,7 @@ class Logging(Cog):
         if normalized not in _SERVER_DELETE_SPECS:
             raise commands.BadArgument(
                 "Unknown server-data category. Use avatars, icons, names, joins, "
-                "status, commands, emoji, downloads, corn, reactions, tags, or mudae."
+                "voice, status, commands, emoji, downloads, corn, reactions, messages, tags, or mudae."
             )
         if normalized == "all":
             counts = await self._server_delete_counts(ctx.guild.id, None)
@@ -2086,6 +2279,12 @@ class Logging(Cog):
         )
 
     async def _edit_server_destination(self, ctx: GuildContext, kind: str) -> None:
+        if kind == "honeypot":
+            from extensions.moderation.honeypot import show_honeypots
+
+            await show_honeypots(ctx)
+            return
+
         from .server import (
             ServerSettingsView,
             _AutoReactionChannelsView,
@@ -2186,6 +2385,15 @@ class Logging(Cog):
         """Manage your personal tracking settings for the bot."""
         await ctx.send(
             view=await self.privacy_settings_view(ctx),
+            allowed_mentions=discord.AllowedMentions.none(),
+            ephemeral=ctx.interaction is not None,
+        )
+
+    @logging.command(name="messages", aliases=("message",))
+    async def logging_messages(self, ctx: Context) -> None:
+        """Turn message tracking on or off, including manual imports of past messages."""
+        await ctx.send(
+            view=MessageTrackingView(ctx),
             allowed_mentions=discord.AllowedMentions.none(),
             ephemeral=ctx.interaction is not None,
         )

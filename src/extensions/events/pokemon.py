@@ -26,6 +26,8 @@ class Pokemon(Cog):
     ) -> None:
         if is_legacy_instance(self.bot):
             return
+        if not self.bot.db_cache.guild_tracking_enabled(guild_id):
+            return
         if self.bot.db_cache.user_tracking_opted_out(user_id, "pokemon"):
             return
         sql = """

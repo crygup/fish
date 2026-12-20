@@ -54,6 +54,8 @@ class XPCog(Cog):
             return
         if message.author.bot:
             return
+        if message.guild and not self.bot.db_cache.guild_tracking_enabled(message.guild.id):
+            return
         if self.bot.db_cache.user_tracking_opted_out(message.author.id, "xp"):
             return
 

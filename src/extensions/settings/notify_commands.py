@@ -7,7 +7,7 @@ import datetime
 import re
 import time
 from collections import deque
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import aiohttp
 import discord
@@ -38,6 +38,7 @@ from .notify import (
     media_title,
     normalize_anilist_title,
     normalize_twitch_channel,
+    require_notification_access,
     select_anilist_media,
     twitch_list_details,
 )
@@ -226,6 +227,9 @@ def _split_anime_mention(
                 tail = tail[: -len(suffix)].rstrip()
                 break
     return tail or value, candidate if candidate is not None else mention
+
+
+Service = Literal["anime", "twitch"]
 
 
 class Notify(Cog):
@@ -595,8 +599,10 @@ class Notify(Cog):
         if guild is None:
             return []
         needle = Notify._autocomplete_needle(current)
+        if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.manage_guild:
+            return []
         channels = sorted(
-            guild.text_channels,
+            (ch for ch in guild.text_channels if ch.permissions_for(interaction.user).view_channel),
             key=lambda channel: (getattr(channel, "position", 0), channel.id),
         )
         choices: list[app_commands.Choice[str]] = []
@@ -782,9 +788,29 @@ class Notify(Cog):
     @notify.group(name="add", aliases=("follow",), fallback="info")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    async def notify_add(self, ctx: Context) -> None:
+    @app_commands.describe(service="Service to follow.", item="Anime title, Twitch channel, or link.")
+    async def notify_add(
+        self, ctx: Context, service: Service | None = None, *, item: str | None = None
+    ) -> None:
         """Add a Twitch or anime notification follow."""
-        await self._send_info(ctx)
+        if not service or not item:
+            return await self._send_info(ctx)
+        async with ctx.typing(ephemeral=ctx.interaction is not None):
+            if service == "anime":
+                await self._add_anime(ctx, item)
+            else:
+                await self._add_twitch(ctx, item)
+
+    @notify_add.autocomplete("item")
+    async def notify_search_choices(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        service = interaction.namespace.service
+        if service == "anime":
+            return await self._anime_search_choices(interaction, current)
+        if service == "twitch":
+            return await self._twitch_search_choices(interaction, current)
+        return []
 
     async def _add_twitch(self, ctx: Context, channel: str) -> None:
         """Persist one Twitch follow and schedule its EventSub subscription."""
@@ -809,7 +835,8 @@ class Notify(Cog):
                 user_id=user_id,
                 name=name,
                 broadcaster_id=str(twitch_user["id"]),
-                channel_id=int(ctx.channel.id) if guild_id is not None else None,
+                actor=ctx.author,
+                channel=ctx.channel,
             )
         except ValueError as error:
             raise commands.BadArgument(str(error)) from error
@@ -953,6 +980,8 @@ class Notify(Cog):
         from .notify import save_anime_follow
 
         guild_id, user_id = _scope(ctx)
+        if guild_id is not None:
+            require_notification_access(ctx.author, ctx.channel)
         try:
             follow_id = await save_anime_follow(
                 self.bot.pool,
@@ -1014,9 +1043,18 @@ class Notify(Cog):
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    async def notify_remove(self, ctx: Context) -> None:
+    @app_commands.describe(service="Notification service.", item="Follow ID, name, or link.")
+    async def notify_remove(
+        self, ctx: Context, service: Service | None = None, *, item: str | None = None
+    ) -> None:
         """Remove a Twitch or anime follow."""
-        await self._send_info(ctx)
+        if not service or not item:
+            return await self._send_info(ctx)
+        async with ctx.typing(ephemeral=ctx.interaction is not None):
+            if service == "anime":
+                await self._remove_anime(ctx, item)
+            else:
+                await self._remove_twitch(ctx, item)
 
     async def _remove_twitch(self, ctx: Context, channel: str) -> None:
         """Stop following a Twitch channel in this scope."""
@@ -1143,9 +1181,25 @@ class Notify(Cog):
     @notify.group(name="mention", fallback="info")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    async def notify_mention(self, ctx: Context) -> None:
+    @app_commands.describe(
+        service="Notification service.", item="Follow ID, name, or link.",
+        mention="Role or @everyone. Leave blank to clear mentions.",
+    )
+    async def notify_mention(
+        self, ctx: Context, service: Service | None = None,
+        item: str | None = None, mention: str | None = None,
+    ) -> None:
         """Set or clear mentions for a followed notification."""
-        await self._send_info(ctx)
+        if not service or not item:
+            return await self._send_info(ctx)
+        async with ctx.typing(ephemeral=ctx.interaction is not None):
+            await self._set_mention(ctx, service, item, mention)
+
+    @notify_mention.autocomplete("mention")
+    async def notify_role_choices(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return self._guild_role_choices(interaction, current)
 
     async def _set_mention(
         self, ctx: Context, kind: str, entity: str, target: str | None
@@ -1160,13 +1214,20 @@ class Notify(Cog):
         follow_id = int(row["id"])
         scope_column = "guild_id" if guild_id is not None else "user_id"
         scope_id = guild_id if guild_id is not None else user_id
+        destination_id = row["announce_channel_id"]
+        if ctx.guild is not None:
+            require_notification_access(
+                ctx.author, ctx.guild.get_channel_or_thread(destination_id), role_id, everyone
+            )
         result = await self.bot.pool.execute(
             f"UPDATE {table} SET mention_role_id = $3, mention_everyone = $4, "
-            f"updated_at = now() WHERE id = $1 AND {scope_column} = $2",
+            f"updated_at = now() WHERE id = $1 AND {scope_column} = $2 "
+            "AND announce_channel_id IS NOT DISTINCT FROM $5",
             follow_id,
             scope_id,
             role_id,
             everyone,
+            destination_id,
         )
         if result.endswith(" 0"):
             raise commands.BadArgument("That notification follow was not found.")
@@ -1241,8 +1302,13 @@ class Notify(Cog):
     @notify.group(name="list", fallback="info")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    async def notify_list(self, ctx: Context) -> None:
+    @app_commands.describe(service="Filter by service. Leave blank to see all notifications.")
+    async def notify_list(self, ctx: Context, service: Service | None = None) -> None:
         """List followed Twitch channels and anime."""
+        if service == "anime":
+            return await self.notify_list_anime(ctx)
+        if service == "twitch":
+            return await self.notify_list_twitch(ctx)
         async with ctx.typing(ephemeral=ctx.interaction is not None):
             await self._list_all(ctx)
 
@@ -1354,9 +1420,32 @@ class Notify(Cog):
     @commands.has_guild_permissions(manage_guild=True)
     @app_commands.allowed_installs(guilds=True)
     @app_commands.allowed_contexts(guilds=True)
-    async def notify_channel(self, ctx: GuildContext) -> None:
+    @app_commands.describe(
+        service="Notification service.", item="Follow ID, name, or link.",
+        channel="Destination text channel. Defaults to this channel.",
+    )
+    async def notify_channel(
+        self, ctx: GuildContext, service: Service | None = None,
+        item: str | None = None, channel: discord.TextChannel | None = None,
+    ) -> None:
         """Choose channels for followed Twitch channels and anime."""
-        await self._send_info(ctx)
+        if not service or not item:
+            return await self._send_info(ctx)
+        async with ctx.typing(ephemeral=ctx.interaction is not None):
+            await self._channel_for(ctx, service, channel.mention if channel else None, item)
+
+    @notify_channel.autocomplete("item")
+    @notify_mention.autocomplete("item")
+    @notify_remove.autocomplete("item")
+    async def notify_follow_choices(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        service = interaction.namespace.service
+        if service == "anime":
+            return await self._followed_anime_choices(interaction, current)
+        if service == "twitch":
+            return await self._followed_twitch_choices(interaction, current)
+        return []
 
     async def _resolve_channel(
         self, ctx: GuildContext, value: str
@@ -1384,6 +1473,7 @@ class Notify(Cog):
     async def _channel_for(
         self, ctx: GuildContext, kind: str, first: str | None, second: str | None
     ) -> None:
+        self._require_server_admin(ctx)
         values = [value for value in (first, second) if value and value.strip()]
         # Prefix commands pass the first token to ``channel`` and the rest to
         # the keyword-only entity option.  Rebuild the complete tail so a
@@ -1425,6 +1515,8 @@ class Notify(Cog):
             except commands.BadArgument:
                 pass
             if candidate_channel is not None:
+                if not candidate_channel.permissions_for(ctx.author).view_channel:
+                    raise commands.MissingPermissions(["view_channel"])
                 rows = await self.bot.pool.fetch(
                     (
                         "SELECT id, channel_name, announce_channel_id, last_live_at, "
@@ -1486,27 +1578,15 @@ class Notify(Cog):
             ephemeral=ctx.interaction is not None,
         ):
             return
-        if kind == "twitch":
-            result = await self.bot.pool.execute(
-                "UPDATE notify_twitch_follows SET announce_channel_id = $3, "
-                "broadcaster_id = COALESCE($4, broadcaster_id), updated_at = now() "
-                "WHERE id = $1 AND guild_id = $2",
-                follow_id,
-                guild_id,
-                destination.id,
-                row["broadcaster_id"],
-            )
-        else:
-            result = await self.bot.pool.execute(
-                "UPDATE notify_anime_follows SET announce_channel_id = $3, "
-                "updated_at = now() WHERE id = $1 AND guild_id = $2",
-                follow_id,
-                guild_id,
-                destination.id,
-            )
-        # During the migration window an old installation may still have
-        # duplicate rows.  Updating more than one row is still a successful
-        # route change; only an update count of zero means the follow vanished.
+        role_id, everyone = row["mention_role_id"], row["mention_everyone"]
+        require_notification_access(ctx.author, destination, role_id, everyone)
+        # A concurrent mention change must not bypass the destination check.
+        result = await self.bot.pool.execute(
+            f"UPDATE notify_{kind}_follows SET announce_channel_id = $3, "
+            "updated_at = now() WHERE id = $1 AND guild_id = $2 "
+            "AND mention_role_id IS NOT DISTINCT FROM $4 AND mention_everyone = $5",
+            follow_id, guild_id, destination.id, role_id, everyone,
+        )
         if result.endswith(" 0"):
             raise commands.BadArgument("That followed notification no longer exists.")
         await self._send(
@@ -1521,6 +1601,8 @@ class Notify(Cog):
         )
 
     @notify_channel.command(name="twitch")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     @app_commands.describe(
         channel="Channel name, ID, or mention; can be omitted when using the current channel.",
         twitch="Follow ID or followed Twitch channel name/URL.",
@@ -1549,6 +1631,8 @@ class Notify(Cog):
         return await self._followed_twitch_choices(interaction, current)
 
     @notify_channel.command(name="anime")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     @app_commands.describe(
         channel="Channel name, ID, or mention; can be omitted when using the current channel.",
         anime="Follow ID, followed anime title, or AniList URL.",

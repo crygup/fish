@@ -16,7 +16,6 @@ import discord
 from fastapi import (
     APIRouter,
     Cookie,
-    Header,
     HTTPException,
     Query,
     Response,
@@ -120,25 +119,20 @@ async def _web_session(session_id: str) -> dict[str, Any]:
     return dict(row)
 
 
-async def _verify_token(
-    authorization: str | None = None,
+async def _verify_session(
     session_id: str | None = None,
     *,
     include_profile: bool = False,
 ) -> dict:
-    if session_id:
-        session = await _web_session(session_id)
-        # The opaque, unexpired session already proves identity. Only the
-        # profile endpoint needs Discord's current username/avatar.
-        if not include_profile:
-            return {"id": str(session["user_id"])}
-        token = decrypt_credential(session["discord_access_token"])
-        if token is None:
-            raise HTTPException(401, "Session credential is unavailable")
-    elif authorization and authorization.startswith("Bearer "):
-        token = authorization[7:]
-    else:
-        raise HTTPException(401, "Missing access token")
+    if not session_id:
+        raise HTTPException(401, "Sign in to Fishie first")
+    session = await _web_session(session_id)
+    # Only the profile endpoint needs Discord's current username/avatar.
+    if not include_profile:
+        return {"id": str(session["user_id"])}
+    token = decrypt_credential(session["discord_access_token"])
+    if token is None:
+        raise HTTPException(401, "Session credential is unavailable")
     if api_state.bot_ref is None:
         raise HTTPException(503, "Bot not ready")
     headers = {"Authorization": f"Bearer {token}"}
@@ -149,11 +143,10 @@ async def _verify_token(
             timeout=aiohttp.ClientTimeout(total=10),
         ) as resp:
             if resp.status in {401, 403}:
-                if session_id:
-                    await api_state._check_pool().execute(
-                        "DELETE FROM web_sessions WHERE session_id_hash = $1",
-                        _session_hash(session_id),
-                    )
+                await api_state._check_pool().execute(
+                    "DELETE FROM web_sessions WHERE session_id_hash = $1",
+                    _session_hash(session_id),
+                )
                 raise HTTPException(401, "Invalid access token")
             if resp.status != 200:
                 raise HTTPException(
@@ -169,18 +162,18 @@ async def _verify_token(
 
 
 async def _require_self(
-    user_id: int, authorization: str | None, session_id: str | None
+    user_id: int, session_id: str | None
 ) -> dict[str, Any]:
-    user = await _verify_token(authorization, session_id)
+    user = await _verify_session(session_id)
     if int(user["id"]) != user_id:
         raise HTTPException(403, "You can only access your own data")
     return user
 
 
 async def _require_guild_manager(
-    guild_id: int, authorization: str | None, session_id: str | None
+    guild_id: int, session_id: str | None
 ) -> tuple[dict[str, Any], discord.Guild, discord.Member]:
-    user = await _verify_token(authorization, session_id)
+    user = await _verify_session(session_id)
     if api_state.bot_ref is None:
         raise HTTPException(503, "Bot not ready")
     guild = api_state.bot_ref.get_guild(guild_id)
@@ -339,16 +332,15 @@ async def oauth_logout(
 @router.get("/oauth/me")
 async def oauth_me(
     response: Response,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Return the current session, treating a missing/expired login as anonymous."""
     response.headers["Cache-Control"] = "private, no-store"
-    if not session_id and not (authorization and authorization.startswith("Bearer ")):
+    if not session_id:
         return {"authenticated": False, "user": None}
 
     try:
-        user = await _verify_token(authorization, session_id, include_profile=True)
+        user = await _verify_session(session_id, include_profile=True)
     except HTTPException as error:
         if error.status_code == 401:
             if session_id:

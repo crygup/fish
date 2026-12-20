@@ -14,6 +14,14 @@ if TYPE_CHECKING:
 
 
 class CommandLogs(Cog):
+    def _can_log(self, user_id: int, guild_id: int | None, command: str) -> bool:
+        cache = self.bot.db_cache
+        return (
+            user_id not in SILENT_COMMAND_USERS.get(command, frozenset())
+            and cache.guild_tracking_enabled(guild_id, "commands")
+            and not cache.user_tracking_opted_out(user_id, "commands")
+        )
+
     async def _record_command(
         self,
         *,
@@ -23,9 +31,7 @@ class CommandLogs(Cog):
         message_id: int | None,
         command_name: str,
     ) -> None:
-        if user_id in SILENT_COMMAND_USERS.get(command_name, frozenset()):
-            return
-        if self.bot.db_cache.user_tracking_opted_out(user_id, "commands"):
+        if not self._can_log(user_id, guild_id, command_name):
             return
         await self.bot.pool.execute(
             """
@@ -53,8 +59,8 @@ class CommandLogs(Cog):
             return
         if is_operational_guild(ctx.guild):
             return
-        if ctx.author.id in SILENT_COMMAND_USERS.get(
-            ctx.command.qualified_name.casefold(), frozenset()
+        if not self._can_log(
+            ctx.author.id, ctx.guild.id if ctx.guild else None, ctx.command.qualified_name.casefold()
         ):
             return
 
@@ -68,7 +74,8 @@ class CommandLogs(Cog):
 
     @commands.Cog.listener("on_command_completion")
     async def on_command_completion(self, ctx: Context):
-        if ctx.command is None:
+        # Hybrid slash invocations also emit app_command_completion.
+        if ctx.command is None or ctx.interaction is not None:
             return
         if is_legacy_instance(self.bot):
             return
@@ -88,13 +95,17 @@ class CommandLogs(Cog):
 
     @commands.Cog.listener("on_app_command_completion")
     async def on_app_command_completion(self, interaction, command) -> None:
-        """Record slash commands with the same qualified names as text commands."""
+        """Record successful application commands under their text command names."""
 
-        if is_legacy_instance(self.bot):
+        # Context menus also dispatch completion after handled rejections.
+        if interaction.command_failed or is_legacy_instance(self.bot):
             return
         if is_operational_guild(interaction.guild_id):
             return
-        qualified_name = command.qualified_name.casefold()
+        source = getattr(command, "wrapped", command)
+        qualified_name = source.qualified_name.casefold()
+        if qualified_name == "identify song":
+            qualified_name = "shazam"
         await self._record_command(
             user_id=interaction.user.id,
             guild_id=interaction.guild_id,

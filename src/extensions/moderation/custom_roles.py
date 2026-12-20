@@ -105,6 +105,8 @@ class CustomRoles(Cog):
         me = guild.me
         if me is None or not me.guild_permissions.manage_roles:
             raise commands.BotMissingPermissions(["manage_roles"])
+        if role.guild.id != guild.id or not ctx.author.guild_permissions.manage_roles:
+            raise commands.MissingPermissions(["manage_roles"])
         if role.is_default():
             raise commands.BadArgument("The everyone role cannot be a custom role.")
         if role.managed:
@@ -344,6 +346,9 @@ class CustomRoles(Cog):
         )
 
     @custom_role.command(name="create", with_app_command=False)
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_roles=True)
+    @commands.bot_has_guild_permissions(manage_roles=True)
     @app_commands.describe(
         name="Name for the custom role.",
         role="Existing role to register instead of creating one.",
@@ -367,6 +372,11 @@ class CustomRoles(Cog):
                 "Role names must be between 1 and 100 characters."
             )
         colour = _parse_colour(color)
+        if user is not None:
+            self._ensure_member_manageable(ctx, user)
+            if role is not None:
+                self._ensure_actor_can_grant(ctx, role)
+                self._ensure_safe_assignment_target(ctx, role, user)
         if role is None:
             role = await ctx.guild.create_role(
                 name=name,
@@ -420,6 +430,9 @@ class CustomRoles(Cog):
         )
 
     @custom_role.command(name="assign", aliases=("give",), with_app_command=False)
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_roles=True)
+    @commands.bot_has_guild_permissions(manage_roles=True)
     @app_commands.describe(
         role="Registered custom role to assign.",
         user="Member to assign the role to.",
@@ -446,6 +459,9 @@ class CustomRoles(Cog):
         await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
 
     @custom_role.command(name="rename", with_app_command=False)
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_roles=True)
+    @commands.bot_has_guild_permissions(manage_roles=True)
     @app_commands.describe(role="Registered custom role.", new_name="New role name.")
     async def custom_role_rename(
         self, ctx: GuildContext, role: discord.Role, new_name: str
@@ -468,6 +484,9 @@ class CustomRoles(Cog):
         )
 
     @custom_role.command(name="booster", with_app_command=False)
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_roles=True)
+    @commands.bot_has_guild_permissions(manage_roles=True)
     @app_commands.describe(role="Registered custom role to toggle.")
     async def custom_role_booster(self, ctx: GuildContext, role: discord.Role) -> None:
         """Toggle whether a custom role follows a member's boost status."""
@@ -492,6 +511,9 @@ class CustomRoles(Cog):
         )
 
     @custom_role.command(name="emoji", with_app_command=False)
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_roles=True)
+    @commands.bot_has_guild_permissions(manage_roles=True)
     @app_commands.describe(
         role="Registered custom role.",
         emoji="Unicode or custom emoji. Leave blank to clear the role icon.",
@@ -528,6 +550,9 @@ class CustomRoles(Cog):
         )
 
     @custom_role.command(name="color", aliases=("colour",), with_app_command=False)
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_roles=True)
+    @commands.bot_has_guild_permissions(manage_roles=True)
     @app_commands.describe(
         role="Registered custom role.",
         colour="Colour name or hex value. Leave blank to clear the colour.",
@@ -554,6 +579,9 @@ class CustomRoles(Cog):
         )
 
     @custom_role.command(name="unassign", aliases=("remove",), with_app_command=False)
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_roles=True)
+    @commands.bot_has_guild_permissions(manage_roles=True)
     @app_commands.describe(
         role="Registered custom role.",
         user="Member to remove the role from.",
@@ -583,6 +611,9 @@ class CustomRoles(Cog):
         )
 
     @custom_role.command(name="delete", with_app_command=False)
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_roles=True)
+    @commands.bot_has_guild_permissions(manage_roles=True)
     @app_commands.describe(role="Registered custom role to delete.")
     async def custom_role_delete(self, ctx: GuildContext, role: discord.Role) -> None:
         """Delete a custom role and its saved assignments."""
@@ -596,6 +627,7 @@ class CustomRoles(Cog):
         )
         if confirmed is None:
             return
+        self._ensure_role_manageable(ctx, role)
         await role.delete(
             reason=f"Custom role deleted by {ctx.author} ({ctx.author.id})"
         )
@@ -615,6 +647,9 @@ class CustomRoles(Cog):
         )
 
     @custom_role.command(name="clear", with_app_command=False)
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_roles=True)
+    @commands.bot_has_guild_permissions(manage_roles=True)
     @app_commands.describe(target="A registered custom role or a user.")
     async def custom_role_clear(self, ctx: GuildContext, *, target: str) -> None:
         """Clear all assignments from a role or all custom roles from a user."""
@@ -638,26 +673,33 @@ class CustomRoles(Cog):
             )
             if confirmed is None:
                 return
+            self._ensure_role_manageable(ctx, resolved)
             removed = 0
+            cleared_users = []
             for row in rows:
                 member = ctx.guild.get_member(int(row["user_id"]))
                 if member is None or resolved not in member.roles:
+                    cleared_users.append(row["user_id"])
                     continue
                 try:
+                    self._ensure_member_manageable(ctx, member)
                     await member.remove_roles(
                         resolved,
                         reason=f"Custom role assignments cleared by {ctx.author} ({ctx.author.id})",
                     )
                     removed += 1
-                except (discord.Forbidden, discord.HTTPException):
+                    cleared_users.append(member.id)
+                except (commands.BadArgument, discord.HTTPException):
                     continue
             await self.bot.pool.execute(
-                "DELETE FROM custom_role_assignments WHERE guild_id = $1 AND role_id = $2",
+                "DELETE FROM custom_role_assignments WHERE guild_id = $1 AND role_id = $2 "
+                "AND user_id = ANY($3::bigint[])",
                 ctx.guild.id,
                 resolved.id,
+                cleared_users,
             )
             await ctx.send(
-                f"Cleared **{count:,}** assignment(s) from **{_safe_text(resolved.name)}** "
+                f"Cleared **{len(cleared_users):,}** assignment(s) from **{_safe_text(resolved.name)}** "
                 f"and removed the role from **{removed:,}** current member(s).",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -679,10 +721,14 @@ class CustomRoles(Cog):
         if confirmed is None:
             return
         member = ctx.guild.get_member(user_id)
+        if member is not None:
+            self._ensure_member_manageable(ctx, member)
+        cleared_roles = []
         removed = 0
         for row in rows:
             role = ctx.guild.get_role(int(row["role_id"]))
             if role is None:
+                cleared_roles.append(row["role_id"])
                 continue
             try:
                 self._ensure_role_manageable(ctx, role)
@@ -697,13 +743,16 @@ class CustomRoles(Cog):
                     removed += 1
                 except (discord.Forbidden, discord.HTTPException):
                     continue
+            cleared_roles.append(role.id)
         await self.bot.pool.execute(
-            "DELETE FROM custom_role_assignments WHERE guild_id = $1 AND user_id = $2",
+            "DELETE FROM custom_role_assignments WHERE guild_id = $1 AND user_id = $2 "
+            "AND role_id = ANY($3::bigint[])",
             ctx.guild.id,
             user_id,
+            cleared_roles,
         )
         await ctx.send(
-            f"Cleared **{len(rows):,}** custom role assignment(s) from **{_safe_text(resolved)}** "
+            f"Cleared **{len(cleared_roles):,}** custom role assignment(s) from **{_safe_text(resolved)}** "
             f"and removed **{removed:,}** role(s) currently held.",
             allowed_mentions=discord.AllowedMentions.none(),
         )

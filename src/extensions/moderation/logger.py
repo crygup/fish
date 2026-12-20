@@ -4,6 +4,7 @@ import asyncio
 import re
 import time
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Sequence, cast
 
@@ -18,6 +19,8 @@ from utils.activities import (
     activity_summary,
     loggable_activities,
 )
+from utils.credentials import decrypt_credential, encrypt_credential
+from utils.formats import VOICE_ACTIVITIES, voice_duration
 
 if TYPE_CHECKING:
     from extensions.context import GuildContext
@@ -27,7 +30,7 @@ LOGGER_EVENTS: dict[str, str] = {
     "avatar": "Avatar changes",
     "member": "Member joins, leaves, name, and tag changes",
     "activity": "Member game and activity changes",
-    "voice": "Voice channel joins, leaves, moves, mutes, deafens, and disconnects",
+    "voice": "Voice joins, leaves, moves, screen sharing, mutes, deafens and durations",
     "channel": "Channel, thread, and webhook changes",
     "role": "Role changes",
     "server": "Server, emoji, and sticker changes",
@@ -353,7 +356,7 @@ class LoggerChannelModal(discord.ui.Modal, title="Logger channel"):
             )
         except (
             commands.BadArgument,
-            commands.BotMissingPermissions,
+            commands.CheckFailure,
             discord.HTTPException,
         ) as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
@@ -429,7 +432,7 @@ class LoggerChannelPickerView(_LoggerView):
             )
         except (
             commands.BadArgument,
-            commands.BotMissingPermissions,
+            commands.CheckFailure,
             discord.HTTPException,
         ) as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
@@ -460,7 +463,8 @@ class LoggerChannelPages(_LoggerView):
         self.cog = cog
         self.event = event
         self.channels = sorted(
-            ctx.guild.text_channels, key=lambda channel: channel.position
+            (ch for ch in ctx.guild.text_channels if ch.permissions_for(ctx.author).view_channel),
+            key=lambda channel: channel.position,
         )
         self.page = 0
         self.page_count = max(1, (len(self.channels) + 74) // 75)
@@ -554,7 +558,7 @@ class LoggerChannelPages(_LoggerView):
             )
         except (
             commands.BadArgument,
-            commands.BotMissingPermissions,
+            commands.CheckFailure,
             discord.HTTPException,
         ) as exc:
             await interaction.response.send_message(
@@ -602,7 +606,7 @@ class LoggerChannelPages(_LoggerView):
             )
         except (
             commands.BadArgument,
-            commands.BotMissingPermissions,
+            commands.CheckFailure,
             discord.HTTPException,
         ) as exc:
             await interaction.response.send_message(
@@ -670,7 +674,7 @@ class LoggerSetCurrentButton(discord.ui.Button):
             )
         except (
             commands.BadArgument,
-            commands.BotMissingPermissions,
+            commands.CheckFailure,
             discord.HTTPException,
         ) as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
@@ -866,7 +870,7 @@ class Logger(Cog):
                 continue
             stored_event = str(row["event"])
             event = _canonical_logger_event(stored_event)
-            old_url = row["webhook_url"]
+            old_url = decrypt_credential(row["webhook_url"])
             if not old_url:
                 continue
             # Keep deployment-wide webhooks (error/image/message/phone logs)
@@ -907,7 +911,9 @@ class Logger(Cog):
                 )
                 if current is None or not current["webhook_url"]:
                     continue
-                current_url = str(current["webhook_url"])
+                current_url = decrypt_credential(current["webhook_url"])
+                if not current_url:
+                    continue
                 # Another process may have completed the replacement while we
                 # were fetching the owner.  Re-check the current URL before
                 # creating a second webhook.
@@ -931,10 +937,10 @@ class Logger(Cog):
                     updated = await self.bot.pool.execute(
                         "UPDATE guild_log_channels SET webhook_url = $1 "
                         "WHERE guild_id = $2 AND event = $3 AND webhook_url = $4",
-                        replacement.url,
+                        encrypt_credential(replacement.url),
                         guild_id,
                         stored_event,
-                        current_url,
+                        current["webhook_url"],
                     )
                     # ``asyncpg`` returns ``UPDATE <count>``.  If a concurrent
                     # setting change won the race, remove the orphan webhook
@@ -1534,6 +1540,13 @@ class Logger(Cog):
         if channel.guild.id != ctx.guild.id:
             raise commands.BadArgument("The channel must be in this server.")
 
+        actor = ctx.guild.get_member(ctx.author.id) or ctx.author
+        if not actor.guild_permissions.manage_guild:
+            raise commands.MissingPermissions(["manage_guild"])
+        access = channel.permissions_for(actor)
+        if not access.view_channel or not access.send_messages:
+            raise commands.MissingPermissions(["view_channel", "send_messages"])
+
         me = ctx.guild.me
         if me is None:
             raise commands.BotMissingPermissions(["send_messages", "embed_links"])
@@ -1549,9 +1562,9 @@ class Logger(Cog):
                 ctx.guild.id,
                 event,
             )
-            old_webhook_url = existing["webhook_url"] if existing else None
+            old_webhook_url = decrypt_credential(existing["webhook_url"]) if existing else None
             webhook_url = (
-                str(existing["webhook_url"])
+                old_webhook_url
                 if existing
                 and int(existing["channel_id"]) == channel.id
                 and existing["webhook_url"]
@@ -1563,9 +1576,6 @@ class Logger(Cog):
                 )
                 webhook_url = webhook.url
 
-            if old_webhook_url and str(old_webhook_url) != str(webhook_url):
-                await self._delete_logger_webhook(old_webhook_url, ctx.guild.id, event)
-
             await self.bot.pool.execute(
                 "INSERT INTO guild_log_channels "
                 "(guild_id, event, channel_id, webhook_url) "
@@ -1575,8 +1585,10 @@ class Logger(Cog):
                 ctx.guild.id,
                 event,
                 channel.id,
-                webhook_url,
+                encrypt_credential(webhook_url),
             )
+            if old_webhook_url and old_webhook_url != webhook_url:
+                await self._delete_logger_webhook(old_webhook_url, ctx.guild.id, event)
         if announce:
             await ctx.send(
                 f"{LOGGER_EVENTS[event]} will now be logged in {channel.mention}.",
@@ -1613,6 +1625,7 @@ class Logger(Cog):
     async def _delete_logger_webhook(
         self, webhook_url: object | None, guild_id: int, event: str
     ) -> None:
+        webhook_url = decrypt_credential(str(webhook_url)) if webhook_url else None
         if not webhook_url:
             return
         try:
@@ -1646,6 +1659,9 @@ class Logger(Cog):
             if confirmed is None:
                 await ctx.send("Logger clearing cancelled.")
                 return
+            actor = ctx.guild.get_member(ctx.author.id)
+            if actor is None or not actor.guild_permissions.manage_guild:
+                raise commands.MissingPermissions(["manage_guild"])
             for row in rows:
                 row_event = str(row["event"])
                 async with self._webhook_lock(ctx.guild.id, row_event):
@@ -1713,11 +1729,15 @@ class Logger(Cog):
         )
 
     @logger.command(name="list")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def logger_list(self, ctx: GuildContext) -> None:
         """Show configured event logging channels."""
         await self._logger_list(ctx)
 
     @logger.command(name="set")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     @app_commands.describe(
         event="Event type to log.",
         channel="Text channel where this event should be logged.",
@@ -1732,6 +1752,8 @@ class Logger(Cog):
         await self._set_logger_channel(ctx, event, channel)
 
     @logger.command(name="avatar")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def logger_avatar(
         self, ctx: GuildContext, channel: discord.TextChannel
     ) -> None:
@@ -1739,6 +1761,8 @@ class Logger(Cog):
         await self._set_logger_channel(ctx, "avatar", channel)
 
     @logger.command(name="member", aliases=("members",))
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def logger_member(
         self, ctx: GuildContext, channel: discord.TextChannel
     ) -> None:
@@ -1746,6 +1770,8 @@ class Logger(Cog):
         await self._set_logger_channel(ctx, "member", channel)
 
     @logger.command(name="activity", aliases=("activities", "games"))
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def logger_activity(
         self, ctx: GuildContext, channel: discord.TextChannel
     ) -> None:
@@ -1753,13 +1779,17 @@ class Logger(Cog):
         await self._set_logger_channel(ctx, "activity", channel)
 
     @logger.command(name="vc", aliases=("voice", "voicechannel"))
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def logger_voice(
         self, ctx: GuildContext, channel: discord.TextChannel
     ) -> None:
-        """Log voice channel joins, leaves, moves, mute, deafen, and disconnects."""
+        """Log voice joins, moves, leaves, screen sharing, mute and deafen times."""
         await self._set_logger_channel(ctx, "voice", channel)
 
     @logger.command(name="channel", aliases=("channels",))
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def logger_channel(
         self, ctx: GuildContext, channel: discord.TextChannel
     ) -> None:
@@ -1767,6 +1797,8 @@ class Logger(Cog):
         await self._set_logger_channel(ctx, "channel", channel)
 
     @logger.command(name="role", aliases=("roles",))
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def logger_role(
         self, ctx: GuildContext, channel: discord.TextChannel
     ) -> None:
@@ -1774,6 +1806,8 @@ class Logger(Cog):
         await self._set_logger_channel(ctx, "role", channel)
 
     @logger.command(name="server")
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def logger_server(
         self, ctx: GuildContext, channel: discord.TextChannel
     ) -> None:
@@ -1781,6 +1815,8 @@ class Logger(Cog):
         await self._set_logger_channel(ctx, "server", channel)
 
     @logger.command(name="moderation", aliases=("mod", "bans"))
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def logger_moderation(
         self, ctx: GuildContext, channel: discord.TextChannel
     ) -> None:
@@ -1788,6 +1824,8 @@ class Logger(Cog):
         await self._set_logger_channel(ctx, "moderation", channel)
 
     @logger.command(name="message", aliases=("messages",))
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     async def logger_message(
         self, ctx: GuildContext, channel: discord.TextChannel
     ) -> None:
@@ -1795,6 +1833,8 @@ class Logger(Cog):
         await self._set_logger_channel(ctx, "message", channel)
 
     @logger.command(name="clear", aliases=("disable", "remove"))
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_guild=True)
     @app_commands.describe(
         event="Event logger to disable; leave blank to disable every logger."
     )
@@ -1817,7 +1857,11 @@ class Logger(Cog):
     async def logger_clear_event_autocomplete(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
-        if interaction.guild_id is None:
+        if (
+            interaction.guild_id is None
+            or not isinstance(interaction.user, discord.Member)
+            or not interaction.user.guild_permissions.manage_guild
+        ):
             return []
         configured = await self._configured_logger_channels(interaction.guild_id)
         needle = current.casefold().strip()
@@ -1886,7 +1930,7 @@ class Logger(Cog):
                 audit_actor_label,
             )
 
-        webhook_url = row["webhook_url"]
+        webhook_url = decrypt_credential(row["webhook_url"])
         try:
             if not webhook_url:
                 async with self._webhook_lock(guild.id, event):
@@ -1903,7 +1947,7 @@ class Logger(Cog):
                     if not isinstance(locked_channel, discord.TextChannel):
                         return
                     channel = locked_channel
-                    webhook_url = row["webhook_url"]
+                    webhook_url = decrypt_credential(row["webhook_url"])
                     if not webhook_url:
                         bot_id = self.bot.user.id if self.bot.user else None
                         webhook_url = (
@@ -1914,7 +1958,7 @@ class Logger(Cog):
                         await self.bot.pool.execute(
                             "UPDATE guild_log_channels SET webhook_url = $1 "
                             "WHERE guild_id = $2 AND event = $3",
-                            webhook_url,
+                            encrypt_credential(webhook_url),
                             guild.id,
                             event,
                         )
@@ -1959,7 +2003,7 @@ class Logger(Cog):
             )
             if row is None:
                 return None
-            current_url = row["webhook_url"]
+            current_url = decrypt_credential(row["webhook_url"])
             if current_url and str(current_url) != str(failed_url):
                 return str(current_url)
             channel = guild.get_channel(int(row["channel_id"]))
@@ -1972,7 +2016,7 @@ class Logger(Cog):
             await self.bot.pool.execute(
                 "UPDATE guild_log_channels SET webhook_url = $1 "
                 "WHERE guild_id = $2 AND event = $3",
-                webhook.url,
+                encrypt_credential(webhook.url),
                 guild.id,
                 event,
             )
@@ -2391,12 +2435,13 @@ class Logger(Cog):
         self._add_item_id(embed, after)
         await self._emit_logger(after.guild, "activity", embed)
 
-    @commands.Cog.listener("on_voice_state_update")
+    @commands.Cog.listener("on_voice_log_update")
     async def logger_voice_state_update(
         self,
         member: discord.Member,
         before: discord.VoiceState,
         after: discord.VoiceState,
+        times: dict[str, timedelta],
     ) -> None:
         changes: list[str] = []
         channel_changed = before.channel != after.channel
@@ -2421,7 +2466,7 @@ class Logger(Cog):
             ("deaf", "Server deafen"),
             ("self_mute", "Self mute"),
             ("self_deaf", "Self deafen"),
-            ("self_stream", "Stream"),
+            ("self_stream", "Screen share"),
             ("self_video", "Camera"),
             ("suppress", "Stage suppression"),
         )
@@ -2477,6 +2522,23 @@ class Logger(Cog):
             value="\n".join(changes)[:1024],
             inline=False,
         )
+        cache = self.bot.db_cache
+        if (
+            times
+            and cache.tracking_consent_given(member.id)
+            and cache.user_history_is_public(member.id)
+            and not cache.user_tracking_opted_out(member.id, "voice")
+            and cache.guild_history_is_public(member.guild.id)
+            and cache.guild_tracking_enabled(member.guild.id, "voice")
+        ):
+            embed.add_field(
+                name="Time in the previous channel" if channel_changed else "Duration",
+                value="\n".join(
+                    f"{label} · **{voice_duration(times[key])}**"
+                    for key, label in VOICE_ACTIVITIES if key in times
+                ),
+                inline=False,
+            )
         self._add_item_id(embed, member)
         await self._emit_logger(
             member.guild,

@@ -10,13 +10,15 @@ Depending on enabled server features and individual choices, Fishie may store:
 
 - Discord user, guild, channel, message, role, and webhook identifiers;
 - username, display-name, discriminator, nickname, server-tags, avatar, guild-name, guild-icon, membership, status, command-use, XP, reaction, pinboard, and Pokémon-solve history;
+- voice channel attendance, time spent sharing a screen, muted or deafened, and music play history. These timers use Discord voice states and do not record audio or screen contents;
+- saved playlists, temporary room ownership, VoiceMaster settings and temporary role assignments. A Last.fm jam checks the consenting host's current track while the jam is active;
+- separately opted-in server message history, including text, timestamps, reply references, mentions, poll choices, and attachment metadata (including Discord links without their temporary signatures);
 - reminders, highlight words, prefixes, moderation/logger settings, honeypot settings, opt-outs, and game state;
+- accepted Pet Points relationships, profile visibility, pet types, point emojis, and dated point changes with optional reasons. Ending a pairing keeps its history for a future reunion; deleting either account removes the pairing and its history;
 - account identifiers for Last.fm, Spotify, Steam, AniList, Roblox, Genshin, and Letterboxd;
 - OAuth access, refresh, or session credentials needed for explicitly linked services;
 - Twitch follow configuration, EventSub delivery records, and announcement delivery state;
 - dashboard session identifiers, expiry times, and security metadata such as rate-limit IP addresses.
-
-Fishie no longer writes raw message content to command logs. Reminder text, user-configured templates, highlight words, and content explicitly submitted to a feature are still stored because those features require it.
 
 ## Purpose and legal basis
 
@@ -32,6 +34,8 @@ Fishie sends data to Discord and, when a corresponding feature is used, may comm
 
 ## Retention
 
+When status tracking is enabled, Fishie records online, idle, Do Not Disturb and offline periods per server. It also records whether Discord reported a mobile client during a visible status. This indicator is not shown in public lookups. Completed periods are kept for 32 days, except that the latest occurrence of each status is kept for last-seen information until replaced or deleted. Unobserved time is not treated as offline activity.
+
 Dashboard and OAuth state records expire automatically. Completed webhook inbox records and temporary media files are removed by cleanup jobs. Other history and configuration remains until it is deleted, the relevant guild removes it, or an operator applies a documented retention policy. Backups may retain deleted data until they age out and are protected from normal application access.
 
 ## Choices, access, and deletion
@@ -45,7 +49,7 @@ The dashboard and bot settings provide per-category opt-outs for supported histo
 
 Saved previous avatar, username, display-name, server-tag, status, join, and legacy discriminator histories require a short consent prompt the first time a tracking-history command is used. People who used these commands before the prompt was introduced are treated as already consented, while their existing visibility setting is preserved. Accepting the prompt makes new users' saved history public so the command can be used as intended. Users can make that history private or turn tracking off at any time from their tracking settings. Account settings, linked services, and deletion controls remain restricted to the authenticated account owner.
 
-Authenticated users can inspect and delete their own stored data. A full user deletion removes account links, wallet and inventory, sessions, settings, histories, reminders, game state, subscriptions, and references where the user is an actor or target. Server managers can delete guild-owned history and configuration.
+Authenticated users can inspect and delete their own stored data. A full user deletion removes account links, wallet and inventory, sessions, settings, histories, reminders, game state and subscriptions. Active moderation restrictions remain in effect. Fishie retains the affected IDs and role or permission snapshots needed to enforce and reverse those restrictions, but clears the deleting moderator's attribution. Server managers can delete guild-owned history and configuration.
 
 Deletion hides the affected data from normal bot and website access immediately and retains a private recovery copy for 31 days. This applies to individual records, categories, and entire accounts. During that window, use `settings restore` in Fishie or **Restore all data** in the Discord page's Settings tab. Server restoration requires Manage Server permission. After the deadline, recovery is refused and the archive is purged by the hourly cleanup job. Existing downloaded files, previously sent Discord messages, and third-party copies cannot be recalled by this process.
 

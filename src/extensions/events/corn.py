@@ -119,6 +119,8 @@ class CornReacts(Cog):
             return
         if payload.user_id == payload.message_author_id:
             return
+        if not self.bot.db_cache.guild_tracking_enabled(payload.guild_id, "corn"):
+            return
         if self.bot.db_cache.user_tracking_opted_out(
             payload.user_id, "corn"
         ) or self.bot.db_cache.user_tracking_opted_out(

@@ -13,6 +13,7 @@ from core import Cog, is_operational_guild
 from core.handoff import is_legacy_instance
 from extensions.context import ConfirmationView
 from utils import time as time_utils
+from utils.channel_permissions import require_channel_access
 
 from .custom_roles import CustomRoles
 from .honeypot import Honeypot
@@ -256,7 +257,7 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
     async def _resolve_command_for_config(
         self, ctx: GuildContext, command_name: str
     ) -> commands.Command:
-        command = self.bot.get_command(command_name.casefold())
+        command = self.bot.resolve_command_name(command_name)
         if command is None:
             raise commands.BadArgument(
                 f"I couldn't find a command named `{command_name}`."
@@ -267,11 +268,14 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
             )
 
         setattr(cast(Any, ctx), "_skip_command_disable_check", True)
+        original = ctx.command
         try:
+            ctx.command = command
             can_use = await command.can_run(ctx)
         except commands.CommandError:
             can_use = False
         finally:
+            ctx.command = original
             delattr(ctx, "_skip_command_disable_check")
         if not can_use:
             raise commands.BadArgument(
@@ -326,6 +330,13 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
             for command in self.bot.walk_commands()
             if not command.hidden and not self.bot._command_disable_excluded(command)
         }
+        choices.update(
+            "/" + app.qualified_name
+            for app in self.bot.tree.walk_commands()
+            if (source := getattr(app, "wrapped", None)) is not None
+            and not source.hidden and not self.bot._command_disable_excluded(source)
+            and app.qualified_name != source.qualified_name
+        )
         matches = sorted(
             (name for name in choices if not needle or needle in name.casefold()),
             key=lambda name: (not name.casefold().startswith(needle), name.casefold()),
@@ -335,7 +346,11 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
             for name in matches[:25]
         ]
 
-    @commands.command(name="enable")
+    @commands.hybrid_command(name="enable")
+    @app_commands.describe(
+        command_name="Disabled command to re-enable.",
+        channel="Channel where it was disabled. Leave blank for a server-wide restriction.",
+    )
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     @app_commands.allowed_installs(guilds=True)
@@ -363,6 +378,18 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
         )
         scope = f"in {channel.mention}" if channel is not None else "in this server"
         await ctx.send(f"Enabled `{command.qualified_name}` {scope}.")
+
+    @enable.autocomplete("command_name")
+    async def enable_command_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        if not interaction.permissions.manage_guild:
+            return []
+        names = {
+            name for guild, name, _ in self.bot.db_cache.disabled_commands
+            if guild == interaction.guild_id and current.casefold() in name
+        }
+        return [app_commands.Choice(name=name, value=name) for name in sorted(names)[:25]]
 
     @staticmethod
     def _lockable_channel(channel: discord.abc.GuildChannel) -> bool:
@@ -457,17 +484,19 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
             return False
 
         role = channel.guild.default_role
-        overwrite = None
-        if row["had_overwrite"]:
-            overwrite = discord.PermissionOverwrite.from_pair(
+        overwrite = channel.overwrites_for(role)
+        # Only undo the deny we wrote. Preserve unrelated edits made while locked.
+        if overwrite.send_messages is False:
+            prior = discord.PermissionOverwrite.from_pair(
                 discord.Permissions(int(row["allow_bits"])),
                 discord.Permissions(int(row["deny_bits"])),
             )
-        await channel.set_permissions(
-            role,
-            overwrite=overwrite,
-            reason="Channel unlocked and previous permissions restored",
-        )
+            overwrite.send_messages = prior.send_messages
+            await channel.set_permissions(
+                role,
+                overwrite=None if overwrite.is_empty() and not row["had_overwrite"] else overwrite,
+                reason="Channel unlocked and previous send permission restored",
+            )
         await self.bot.pool.execute(
             "DELETE FROM channel_locks WHERE guild_id = $1 AND channel_id = $2",
             channel.guild.id,
@@ -489,6 +518,12 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
         channels = await self._resolve_lock_channels(ctx, target)
         changed = 0
         for channel in channels:
+            try:
+                require_channel_access(ctx.author, channel, "manage_channels", "manage_roles")
+            except commands.CheckFailure:
+                if target and target.strip().casefold() == "all":
+                    continue
+                raise
             if await self._lock_channel(ctx, channel):
                 changed += 1
         if target and target.strip().casefold() == "all":
@@ -514,6 +549,12 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
         channels = await self._resolve_lock_channels(ctx, target)
         changed = 0
         for channel in channels:
+            try:
+                require_channel_access(ctx.author, channel, "manage_channels", "manage_roles")
+            except commands.CheckFailure:
+                if target and target.strip().casefold() == "all":
+                    continue
+                raise
             if await self._unlock_channel(channel):
                 changed += 1
         if target and target.strip().casefold() == "all":
@@ -527,7 +568,8 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
         else:
             await ctx.send(f"{channels[0].mention} does not have a saved lock.")
 
-    @commands.command(name="ban")
+    @commands.hybrid_command(name="ban")
+    @app_commands.describe(user="User to ban.", reason="Reason to record in the audit log.")
     @mod_target("ban_members")
     async def ban(
         self,
@@ -686,7 +728,8 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
         )
         await ctx.send(f"Muted yourself for **{duration}**.")
 
-    @commands.command(name="kick")
+    @commands.hybrid_command(name="kick")
+    @app_commands.describe(member="Member to kick.", reason="Reason to record in the audit log.")
     @mod_target("kick_members")
     async def kick(
         self,

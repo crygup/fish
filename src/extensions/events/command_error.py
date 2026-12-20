@@ -9,6 +9,7 @@ from discord.ext import commands
 
 from core import SILENT_COMMAND_USERS, Cog, is_operational_guild
 from utils import ignored_errors
+from utils.views import notice_kwargs
 
 if TYPE_CHECKING:
     from context import Context
@@ -68,7 +69,7 @@ class CommandErrors(Cog):
             else:
                 error_str = self.bot.redact(str(error))
             await ctx.send(
-                error_str,
+                **notice_kwargs(ctx, error_str),
                 allowed_mentions=discord.AllowedMentions.none(),
                 ephemeral=ctx.interaction is not None,
             )
@@ -78,7 +79,7 @@ class CommandErrors(Cog):
             )
             try:
                 await ctx.send(
-                    "An unexpected error occurred.",
+                    **notice_kwargs(ctx, "An unexpected error occurred."),
                     ephemeral=ctx.interaction is not None,
                 )
             except Exception:

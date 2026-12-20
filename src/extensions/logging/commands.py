@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, cast
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import asyncpg
 import discord
@@ -18,7 +19,8 @@ from discord.ext import commands, menus
 from discord.http import Route
 
 from core import Cog
-from core.deletions import deletion, RESTORE_NOTICE
+from core.deletions import RESTORE_NOTICE, deletion
+from core.privacy import ensure_guild_history_visible, last_seen_statuses, status_label
 from utils import (
     AvatarsPageSource,
     FieldPageSource,
@@ -42,11 +44,7 @@ from utils.activities import (
     activity_type_name,
 )
 
-from .status_calendar import (
-    StatusInterval,
-    merged_hourly_statuses,
-    render_status_calendar,
-)
+from .status_calendar import render_status_calendar
 
 AVATAR_GRID_RE = re.compile(
     r"^(?P<width>\d{1,2})\s*x\s*(?P<height>\d{1,2})$", re.IGNORECASE
@@ -106,9 +104,7 @@ class Commands(Cog):
         if user.bot:
             self.bot.db_cache.remember_user(user.id, is_bot=True)
             return
-        if user.id != ctx.author.id and not self.bot.db_cache.user_history_is_public(
-            user.id
-        ):
+        if not self.bot.db_cache.history_visible_to(user.id, ctx.author.id):
             raise commands.BadArgument(
                 f"{user} has their saved history private. Manage this in `fish settings`"
             )
@@ -228,6 +224,8 @@ class Commands(Cog):
         edit: bool = False,
     ):
         self.ensure_history_visible(ctx, user)
+        if guild_id and ctx.guild and user.id != ctx.author.id:
+            ensure_guild_history_visible(ctx, ctx.guild)
         if edit and user.id != ctx.author.id:
             raise commands.BadArgument(
                 "You can only edit your own saved avatar history."
@@ -449,6 +447,8 @@ class Commands(Cog):
 
         user, guild_id = await self._avatar_export_arguments(ctx, arguments)
         self.ensure_history_visible(ctx, user)
+        if guild_id and ctx.guild and user.id != ctx.author.id:
+            ensure_guild_history_visible(ctx, ctx.guild)
 
         if guild_id is not None:
             records = await self.bot.pool.fetch(
@@ -620,6 +620,8 @@ class Commands(Cog):
         grid_size: tuple[int, int] | None = None,
     ):
         self.ensure_history_visible(ctx, user)
+        if guild_id and ctx.guild and user.id != ctx.author.id:
+            ensure_guild_history_visible(ctx, ctx.guild)
         xbound, ybound = grid_size or (0, 0)
         record_limit = xbound * ybound if grid_size else 100
         sql = (
@@ -814,8 +816,11 @@ class Commands(Cog):
     async def _server_tags(self, ctx: Context, user: discord.User) -> None:
         self.ensure_history_visible(ctx, user)
         results = await self.bot.pool.fetch(
-            "SELECT * FROM stag_logs WHERE user_id = $1 ORDER BY created_at DESC",
+            """SELECT * FROM stag_logs WHERE user_id = $1 AND ($2 OR guild_id IS NULL
+               OR guild_id NOT IN (SELECT guild_id FROM guild_settings WHERE NOT history_public))
+               ORDER BY created_at DESC""",
             user.id,
+            user.id == ctx.author.id,
         )
 
         if not results:
@@ -880,6 +885,8 @@ class Commands(Cog):
 
     async def _nicknames(self, ctx: Context, member: discord.Member) -> None:
         self.ensure_history_visible(ctx, member)
+        if member.id != ctx.author.id:
+            ensure_guild_history_visible(ctx, member.guild)
         results = await self.bot.pool.fetch(
             "SELECT * FROM nickname_logs WHERE user_id = $1 AND guild_id = $2 ORDER BY created_at DESC",
             member.id,
@@ -948,6 +955,7 @@ class Commands(Cog):
     ):
         """Shows the server's previous names"""
 
+        ensure_guild_history_visible(ctx, guild)
         results = await self.bot.pool.fetch(
             "SELECT * FROM guild_name_logs WHERE guild_id = $1 ORDER BY created_at DESC",
             guild.id,
@@ -1003,6 +1011,7 @@ class Commands(Cog):
     ) -> None:
         """Show a server's saved icons as a paginated list."""
 
+        ensure_guild_history_visible(ctx, guild)
         if edit:
             member = guild.get_member(ctx.author.id)
             if member is None or not member.guild_permissions.manage_guild:
@@ -1068,6 +1077,7 @@ class Commands(Cog):
         grid_size: tuple[int, int] | None = None,
     ) -> None:
         """Show saved server icons in a grid."""
+        ensure_guild_history_visible(ctx, guild)
         xbound, ybound = grid_size or (0, 0)
         record_limit = xbound * ybound if grid_size else 100
         records: List[asyncpg.Record] = await self.bot.pool.fetch(
@@ -1114,30 +1124,27 @@ class Commands(Cog):
             return
 
         self.ensure_history_visible(ctx, user)
-        row = None
-
-        if ctx.guild:
-            row = await self.bot.pool.fetchrow(
-                "SELECT status, last_seen FROM user_statuses WHERE user_id = $1 AND guild_id = $2 ORDER BY last_seen DESC LIMIT 1",
-                user.id,
-                ctx.guild.id,
-            )
-
-        if row is None:
-            row = await self.bot.pool.fetchrow(
-                "SELECT status, last_seen FROM user_statuses WHERE user_id = $1 ORDER BY last_seen DESC LIMIT 1",
-                user.id,
-            )
-
-        if row is None:
+        rows = await last_seen_statuses(ctx, user)
+        if not rows:
             await ctx.send(f"I haven't seen {user} online yet.")
             return
 
-        status = row["status"]
-        last_seen = row["last_seen"]
-        delta = human_timedelta(last_seen, suffix=False)
-        status_nice = status if status != "***dnd***" else "on ***Do Not Disturb***"
-        await ctx.send(f"{user} was last seen {status_nice} {delta} ago.")
+        row = rows[0]
+        status = status_label(row["status"])
+        if row["active"]:
+            delta = human_timedelta(row["last_seen"], suffix=False)
+            text = (
+                f"{user} is **{status}** now."
+                if delta == "now"
+                else f"{user} has been **{status}** for {delta}."
+            )
+        else:
+            text = f"{user} was last seen **{status}** {utils.format_dt(row['last_seen'], 'R')}."
+        if row["status"] == "offline":
+            last_active = next((r for r in rows if r["status"] != "offline"), None)
+            if last_active:
+                text += f" Last active {utils.format_dt(last_active['last_seen'], 'R')}."
+        await ctx.send(text)
 
     @commands.command(
         name="statuscalendar",
@@ -1145,7 +1152,7 @@ class Commands(Cog):
     )
     async def status_calendar(
         self,
-        ctx: GuildContext,
+        ctx: Context,
         *,
         user: Optional[discord.Member] = None,
     ):
@@ -1155,60 +1162,74 @@ class Commands(Cog):
 
     async def _status_calendar(
         self,
-        ctx: GuildContext,
+        ctx: Context,
         user: Optional[discord.Member] = None,
     ) -> None:
         started = time.monotonic()
         target = user or ctx.author
         self.ensure_history_visible(ctx, target)
+        primary_guild_id = (
+            ctx.guild.id
+            if ctx.guild and self.bot.db_cache.guild_history_visible_to(ctx.guild, ctx.author.id)
+            else None
+        )
         now = discord.utils.utcnow()
-        cutoff = now - datetime.timedelta(days=31)
+        zones = await self.bot.pool.fetch(
+            """SELECT user_id, timezone FROM user_settings
+               WHERE user_id = ANY($1::bigint[]) AND timezone IS NOT NULL
+               ORDER BY (user_id = $2) DESC""",
+            [ctx.author.id, target.id],
+            ctx.author.id,
+        )
+        zone = ZoneInfo("UTC")
+        zone_label = "UTC"
+        for setting in zones:
+            try:
+                zone = ZoneInfo(setting["timezone"])
+            except (ZoneInfoNotFoundError, ValueError):
+                continue
+            # Don't publish someone else's timezone setting to the channel.
+            zone_label = "Your timezone" if setting["user_id"] == ctx.author.id else "Member's timezone"
+            break
+        start_date = now.astimezone(zone).date() - datetime.timedelta(days=30)
+        cutoff = datetime.datetime.combine(start_date, datetime.time.min, tzinfo=zone)
         rows = await self.bot.pool.fetch(
             """
             SELECT guild_id, status, started_at, ended_at
-            FROM user_status_history
+            FROM user_status_intervals
             WHERE user_id = $1
               AND started_at <= $2
-              AND COALESCE(ended_at, $2) >= $3
-            ORDER BY guild_id, started_at
+              AND COALESCE(ended_at, $2) > $3
+              AND ($4 OR guild_id = $5 OR guild_id NOT IN (
+                  SELECT guild_id FROM guild_settings WHERE NOT history_public
+              ))
             """,
             target.id,
             now,
             cutoff,
+            target.id == ctx.author.id,
+            primary_guild_id,
         )
         if not rows:
             raise commands.BadArgument(
                 f"I have no status activity recorded for {target} in the last 31 days."
             )
 
-        intervals_by_guild: dict[int, list[StatusInterval]] = {}
-        for row in rows:
-            intervals_by_guild.setdefault(int(row["guild_id"]), []).append(
-                StatusInterval(
-                    status=row["status"],
-                    started_at=row["started_at"],
-                    ended_at=row["ended_at"],
-                )
-            )
-        start_date = now.date() - datetime.timedelta(days=30)
-        statuses = merged_hourly_statuses(
-            intervals_by_guild,
-            ctx.guild.id,
-            start_date,
-            now=now,
-        )
         image = await asyncio.to_thread(
             render_status_calendar,
             target.display_name,
             start_date,
-            statuses,
+            rows,
+            primary_guild_id,
+            now,
+            zone,
         )
         filename = "status-calendar.png"
         gallery = discord.ui.MediaGallery(
             discord.MediaGalleryItem(f"attachment://{filename}")
         )
         details = discord.ui.TextDisplay(
-            f"-# Invoked by {ctx.author.mention}\n"
+            f"-# {zone_label} · Invoked by {ctx.author.mention}\n"
             f"-# Took {time.monotonic() - started:.1f}s"
         )
         container = discord.ui.Container(
@@ -1259,6 +1280,7 @@ class Commands(Cog):
         """Global join leaderboard across all servers."""
         rows = await ctx.bot.pool.fetch(
             "SELECT member_id, COUNT(*) AS total FROM member_join_logs "
+            "WHERE guild_id NOT IN (SELECT guild_id FROM guild_settings WHERE NOT history_public) "
             "GROUP BY member_id ORDER BY total DESC"
         )
         if not rows:
@@ -1293,6 +1315,7 @@ class Commands(Cog):
     async def _joins_server_leaderboard(
         self, ctx: Context, guild: discord.Guild
     ) -> None:
+        ensure_guild_history_visible(ctx, guild)
         rows = await ctx.bot.pool.fetch(
             "SELECT member_id, COUNT(*) AS total FROM member_join_logs "
             "WHERE guild_id = $1 GROUP BY member_id ORDER BY total DESC",
@@ -1334,6 +1357,8 @@ class Commands(Cog):
 
     async def _joins_user_stats(self, ctx: Context, user: discord.User) -> None:
         self.ensure_history_visible(ctx, user)
+        if ctx.guild and user.id != ctx.author.id:
+            ensure_guild_history_visible(ctx, ctx.guild)
 
         guild_total = (
             await ctx.bot.pool.fetchval(
@@ -1346,29 +1371,20 @@ class Commands(Cog):
         )
         global_total = (
             await ctx.bot.pool.fetchval(
-                "SELECT COUNT(*) FROM member_join_logs WHERE member_id = $1",
+                """SELECT COUNT(*) FROM member_join_logs WHERE member_id = $1
+                   AND ($2 OR guild_id = $3 OR guild_id NOT IN (
+                       SELECT guild_id FROM guild_settings WHERE NOT history_public
+                   ))""",
                 user.id,
+                user.id == ctx.author.id,
+                ctx.guild.id if ctx.guild else None,
             )
             or 0
         )
 
         if not guild_total and not global_total:
-            if (
-                ctx.guild
-                and self.bot.logging
-                and not self.bot.db_cache.user_tracking_opted_out(user.id, "joins")
-            ):
-                member = ctx.guild.get_member(user.id)
-                if member is not None:
-                    await self.bot.logging.add_join(member)
-                    guild_total = 1
-                    global_total = 1
-                else:
-                    await ctx.send(f"**{user.name}** has no join records yet!")
-                    return
-            else:
-                await ctx.send(f"**{user.name}** has no join records yet!")
-                return
+            await ctx.send(f"**{user.name}** has no join records yet!")
+            return
 
         guild_name = ctx.guild.name if ctx.guild else "this server"
         await ctx.send(

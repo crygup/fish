@@ -13,66 +13,9 @@ from collections.abc import Iterable
 from typing import Any
 
 import discord
+from discord.ext import commands
 
-
-async def save_twitch_follow(
-    pool: Any,
-    *,
-    guild_id: int | None,
-    user_id: int | None,
-    name: str,
-    broadcaster_id: str,
-    channel_id: int | None,
-    update_existing: bool = False,
-) -> Any:
-    """One store, scope lock and limit for dashboard, notify and text commands."""
-    if (guild_id is None) == (user_id is None):
-        raise ValueError("Choose a server or DM notification scope.")
-    name = normalize_twitch_channel(name)
-    column, owner = (
-        ("guild_id", guild_id) if guild_id is not None else ("user_id", user_id)
-    )
-    async with pool.acquire() as connection:
-        async with connection.transaction():
-            await connection.execute(
-                "SELECT pg_advisory_xact_lock(hashtext($1))",
-                f"notify:twitch:{owner}",
-            )
-            existing = await connection.fetchval(
-                f"SELECT id FROM notify_twitch_follows WHERE {column} = $1 "
-                "AND lower(btrim(channel_name)) = $2",
-                owner,
-                name,
-            )
-            if existing is not None:
-                if not update_existing:
-                    raise ValueError("That Twitch channel is already followed here.")
-                return await connection.fetchrow(
-                    "UPDATE notify_twitch_follows SET announce_channel_id = $2, "
-                    "broadcaster_id = $3, updated_at = now() WHERE id = $1 RETURNING *",
-                    existing,
-                    channel_id,
-                    broadcaster_id,
-                )
-            count = await connection.fetchval(
-                f"SELECT COUNT(*) FROM notify_twitch_follows WHERE {column} = $1",
-                owner,
-            )
-            if count >= 10:
-                raise ValueError(
-                    "You can follow up to 10 Twitch channels per server or DM."
-                )
-            return await connection.fetchrow(
-                "INSERT INTO notify_twitch_follows "
-                "(guild_id, user_id, channel_name, broadcaster_id, announce_channel_id) "
-                "VALUES ($1, $2, $3, $4, $5) RETURNING *",
-                guild_id,
-                user_id,
-                name,
-                broadcaster_id,
-                channel_id,
-            )
-
+from utils.channel_permissions import require_channel_access
 
 from utils.anilist import (
     anilist_airing_datetime,
@@ -85,6 +28,99 @@ from utils.anilist import (
     normalize_anilist_title,
     select_anilist_media,
 )
+
+
+def require_notification_access(
+    member: discord.Member | discord.User,
+    channel: object,
+    role_id: int | None = None,
+    everyone: bool = False,
+) -> None:
+    if not isinstance(member, discord.Member) or not member.guild_permissions.manage_guild:
+        raise commands.MissingPermissions(["manage_guild"])
+    role = member.guild.get_role(role_id) if role_id else None
+    if role_id is not None and (not role or role.is_default() or everyone):
+        raise commands.BadArgument("Choose one role from this server or @everyone.")
+    required = ["send_messages_in_threads" if isinstance(channel, discord.Thread) else "send_messages"]
+    if everyone or (role and not role.mentionable):
+        required.append("mention_everyone")
+    require_channel_access(member, channel, *required)
+
+
+async def save_twitch_follow(
+    pool: Any,
+    *,
+    guild_id: int | None,
+    user_id: int | None,
+    name: str,
+    broadcaster_id: str,
+    actor: discord.Member | discord.User,
+    channel: Any,
+    update_existing: bool = False,
+    mention: tuple[int | None, bool] | None = None,
+) -> Any:
+    """One store, scope lock and limit for dashboard, notify and text commands."""
+    if (guild_id is None) == (user_id is None):
+        raise ValueError("Choose a server or DM notification scope.")
+    channel_id = channel.id if guild_id is not None else None
+    role_id, everyone = mention or (None, False)
+    if guild_id is not None:
+        require_notification_access(actor, channel, role_id, everyone)
+        if channel.guild.id != guild_id:
+            raise commands.BadArgument("Choose a channel in this server.")
+    name = normalize_twitch_channel(name)
+    column, owner = (
+        ("guild_id", guild_id) if guild_id is not None else ("user_id", user_id)
+    )
+    async with pool.acquire() as connection:
+        async with connection.transaction():
+            await connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1))",
+                f"notify:twitch:{owner}",
+            )
+            existing = await connection.fetchrow(
+                f"SELECT id, mention_role_id, mention_everyone FROM notify_twitch_follows "
+                f"WHERE {column} = $1 AND lower(btrim(channel_name)) = $2 FOR UPDATE",
+                owner,
+                name,
+            )
+            if existing is not None:
+                if not update_existing:
+                    raise ValueError("That Twitch channel is already followed here.")
+                if mention is None and guild_id is not None:
+                    role_id, everyone = existing["mention_role_id"], existing["mention_everyone"]
+                    require_notification_access(actor, channel, role_id, everyone)
+                return await connection.fetchrow(
+                    "UPDATE notify_twitch_follows SET announce_channel_id = $2, "
+                    "broadcaster_id = $3, mention_role_id = $4, mention_everyone = $5, "
+                    "updated_at = now() WHERE id = $1 RETURNING *",
+                    existing["id"],
+                    channel_id,
+                    broadcaster_id,
+                    role_id,
+                    everyone,
+                )
+            count = await connection.fetchval(
+                f"SELECT COUNT(*) FROM notify_twitch_follows WHERE {column} = $1",
+                owner,
+            )
+            if count >= 10:
+                raise ValueError(
+                    "You can follow up to 10 Twitch channels per server or DM."
+                )
+            return await connection.fetchrow(
+                "INSERT INTO notify_twitch_follows "
+                "(guild_id, user_id, channel_name, broadcaster_id, announce_channel_id, "
+                "mention_role_id, mention_everyone) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
+                guild_id,
+                user_id,
+                name,
+                broadcaster_id,
+                channel_id,
+                role_id,
+                everyone,
+            )
+
 
 TWITCH_CHANNEL_RE = re.compile(r"^[A-Za-z0-9_]{1,25}$")
 TWITCH_URL_RE = re.compile(

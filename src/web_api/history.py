@@ -10,12 +10,19 @@ from fastapi import (
     APIRouter,
     Body,
     Cookie,
-    Header,
     HTTPException,
     Query,
 )
 
-from core.deletions import deletion, delete_account, restore, pending_status, invalidate, archive_badge_document
+from core.deletions import (
+    archive_badge_document,
+    delete_account,
+    delete_statuses,
+    deletion,
+    invalidate,
+    pending_status,
+    restore,
+)
 from utils.vars import remove_user_badge
 
 from . import auth as api_auth
@@ -75,12 +82,16 @@ async def _tracking_opted_out(user_id: int, item: str) -> bool:
 
 async def _history_visible_to(
     user_id: int,
-    authorization: str | None,
     session_id: str | None,
-) -> None:
+    *,
+    resolve_owner: bool = False,
+) -> bool:
+    """Require visibility and return whether the caller is the verified owner."""
     # Bot accounts do not have user-controlled privacy settings.  Resolve the
     # account once through Discord and cache the result so their saved history
     # remains viewable without changing any website wording.
+    if api_state.bot_ref is not None and user_id in api_state.bot_ref.db_cache.bot_users:
+        return False
     if (
         api_state.bot_ref is not None
         and user_id not in api_state.bot_ref.db_cache.known_non_bot_users
@@ -104,7 +115,7 @@ async def _history_visible_to(
                 cached_user.id, is_bot=cached_user.bot
             )
             if cached_user.bot:
-                return
+                return False
 
     history_public = await api_state._check_pool().fetchval(
         "SELECT history_public FROM user_settings WHERE user_id = $1",
@@ -112,8 +123,8 @@ async def _history_visible_to(
     )
     # Saved history is private unless the owner explicitly enables public
     # visibility.  This also protects users who have no user_settings row yet.
-    if history_public is True:
-        return
+    if history_public is True and not resolve_owner:
+        return False
 
     viewer_id: int | None = None
     if session_id:
@@ -127,28 +138,18 @@ async def _history_visible_to(
             """,
             api_auth._session_hash(session_id),
         )
-    # If a browser retained an expired/stale cookie, a valid bearer token must
-    # still be honored for API clients rather than being masked by that cookie.
-    if viewer_id is None and authorization:
-        try:
-            viewer = await api_auth._verify_token(authorization, None)
-        except HTTPException:
-            viewer = None
-        if viewer is not None:
-            viewer_id = int(viewer["id"])
-
-    if viewer_id != user_id:
+    if viewer_id != user_id and history_public is not True:
         raise HTTPException(403, "This user has made their saved history private")
+    return viewer_id == user_id
 
 
 @router.get("/user/{user_id}/opted-out")
 async def get_opted_out(
     user_id: int,
-    authorization: str | None = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get the list of tracking methods this user has opted out of."""
-    await api_auth._require_self(user_id, authorization, session_id)
+    await api_auth._require_self(user_id, session_id)
     pool = api_state._check_pool()
     row = await pool.fetchrow("SELECT items FROM opted_out WHERE user_id = $1", user_id)
     items = list(row["items"] if row else [])
@@ -172,11 +173,10 @@ async def get_opted_out(
 async def set_opted_out(
     user_id: int,
     payload: dict = Body(...),
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Set the opted-out tracking methods. Requires OAuth."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if int(me["id"]) != user_id:
         raise HTTPException(403, "You can only manage your own settings")
 
@@ -273,11 +273,10 @@ async def set_opted_out(
 @router.get("/user/{user_id}/privacy-settings")
 async def get_user_privacy_settings(
     user_id: int,
-    authorization: str | None = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get the authenticated user's global tracking and history settings."""
-    await api_auth._require_self(user_id, authorization, session_id)
+    await api_auth._require_self(user_id, session_id)
     row = await api_state._check_pool().fetchrow(
         """
         SELECT tracking_enabled, history_public, game_tracking_enabled,
@@ -300,11 +299,10 @@ async def get_user_privacy_settings(
 async def set_user_privacy_settings(
     user_id: int,
     payload: dict = Body(...),
-    authorization: str | None = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Update global tracking and saved-history visibility without deleting data."""
-    await api_auth._require_self(user_id, authorization, session_id)
+    await api_auth._require_self(user_id, session_id)
     fields = ("tracking_enabled", "history_public", "game_history_public")
     if any(key in payload and not isinstance(payload[key], bool) for key in fields):
         raise HTTPException(400, "Privacy settings must be booleans")
@@ -366,11 +364,10 @@ async def get_guild_icons(
     guild_id: int,
     page: int = Query(1, ge=1),
     per_page: int = Query(80, ge=1, le=100),
-    authorization: str | None = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get guild icon history."""
-    await api_auth._require_guild_manager(guild_id, authorization, session_id)
+    await api_auth._require_guild_manager(guild_id, session_id)
     pool = api_state._check_pool()
     count = await pool.fetchval(
         "SELECT COUNT(*) FROM guild_icons WHERE guild_id = $1", guild_id
@@ -402,11 +399,10 @@ async def get_guild_names(
     guild_id: int,
     page: int = Query(1, ge=1),
     per_page: int = Query(80, ge=1, le=100),
-    authorization: str | None = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get guild name history."""
-    await api_auth._require_guild_manager(guild_id, authorization, session_id)
+    await api_auth._require_guild_manager(guild_id, session_id)
     pool = api_state._check_pool()
     count = await pool.fetchval(
         "SELECT COUNT(*) FROM guild_name_logs WHERE guild_id = $1", guild_id
@@ -429,10 +425,9 @@ async def get_guild_names(
 @router.get("/user/{user_id}")
 async def get_user_data(
     user_id: int,
-    authorization: str | None = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    await _history_visible_to(user_id, authorization, session_id)
+    owner = await _history_visible_to(user_id, session_id, resolve_owner=True)
     pool = api_state._check_pool()
     counts = await pool.fetchrow(
         """SELECT
@@ -440,9 +435,12 @@ async def get_user_data(
                (SELECT COUNT(*) FROM username_logs WHERE user_id = $1) AS usernames,
                (SELECT COUNT(*) FROM display_name_logs WHERE user_id = $1) AS display_names,
                (SELECT COUNT(*) FROM discrim_logs WHERE user_id = $1) AS discrims,
-               (SELECT COUNT(*) FROM stag_logs WHERE user_id = $1) AS server_tags,
-               (SELECT COUNT(*) FROM user_status_history WHERE user_id = $1) AS statuses""",
+               (SELECT COUNT(*) FROM stag_logs WHERE user_id = $1 AND ($2 OR guild_id IS NULL
+                   OR guild_id NOT IN (SELECT guild_id FROM guild_settings WHERE NOT history_public))) AS server_tags,
+               (SELECT COUNT(*) FROM user_status_intervals WHERE user_id = $1 AND ($2
+                   OR guild_id NOT IN (SELECT guild_id FROM guild_settings WHERE NOT history_public))) AS statuses""",
         user_id,
+        owner,
     )
     return {"user_id": user_id, "counts": dict(counts) if counts is not None else {}}
 
@@ -450,11 +448,10 @@ async def get_user_data(
 @router.get("/user/{user_id}/xp")
 async def get_user_xp(
     user_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get XP and message count for a user. Requires OAuth."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if int(me["id"]) != user_id:
         raise HTTPException(403, "You can only view your own XP")
     pool = api_state._check_pool()
@@ -471,10 +468,9 @@ async def get_usernames(
     user_id: int,
     page: int = Query(1, ge=1),
     per_page: int = Query(100, ge=1, le=100),
-    authorization: str | None = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    await _history_visible_to(user_id, authorization, session_id)
+    await _history_visible_to(user_id, session_id)
     pool = api_state._check_pool()
     async with pool.acquire() as conn:
         count = await conn.fetchval(
@@ -507,10 +503,9 @@ async def get_display_names(
     user_id: int,
     page: int = Query(1, ge=1),
     per_page: int = Query(100, ge=1, le=100),
-    authorization: str | None = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    await _history_visible_to(user_id, authorization, session_id)
+    await _history_visible_to(user_id, session_id)
     pool = api_state._check_pool()
     async with pool.acquire() as conn:
         count = await conn.fetchval(
@@ -543,10 +538,9 @@ async def get_discrims(
     user_id: int,
     page: int = Query(1, ge=1),
     per_page: int = Query(100, ge=1, le=100),
-    authorization: str | None = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    await _history_visible_to(user_id, authorization, session_id)
+    await _history_visible_to(user_id, session_id)
     pool = api_state._check_pool()
     async with pool.acquire() as conn:
         count = await conn.fetchval(
@@ -579,16 +573,17 @@ async def get_server_tags(
     user_id: int,
     page: int = Query(1, ge=1),
     per_page: int = Query(100, ge=1, le=100),
-    authorization: str | None = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get server-tag history when the user permits public history lookup."""
-    await _history_visible_to(user_id, authorization, session_id)
+    owner = await _history_visible_to(user_id, session_id, resolve_owner=True)
     pool = api_state._check_pool()
     async with pool.acquire() as conn:
         count = await conn.fetchval(
-            "SELECT COUNT(*) FROM stag_logs WHERE user_id = $1",
+            """SELECT COUNT(*) FROM stag_logs WHERE user_id = $1 AND ($2 OR guild_id IS NULL
+               OR guild_id NOT IN (SELECT guild_id FROM guild_settings WHERE NOT history_public))""",
             user_id,
+            owner,
         )
         pages = max(1, (count + per_page - 1) // per_page)
         rows = await conn.fetch(
@@ -596,12 +591,16 @@ async def get_server_tags(
             SELECT id, tag, guild_id, guild_created_at, badge_url, created_at
             FROM stag_logs
             WHERE user_id = $1
+              AND ($4 OR guild_id IS NULL OR guild_id NOT IN (
+                  SELECT guild_id FROM guild_settings WHERE NOT history_public
+              ))
             ORDER BY created_at DESC
             LIMIT $2 OFFSET $3
             """,
             user_id,
             per_page,
             (page - 1) * per_page,
+            owner,
         )
     return {
         "items": [
@@ -640,29 +639,34 @@ async def get_status_history(
     user_id: int,
     page: int = Query(1, ge=1),
     per_page: int = Query(100, ge=1, le=100),
-    authorization: str | None = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get presence history when the user permits public history lookup."""
-    await _history_visible_to(user_id, authorization, session_id)
+    owner = await _history_visible_to(user_id, session_id, resolve_owner=True)
     pool = api_state._check_pool()
     async with pool.acquire() as conn:
         count = await conn.fetchval(
-            "SELECT COUNT(*) FROM user_status_history WHERE user_id = $1",
+            """SELECT COUNT(*) FROM user_status_intervals WHERE user_id = $1 AND ($2
+               OR guild_id NOT IN (SELECT guild_id FROM guild_settings WHERE NOT history_public))""",
             user_id,
+            owner,
         )
         pages = max(1, (count + per_page - 1) // per_page)
         rows = await conn.fetch(
             """
             SELECT id, guild_id, status, started_at, ended_at
-            FROM user_status_history
+            FROM user_status_intervals
             WHERE user_id = $1
+              AND ($4 OR guild_id NOT IN (
+                  SELECT guild_id FROM guild_settings WHERE NOT history_public
+              ))
             ORDER BY started_at DESC
             LIMIT $2 OFFSET $3
             """,
             user_id,
             per_page,
             (page - 1) * per_page,
+            owner,
         )
     return {
         "items": [
@@ -689,10 +693,9 @@ async def get_status_history(
 async def delete_user_data(
     user_id: int,
     table: str = Query(None),
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
 
     if int(me["id"]) != user_id:
         raise HTTPException(403, "You can only delete your own data")
@@ -711,8 +714,11 @@ async def delete_user_data(
         async with deletion(pool, user_id) as conn:
             if db_table == "user_badges":
                 await archive_badge_document(conn, user_id)
-            result = await conn.execute(f"DELETE FROM {db_table} WHERE user_id=$1", user_id)
-            deleted = int(result.rsplit(" ", 1)[-1])
+            if db_table == "user_status_history":
+                deleted = await delete_statuses(conn, user_id)
+            else:
+                result = await conn.execute(f"DELETE FROM {db_table} WHERE user_id=$1", user_id)
+                deleted = int(result.rsplit(" ", 1)[-1])
         if db_table == "user_badges" and api_state.bot_ref is not None:
             await invalidate(api_state.bot_ref, {"scope": "user", "id": user_id})
     return {"user_id": str(user_id), "deleted_rows": deleted, "restore_days": 31}
@@ -721,10 +727,9 @@ async def delete_user_data(
 @router.get("/user/{user_id}/pending-deletions")
 async def user_pending_deletions(
     user_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if int(me["id"]) != user_id:
         raise HTTPException(403, "You can only view your own pending deletions")
     return await pending_status(api_state._check_pool(), user_id)
@@ -733,10 +738,9 @@ async def user_pending_deletions(
 @router.post("/user/{user_id}/restore")
 async def restore_user_data(
     user_id: int,
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
     if int(me["id"]) != user_id:
         raise HTTPException(403, "You can only restore your own data")
     if api_state.bot_ref is None:
@@ -749,11 +753,10 @@ async def restore_user_data(
 @router.get("/resolve")
 async def resolve_user(
     q: str = Query(..., min_length=2, max_length=64),
-    authorization: str | None = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Resolve a Discord username or ID to a user ID."""
-    await api_auth._verify_token(authorization, session_id)
+    await api_auth._verify_session(session_id)
     q = q.strip()
     if q.isdigit():
         return {"user_id": str(q)}
@@ -783,11 +786,10 @@ async def delete_item(
     table: str,
     user_id: int,
     key: str = Query(...),
-    authorization: str = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Delete a specific logged item. Requires OAuth."""
-    me = await api_auth._verify_token(authorization, session_id)
+    me = await api_auth._verify_session(session_id)
 
     pool = api_state._check_pool()
     async with deletion(pool, user_id, scope="guild" if table in api_state.GUILD_TABLES else "user") as conn:
@@ -815,6 +817,11 @@ async def delete_item(
                     user_id,
                     int(key),
                 )
+        elif table == "user_status_history":
+            if int(me["id"]) != user_id:
+                raise HTTPException(403, "You can only delete your own data")
+            deleted = await delete_statuses(conn, user_id, int(key))
+            return {"deleted": deleted > 0, "deleted_rows": deleted}
         elif table == "avatars":
             if int(me["id"]) != user_id:
                 raise HTTPException(403, "You can only delete your own data")

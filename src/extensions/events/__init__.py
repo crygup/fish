@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import random
 from typing import TYPE_CHECKING
 
@@ -8,6 +9,7 @@ from discord.ext import commands
 
 from core import is_operational_guild
 from core.handoff import is_legacy_instance
+from core.message_tracking import save_messages
 
 from .auto_download import AutoDownload
 from .auto_reactions import Reactions
@@ -54,6 +56,8 @@ class Events(
     def __init__(self, bot: Fishie):
         super().__init__()
         self.bot = bot
+        self._presence_lock = asyncio.Lock()
+        self._presence_cache = {}
         self.cd_mapping = commands.CooldownMapping.from_cooldown(
             1, 5, commands.BucketType.member
         )
@@ -71,15 +75,28 @@ class Events(
         await super().cog_load()
         if is_legacy_instance(self.bot):
             return
+        self.presence_heartbeat.start()
         capacity_task = getattr(self, "capacity_check_task", None)
         if capacity_task is not None and not capacity_task.is_running():
             capacity_task.start()
 
     async def cog_unload(self) -> None:
+        self.presence_heartbeat.cancel()
         capacity_task = getattr(self, "capacity_check_task", None)
         if capacity_task is not None:
             capacity_task.cancel()
         await super().cog_unload()
+
+    @commands.Cog.listener("on_message")
+    async def on_tracked_message(self, message: discord.Message) -> None:
+        if message.guild is not None:
+            await save_messages(self.bot, message.guild.id, [message])
+
+    @commands.Cog.listener("on_raw_message_edit")
+    async def on_tracked_message_edit(self, event: discord.RawMessageUpdateEvent) -> None:
+        # Ignore partial updates such as Discord adding an embed preview.
+        if "author" in event.data and "content" in event.data and event.message.edited_at:
+            await self.on_tracked_message(event.message)
 
     @commands.Cog.listener("on_message")
     async def on_corn_message(self, message: discord.Message) -> None:

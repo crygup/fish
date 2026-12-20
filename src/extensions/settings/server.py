@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 import discord
 from discord import app_commands
@@ -14,10 +14,6 @@ from utils import AuthorLayoutView, LayoutPager
 if TYPE_CHECKING:
     from core import Fishie
     from extensions.context import Context, GuildContext
-
-
-def to_lower(argument: str):
-    return argument.lower()
 
 
 async def _authorize_server_interaction(
@@ -161,7 +157,9 @@ class PrefixPageSource:
         page_entries = self.entries[start : start + 4]
         lines = [f"## Prefixes in {self.guild_name}"]
         lines.extend(f"**{prefix}**\n{details}" for prefix, details in page_entries)
-        lines.append(f"\n-# Page {page_number + 1}/{self.get_max_pages()}")
+        lines.append(
+            f"\n-# Mentioning me always works · Page {page_number + 1}/{self.get_max_pages()}"
+        )
         return [discord.ui.TextDisplay("\n\n".join(lines))]
 
 
@@ -189,21 +187,14 @@ class _LegacyServerSettingsView(AuthorLayoutView):
             """,
             ctx.guild.id,
         )
-        honeypot = await ctx.bot.pool.fetchval(
-            "SELECT channel_id FROM honeypot_channels WHERE guild_id = $1",
-            ctx.guild.id,
-        )
         values = {
             "tracking_enabled": bool(row["tracking_enabled"]) if row else True,
-            # Guild history is public by default; migration 0075 updates
-            # existing rows and this fallback covers a guild before its first
-            # settings row is created.
+            # Match the public default before a guild's first settings row.
             "history_public": bool(row["history_public"]) if row else True,
             "auto_download": row["auto_download"] if row else None,
             "poketwo": bool(row["poketwo"]) if row else False,
             "auto_reactions": bool(row["auto_reactions"]) if row else False,
             "pinboard": row["pinboard"] if row else None,
-            "honeypot": honeypot,
         }
         return cls(ctx, values)
 
@@ -225,7 +216,6 @@ class _LegacyServerSettingsView(AuthorLayoutView):
             f"**Auto reactions:** {reactions}\n"
             f"**Auto-download:** {self._channel_mention(self.values['auto_download'])}\n"
             f"**Pinboard:** {self._channel_mention(self.values['pinboard'])}\n"
-            f"**Honeypot:** {self._channel_mention(self.values['honeypot'])}\n\n"
             "Use the channel selectors to choose destinations. Server history is "
             "private until an administrator makes it public."
         )
@@ -313,7 +303,6 @@ class _LegacyServerSettingsView(AuthorLayoutView):
         for kind, label in (
             ("auto_download", "Set auto-download channel"),
             ("pinboard", "Set pinboard channel"),
-            ("honeypot", "Set honeypot channel"),
         ):
             select = discord.ui.ChannelSelect(
                 placeholder=label,
@@ -369,16 +358,6 @@ class _LegacyServerSettingsView(AuthorLayoutView):
                 self.ctx.bot.db_cache.add_adl(channel_id)
             else:
                 self.ctx.bot.db_cache.add_pinboard(guild_id, channel_id)
-        else:
-            await self.ctx.bot.pool.execute(
-                """
-                INSERT INTO honeypot_channels (guild_id, channel_id) VALUES ($1, $2)
-                ON CONFLICT (guild_id) DO UPDATE SET channel_id = EXCLUDED.channel_id
-                """,
-                guild_id,
-                channel_id,
-            )
-            self.ctx.bot.cached_honeypots[guild_id] = channel_id
         self.values[kind] = channel_id
 
 
@@ -396,7 +375,6 @@ _SERVER_CHANNEL_LABELS = {
     "poketwo": "Pokétwo",
     "auto_reactions": "auto-reactions",
     "pinboard": "pinboard",
-    "honeypot": "honeypot",
 }
 _SERVER_CHANNEL_VALUE_KEYS = {
     "poketwo": "poketwo_channel",
@@ -416,10 +394,6 @@ HOURLY_POST_INTERVALS = (
 )
 _HOURLY_POST_INTERVAL_LABELS = dict(HOURLY_POST_INTERVALS)
 _SERVER_CHANNEL_ID_RE = re.compile(r"(?:<#)?(?P<id>\d{15,25})>?")
-_DEFAULT_HONEYPOT_MESSAGE = (
-    "This channel was made to catch people who spam in every channel, if you type "
-    "here there will be no coming back."
-)
 
 
 def _media_set(value: object) -> set[str]:
@@ -496,9 +470,6 @@ class _ServerChannelModal(discord.ui.Modal, title="Server channel"):
         except (commands.BadArgument, discord.HTTPException) as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
             return
-        # ``settings edit`` sends the picker itself, while ``settings server``
-        # keeps it as a follow-up to the main panel. Refresh either message so
-        # a newly configured honeypot immediately exposes its editor button.
         self.picker._render()
         if self.picker.message is not None:
             try:
@@ -524,12 +495,6 @@ class _ServerChannelModal(discord.ui.Modal, title="Server channel"):
         elif self.picker.kind == "auto_reactions":
             await interaction.response.send_message(
                 view=_AutoReactionChannelsView(self.picker.parent_view),
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        elif self.picker.kind == "honeypot":
-            await interaction.response.send_message(
-                view=_ServerChannelPicker(self.picker.parent_view, "honeypot"),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -597,12 +562,6 @@ class _ServerChannelPicker(AuthorLayoutView):
                 disable_button,
             )
         ]
-        if self.kind == "honeypot" and self.parent_view.values.get("honeypot"):
-            edit_message = discord.ui.Button(
-                label="Edit message", style=discord.ButtonStyle.secondary
-            )
-            edit_message.callback = self._edit_honeypot_message
-            controls.append(discord.ui.ActionRow(edit_message))
 
         description = (
             "Hourly posts sends approved library media to this channel. Choose the "
@@ -610,16 +569,11 @@ class _ServerChannelPicker(AuthorLayoutView):
             "blocked users."
             if self.kind == "hourly_posts"
             else (
-                "Messages sent in this channel trigger honeypot protection. You can "
-                "edit the warning shown there after choosing a channel."
-                if self.kind == "honeypot"
-                else (
-                    "Choose one or more channels for automatic reactions, or use "
-                    "the server-wide option."
-                    if self.kind == "auto_reactions"
-                    else "Enter a channel name, ID, or mention, choose from the channel "
-                    "picker, or use this command's channel."
-                )
+                "Choose one or more channels for automatic reactions, or use "
+                "the server-wide option."
+                if self.kind == "auto_reactions"
+                else "Enter a channel name, ID, or mention, choose from the channel "
+                "picker, or use this command's channel."
             )
         )
         self.add_item(
@@ -696,14 +650,6 @@ class _ServerChannelPicker(AuthorLayoutView):
             view=self.parent_view,
             allowed_mentions=discord.AllowedMentions.none(),
         )
-
-    async def _edit_honeypot_message(self, interaction: discord.Interaction) -> None:
-        current = self.parent_view.values.get("honeypot_message")
-        modal = _HoneypotMessageModal(
-            self,
-            str(current) if isinstance(current, str) else _DEFAULT_HONEYPOT_MESSAGE,
-        )
-        await interaction.response.send_modal(modal)
 
     async def set_channel(self, channel: discord.TextChannel) -> None:
         if self.kind == "auto_reactions":
@@ -917,57 +863,6 @@ class _HourlyPostBlocksModal(discord.ui.Modal, title="Hourly-post blocked users"
         self.parent_view.ctx.bot.db_cache.hourly_post_blocks[guild_id] = user_ids
         await interaction.response.send_message(
             f"Hourly posts will exclude {len(user_ids)} user(s).",
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
-
-class _HoneypotMessageModal(discord.ui.Modal, title="Honeypot message"):
-    message_input = discord.ui.TextInput(
-        label="Message shown in the honeypot channel",
-        placeholder="Enter the warning message.",
-        required=True,
-        # The warning is stored in an embed field, which Discord limits to 1024
-        # characters even though a modal text input can accept more.
-        max_length=1_024,
-        style=discord.TextStyle.paragraph,
-    )
-
-    def __init__(self, picker: "_ServerChannelPicker", current: str) -> None:
-        super().__init__()
-        self.picker = picker
-        self.message_input.default = current[:1_024]
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        if not await _authorize_server_interaction(
-            interaction, self.picker.ctx, self.picker.parent_view.guild
-        ):
-            return
-        message = str(self.message_input.value).strip()
-        if not message:
-            await interaction.response.send_message(
-                "The honeypot message cannot be empty.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        updated = await self.picker.parent_view._set_honeypot_message(message)
-        self.picker.parent_view._render()
-        try:
-            if self.picker.message is not None:
-                await self.picker.message.edit(
-                    view=self.picker,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            pass
-        status = (
-            "The honeypot message was updated."
-            if updated
-            else "The honeypot message was saved, but the existing warning could not be found."
-        )
-        await interaction.response.send_message(
-            status,
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -1322,11 +1217,6 @@ class _ServerSettingsView(AuthorLayoutView):
         legacy_reaction_channel = row.get("auto_reactions_channel") if row else None
         if not auto_reaction_channels and isinstance(legacy_reaction_channel, int):
             auto_reaction_channels.add(legacy_reaction_channel)
-        honeypot_row = await ctx.bot.pool.fetchrow(
-            "SELECT channel_id, message_template FROM honeypot_channels "
-            "WHERE guild_id = $1",
-            ctx.guild.id,
-        )
         values: dict[str, object] = {
             "tracking_enabled": bool(row["tracking_enabled"]) if row else True,
             "history_public": bool(row["history_public"]) if row else True,
@@ -1362,12 +1252,6 @@ class _ServerSettingsView(AuthorLayoutView):
             ),
             "auto_reaction_channels": auto_reaction_channels,
             "pinboard": row["pinboard"] if row else None,
-            "honeypot": honeypot_row["channel_id"] if honeypot_row else None,
-            "honeypot_message": (
-                honeypot_row.get("message_template")
-                if honeypot_row
-                else _DEFAULT_HONEYPOT_MESSAGE
-            ),
         }
         view = cls(ctx, values)
         await view._cleanup_stale_channels()
@@ -1435,9 +1319,6 @@ class _ServerSettingsView(AuthorLayoutView):
                     if selected == "hourly_posts":
                         await self._open_media_editor(interaction, selected)
                         return
-                    if selected == "honeypot":
-                        await self._open_channel_picker(interaction, selected)
-                        return
                     if selected == "auto_reactions":
                         await self._open_auto_reaction_editor(interaction)
                         return
@@ -1474,6 +1355,9 @@ class _ServerSettingsView(AuthorLayoutView):
             edit_reactions.callback = self._open_auto_reaction_editor
             reaction_controls.append(edit_reactions)
 
+        honeypots = discord.ui.Button(label="Manage honeypots", style=discord.ButtonStyle.secondary)
+        honeypots.callback = self._open_honeypots
+
         sections: list[tuple[str, list[list[discord.ui.Button]]]] = [
             ("### Server tracking/history", [rows[0]]),
             (
@@ -1481,7 +1365,7 @@ class _ServerSettingsView(AuthorLayoutView):
                 [[channel_button("auto_upload"), channel_button("hourly_posts")]],
             ),
             ("### Auto reactions", [reaction_controls]),
-            ("### Honeypot", [[channel_button("honeypot")]]),
+            ("### Honeypots", [[honeypots]]),
             ("### Auto-downloads", [[channel_button("auto_download")]]),
             ("### Pinboard", [[channel_button("pinboard")]]),
             (
@@ -1575,6 +1459,22 @@ class _ServerSettingsView(AuthorLayoutView):
                 self.guild.id
             )
 
+    async def _open_honeypots(self, interaction: discord.Interaction) -> None:
+        from extensions.moderation.honeypot import honeypot_panel
+
+        if self._active_channel_view is not None:
+            self._active_channel_view.stop()
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            panel = await honeypot_panel(cast("GuildContext", self.ctx))
+        except commands.CommandError as error:
+            await interaction.followup.send(str(error), ephemeral=True)
+            return
+        self._active_channel_view = panel
+        panel.message = await interaction.followup.send(
+            view=panel, ephemeral=True, wait=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+
     async def _open_channel_picker(
         self, interaction: discord.Interaction, kind: str
     ) -> None:
@@ -1654,16 +1554,6 @@ class _ServerSettingsView(AuthorLayoutView):
             self.ctx.bot.db_cache.set_hourly_posts(
                 guild_id, channel_id, set(media), interval
             )
-        elif kind == "honeypot":
-            await self.ctx.bot.pool.execute(
-                "INSERT INTO honeypot_channels (guild_id, channel_id, message_template) "
-                "VALUES ($1, $2, $3) ON CONFLICT (guild_id) DO UPDATE SET "
-                "channel_id=EXCLUDED.channel_id",
-                guild_id,
-                channel_id,
-                str(self.values.get("honeypot_message") or _DEFAULT_HONEYPOT_MESSAGE),
-            )
-            self.ctx.bot.cached_honeypots[guild_id] = channel_id
         elif kind == "auto_upload":
             media = _media_set(self.values.get("auto_upload_media"))
             await self.ctx.bot.pool.execute(
@@ -1733,55 +1623,6 @@ class _ServerSettingsView(AuthorLayoutView):
         self.ctx.bot.db_cache.add_reaction_guilds(guild_id)
         self.ctx.bot.db_cache.set_auto_reaction_channels(guild_id, normalized or None)
 
-    async def _set_honeypot_message(self, message: str) -> bool:
-        """Persist and apply the warning shown in the honeypot channel."""
-        await self.ctx.bot.pool.execute(
-            "UPDATE honeypot_channels SET message_template=$2 WHERE guild_id=$1",
-            self.guild.id,
-            message,
-        )
-        self.values["honeypot_message"] = message
-        channel_id = self.values.get("honeypot")
-        if not isinstance(channel_id, int):
-            return False
-        channel = self.guild.get_channel(channel_id)
-        if channel is None:
-            try:
-                fetched = await self.ctx.bot.fetch_channel(channel_id)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                fetched = None
-            channel = fetched
-        if not isinstance(channel, discord.TextChannel):
-            return False
-        bot_user = self.ctx.bot.user
-        if bot_user is None:
-            return False
-
-        async for candidate in channel.history(limit=100):
-            if candidate.author.id != bot_user.id or not candidate.embeds:
-                continue
-            embed = candidate.embeds[0]
-            field_index = next(
-                (
-                    index
-                    for index, field in enumerate(embed.fields)
-                    if field.name == "Watch your step!"
-                ),
-                None,
-            )
-            if field_index is None:
-                continue
-            updated = embed.copy()
-            updated.set_field_at(
-                field_index, name="Watch your step!", value=message, inline=False
-            )
-            await candidate.edit(
-                embed=updated,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return True
-        return False
-
     async def _set_media(self, kind: str, media: str, enabled: bool) -> None:
         values = _media_set(self.values.get(f"{kind}_media"))
         values.add(media) if enabled else values.discard(media)
@@ -1840,11 +1681,6 @@ class _ServerSettingsView(AuthorLayoutView):
                 "DELETE FROM guild_hourly_posts WHERE guild_id=$1", guild_id
             )
             self.ctx.bot.db_cache.set_hourly_posts(guild_id, None)
-        elif kind == "honeypot":
-            await self.ctx.bot.pool.execute(
-                "DELETE FROM honeypot_channels WHERE guild_id=$1", guild_id
-            )
-            self.ctx.bot.cached_honeypots.pop(guild_id, None)
         elif kind in {"poketwo", "auto_reactions"}:
             channel_column = _SERVER_CHANNEL_VALUE_KEYS[kind]
             if kind == "auto_reactions":
@@ -1875,8 +1711,6 @@ class _ServerSettingsView(AuthorLayoutView):
                 old_channel_id = channel_id if isinstance(channel_id, int) else 0
                 self.ctx.bot.db_cache.remove_pinboard(guild_id, old_channel_id)
         self.values[value_key] = None
-        if kind == "honeypot":
-            self.values["honeypot_message"] = _DEFAULT_HONEYPOT_MESSAGE
         if kind in {"poketwo", "auto_reactions"}:
             self.values[kind] = False
         if kind == "auto_reactions":
@@ -1903,22 +1737,27 @@ class Server(Cog):
         # destination helper and Components V2 editor.
         await self._edit_server_destination(ctx, "hourly_posts")  # type: ignore[attr-defined]
 
-    @commands.group(name="prefix", invoke_without_command=True)
+    @commands.hybrid_group(name="prefix", fallback="list")
     @commands.guild_only()
     async def prefix(self, ctx: GuildContext):
-        """Manage the server prefixes"""
+        """Manage case-insensitive server prefixes. Mentioning me always works."""
         format_dt = discord.utils.format_dt
 
-        sql = """SELECT * FROM guild_prefixes WHERE guild_id = $1 AND time IS NOT NULL ORDER BY time DESC"""
+        sql = """SELECT * FROM guild_prefixes WHERE guild_id = $1 ORDER BY time DESC"""
         records = await ctx.bot.pool.fetch(sql, ctx.guild.id)
 
-        if not bool(records):
-            raise commands.BadArgument("This server has no prefixes set.")
+        if not records:
+            await ctx.send(
+                "No server prefixes are set. You can still mention me to run commands."
+            )
+            return
 
         entries = [
             (
                 record["prefix"],
-                f'{format_dt(record["time"], "R")}  |  {format_dt(record["time"], "d")} | <@{record["author_id"]}>',
+                f'{format_dt(record["time"], "R")}  |  {format_dt(record["time"], "d")} | <@{record["author_id"]}>'
+                if record["author_id"] and record["time"]
+                else "Server default",
             )
             for record in records
         ]
@@ -1927,25 +1766,20 @@ class Server(Cog):
         await menu.start(ctx)
 
     @prefix.command(name="add", aliases=("set", "a", "+"))
+    @app_commands.describe(prefix="Case-insensitive text prefix to add.")
     @commands.has_guild_permissions(manage_guild=True, manage_messages=True)
     @commands.guild_only()
-    async def prefix_add(
-        self, ctx: GuildContext, *, prefix: str = commands.param(converter=to_lower)
-    ):
+    async def prefix_add(self, ctx: GuildContext, *, prefix: str):
         """Add a prefix to the server"""
         bot = self.bot
-        now = discord.utils.utcnow()
-        if len(prefix) > 10:
-            raise commands.BadArgument("Prefixes can only be 10 characters long.")
+        prefix = prefix.strip().lower()
+        if not 1 <= len(prefix) <= 10:
+            raise commands.BadArgument("Prefixes must be 1–10 characters long.")
 
-        try:
-            if prefix in bot.db_cache.prefixes[ctx.guild.id]:
-                raise commands.BadArgument("This prefix is already set.")
-        except KeyError:
-            pass
-
-        sql = """INSERT INTO guild_prefixes (guild_id, prefix, author_id, time) VALUES ($1, $2, $3, $4)"""
-        await bot.pool.execute(sql, ctx.guild.id, prefix, ctx.author.id, now)
+        sql = """INSERT INTO guild_prefixes (guild_id, prefix, author_id, time)
+                 VALUES ($1, $2, $3, now()) ON CONFLICT DO NOTHING RETURNING prefix"""
+        if not await bot.pool.fetchval(sql, ctx.guild.id, prefix, ctx.author.id):
+            raise commands.BadArgument("This prefix is already set.")
         bot.db_cache.add_prefix(ctx.guild.id, prefix)
         await ctx.send(
             view=SettingsMessageView(
@@ -1955,28 +1789,48 @@ class Server(Cog):
         )
 
     @prefix.command(name="remove", aliases=("delete", "r", "d", "del", "-"))
+    @app_commands.describe(prefix="Existing text prefix to remove. Bot mentions always work.")
     @commands.has_guild_permissions(manage_guild=True, manage_messages=True)
     @commands.guild_only()
-    async def prefix_remove(
-        self, ctx: GuildContext, *, prefix: str = commands.param(converter=to_lower)
-    ):
+    async def prefix_remove(self, ctx: GuildContext, *, prefix: str):
         """Remove a prefix from the server"""
         bot = self.bot
 
-        if prefix not in bot.db_cache.prefixes[ctx.guild.id]:
+        prefix = prefix.strip().lower()
+        sql = """DELETE FROM guild_prefixes WHERE guild_id = $1 AND prefix = $2
+                 RETURNING prefix"""
+        if not await bot.pool.fetchval(sql, ctx.guild.id, prefix):
             raise commands.BadArgument(
                 "This prefix does not exist. Check your spelling and try again."
             )
 
-        sql = """DELETE FROM guild_prefixes WHERE guild_id = $1 AND prefix = $2"""
-        await bot.pool.execute(sql, ctx.guild.id, prefix)
         bot.db_cache.remove_prefix(ctx.guild.id, prefix)
+        hint = (
+            " Mention me to run commands."
+            if not bot.db_cache.prefixes.get(ctx.guild.id)
+            else ""
+        )
         await ctx.send(
             view=SettingsMessageView(
-                ctx, f"## Prefix settings\nRemoved prefix `{prefix}` from the server."
+                ctx, f"## Prefix settings\nRemoved prefix `{prefix}` from the server.{hint}"
             ),
             allowed_mentions=discord.AllowedMentions.none(),
         )
+
+    @prefix_remove.autocomplete("prefix")
+    async def prefix_remove_choices(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        if not interaction.guild_id or not interaction.permissions.manage_guild:
+            return []
+        rows = await self.bot.pool.fetch(
+            "SELECT prefix FROM guild_prefixes WHERE guild_id = $1 ORDER BY prefix",
+            interaction.guild_id,
+        )
+        return [
+            app_commands.Choice(name=row["prefix"], value=row["prefix"])
+            for row in rows if current.casefold() in row["prefix"].casefold()
+        ][:25]
 
     async def add_adl_channel(self, channel: discord.TextChannel):
         sql = """

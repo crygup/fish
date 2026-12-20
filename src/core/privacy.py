@@ -1,14 +1,64 @@
 from __future__ import annotations
 
 from typing import Any
+
+from discord.ext import commands
+
 from utils.credentials import birthday_reward_subject
 
+
+def ensure_guild_history_visible(ctx: Any, guild: Any) -> None:
+    if not ctx.bot.db_cache.guild_history_visible_to(guild, ctx.author.id):
+        raise commands.BadArgument("This server has made its saved history private.")
+
+
+def can_view_statuses(ctx: Any, user: Any) -> bool:
+    cache = ctx.bot.db_cache
+    return (user.bot or cache.history_visible_to(user.id, ctx.author.id)) and (
+        ctx.guild is None
+        or user.id == ctx.author.id
+        or cache.guild_history_visible_to(ctx.guild, ctx.author.id)
+    )
+
+
+async def last_seen_statuses(ctx: Any, user: Any) -> list[Any]:
+    """Keep server lookups scoped. In DMs return one observation per status."""
+    if not can_view_statuses(ctx, user):
+        return []
+    return await ctx.bot.pool.fetch(
+        """WITH observations AS (
+               SELECT guild_id, status::text AS status, started_at AS last_seen, true AS active
+               FROM user_status_active WHERE user_id = $1
+               UNION ALL
+               SELECT guild_id, status, last_seen, false
+               FROM user_statuses WHERE user_id = $1 AND last_seen IS NOT NULL
+           ), latest AS (
+               SELECT DISTINCT ON (status) status, last_seen, active
+               FROM observations
+               WHERE guild_id = $2 OR ($2::bigint IS NULL AND ($3 OR guild_id NOT IN (
+                   SELECT guild_id FROM guild_settings WHERE NOT history_public
+               )))
+               ORDER BY status, active DESC, last_seen DESC
+           )
+           SELECT * FROM latest ORDER BY active DESC, last_seen DESC""",
+        user.id,
+        ctx.guild.id if ctx.guild else None,
+        user.id == ctx.author.id,
+    )
+
+
+def status_label(status: str) -> str:
+    return "Do Not Disturb" if status == "dnd" else status.title()
 USER_ID_TABLES = (
     "accounts",
     "web_sessions",
     "user_settings",
+    "music_playlists",
+    "voice_sessions",
+    "voice_plays",
     "user_statuses",
     "user_statuses_legacy_backup",
+    "user_status_active",
     "user_status_history",
     "avatars",
     "username_logs",
@@ -40,7 +90,8 @@ USER_ID_TABLES = (
     "click_user_guild_totals",
     "custom_role_assignments",
     "reaction_tracking",
-    "global_user_blocks",
+    "message_tracking",
+    "tracked_messages",
     "game_2048_stats",
     "game_2048_games",
     "lightsout_games",
@@ -56,7 +107,6 @@ USER_ID_TABLES = (
     "user_titles",
     "user_colors",
     "user_profiles",
-    "guild_protection_locks",
     "currency_transactions",
     "currency_claims",
     "currency_daily_rewards",
@@ -72,13 +122,19 @@ USER_ID_TABLES = (
 )
 
 GUILD_ID_TABLES = (
+    "voice_rooms",
+    "voice_hubs",
+    "voice_role_grants",
     "guild_icons",
     "guild_name_logs",
     "stag_logs",
     "guild_avatars",
+    "voice_sessions",
+    "voice_plays",
     "nickname_logs",
     "user_statuses",
     "user_statuses_legacy_backup",
+    "user_status_active",
     "user_status_history",
     "command_logs",
     "guild_settings",
@@ -115,6 +171,7 @@ GUILD_ID_TABLES = (
     "connectfour_games",
     "lightsout_games",
     "reaction_logs",
+    "tracked_messages",
     "wordle_games",
     "user_rep_logs",
     "guild_boards",
@@ -135,9 +192,11 @@ def _count(result: str) -> int:
 
 
 async def erase_user(connection: Any, user_id: int) -> int:
-    """Remove all rows that identify a Discord user in one transaction."""
+    """Remove the user's account data without undoing moderation decisions."""
 
     deleted = 0
+    await connection.execute("UPDATE voice_rooms SET owner_id=NULL WHERE owner_id=$1", user_id)
+    await connection.execute("DELETE FROM voice_role_grants WHERE user_id=$1", user_id)
     # Serialize with birthday awards before deleting the user's wallet/history.
     subject = birthday_reward_subject(user_id)
     await connection.execute("SELECT pg_advisory_xact_lock(hashtext($1))", subject)
@@ -157,11 +216,8 @@ async def erase_user(connection: Any, user_id: int) -> int:
         ("social_friendships", "user_low_id = $1 OR user_high_id = $1"),
         ("social_follows", "follower_id = $1 OR followed_id = $1"),
         ("social_marriages", "proposer_id = $1 OR recipient_id = $1"),
+        ("social_pets", "members @> $1::bigint"),
         ("mudae_recent_claims", "claiming_user_id = $1"),
-        (
-            "guild_hourly_post_blocks",
-            "user_id = $1 OR blocked_by = $1",
-        ),
     ):
         deleted += _count(
             await connection.execute(f"DELETE FROM {table} WHERE {predicate}", user_id)
@@ -179,9 +235,6 @@ async def erase_user(connection: Any, user_id: int) -> int:
         ("emoji_stats", "author_id"),
         ("custom_roles", "created_by"),
         ("custom_role_assignments", "assigned_by"),
-        ("channel_locks", "locked_by"),
-        ("global_user_blocks", "blocked_by"),
-        ("global_command_disables", "disabled_by"),
         ("guild_protection_incidents", "actor_id"),
         ("lottery_rounds", "winner_user_id"),
     ):
@@ -250,20 +303,26 @@ async def erase_user(connection: Any, user_id: int) -> int:
             user_id,
         )
     )
-    # Board posts retain the source author so deleting a user must remove
-    # those mirrored messages as well. Board block rows also identify both
-    # the blocked user and the moderator who created the block.
+    # Keep active restrictions and role/permission snapshots, but forget the
+    # moderator's identity. Only moderation commands may lift these restrictions.
+    for table, column in (
+        ("tracked_messages", "receiver_id"),
+        ("channel_locks", "locked_by"),
+        ("global_user_blocks", "blocked_by"),
+        ("global_command_disables", "disabled_by"),
+        ("guild_board_blocks", "blocked_by"),
+        ("guild_hourly_post_blocks", "blocked_by"),
+        ("video_upload_blocks", "blocked_by"),
+        ("post_upload_blocks", "blocked_by"),
+    ):
+        deleted += _count(
+            await connection.execute(
+                f"UPDATE {table} SET {column} = NULL WHERE {column} = $1", user_id
+            )
+        )
     deleted += _count(
         await connection.execute(
             "DELETE FROM guild_board_entries WHERE source_author_id = $1",
-            user_id,
-        )
-    )
-    deleted += _count(
-        await connection.execute(
-            """DELETE FROM guild_board_blocks
-               WHERE (target_type = 'user' AND target_id = $1)
-                  OR blocked_by = $1""",
             user_id,
         )
     )
@@ -285,19 +344,11 @@ async def erase_user(connection: Any, user_id: int) -> int:
             user_id,
         )
     )
-    # Video submissions can identify a user as the uploader, reviewer, or
-    # person blocked from submitting.  Remove all rows that reference them so
-    # account deletion does not leave an identifying audit trail behind.
+    # Submissions and personal library preferences are not moderation blocks.
     deleted += _count(
         await connection.execute(
             """DELETE FROM video_uploads
                WHERE uploader_id = $1 OR approved_by = $1 OR denied_by = $1""",
-            user_id,
-        )
-    )
-    deleted += _count(
-        await connection.execute(
-            "DELETE FROM video_upload_blocks WHERE user_id = $1 OR blocked_by = $1",
             user_id,
         )
     )
@@ -314,12 +365,6 @@ async def erase_user(connection: Any, user_id: int) -> int:
         await connection.execute(
             """DELETE FROM post_uploads
                WHERE uploader_id = $1 OR approved_by = $1 OR denied_by = $1""",
-            user_id,
-        )
-    )
-    deleted += _count(
-        await connection.execute(
-            "DELETE FROM post_upload_blocks WHERE user_id = $1 OR blocked_by = $1",
             user_id,
         )
     )

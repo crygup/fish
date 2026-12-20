@@ -43,8 +43,8 @@ router = APIRouter()
 @router.get("/tracking-categories")
 async def tracking_categories():
     from extensions.settings.logging import (
-        TRACKING_CATEGORY_LABELS,
         SERVER_TRACKING_CATEGORY_LABELS,
+        TRACKING_CATEGORY_LABELS,
     )
 
     def entries(labels):
@@ -72,7 +72,7 @@ async def tracking_categories():
 async def list_commands():
     if not api_state.bot_ref:
         raise HTTPException(503, "Bot not ready")
-    from extensions.help import _required_permissions, _permission_label
+    from extensions.help import _permission_label, _required_permissions
 
     # Inspect the registered app tree, not aliases or merely the hybrid class.
     registered_apps = [
@@ -80,6 +80,7 @@ async def list_commands():
         for app in api_state.bot_ref.tree.walk_commands()
         if isinstance(app, app_commands.Command)
     ]
+    by_path = {app.qualified_name: app for app in registered_apps}
     cmds = []
     for c in api_state.bot_ref.walk_commands():
         if c.hidden or c.cog_name in ("Owner", "Jishaku"):
@@ -87,6 +88,11 @@ async def list_commands():
         if re.match(r"^effect(?:-\d+)?\s+", c.qualified_name.casefold()):
             continue
         apps = [app for app in registered_apps if getattr(app, "wrapped", None) is c]
+        route = c.extras.get("slash_path")
+        slash_usage = None
+        if route in by_path:
+            apps = [by_path[route]]
+            slash_usage = c.extras["slash_usage"]
         usage = c.extras.get("usage") or c.usage or ""
         params = []
         for name, param in c.clean_params.items():
@@ -106,10 +112,16 @@ async def list_commands():
             )
         # Dynamic parsers expose one internal parameter, not their public inputs.
         if usage and len(params) == 1 and params[0]["name"] in {
-            "arguments", "args", "pipeline"
+            "argument", "arguments", "args", "pipeline"
         }:
             params[0]["syntax"] = usage
             params[0]["default"] = None
+        # Media cards already list the text syntax under Text arguments.
+        # Show the slash invocation (including its preset) in the usage line.
+        if slash_usage:
+            if usage and not any(p.get("syntax") == usage for p in params):
+                params = [{"name": "arguments", "syntax": usage}]
+            usage = slash_usage
         permissions = []
         for command in [c, *c.parents]:
             for permission in _required_permissions(command):
@@ -544,7 +556,6 @@ async def send_message_challenge(response: Response, request: Request):
 async def send_message(
     payload: MessagePayload,
     request: Request,
-    authorization: str | None = Header(None),
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
     challenge: str | None = Header(None, alias="X-Fishie-Message-Challenge"),
     challenge_cookie: str | None = Cookie(
@@ -582,7 +593,7 @@ async def send_message(
         except (commands.CommandError, ValueError) as error:
             raise HTTPException(400, str(error)) from error
     if payload.discord_id:
-        user = await api_auth._verify_token(authorization, session_id)
+        user = await api_auth._verify_session(session_id)
         if not hmac.compare_digest(str(user["id"]), payload.discord_id):
             raise HTTPException(403, "The Discord identity does not match your session")
 

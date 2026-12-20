@@ -27,6 +27,8 @@ class User(Cog):
 
     async def add_server_tag(self, user: discord.User) -> None:
         tag, guild_id, guild_created_at, badge_url = self._server_tag_values(user)
+        if not self.bot.db_cache.guild_tracking_enabled(guild_id, "tags"):
+            return
         await self.bot.pool.execute(
             """
             INSERT INTO stag_logs(
@@ -125,12 +127,16 @@ class User(Cog):
         if not after_m.nick:
             return
 
+        if not self.bot.db_cache.guild_tracking_enabled(after_m.guild.id):
+            return
         if self.bot.db_cache.user_tracking_opted_out(after_m.id, "nickname"):
             return
 
         await self.add_nickname(after_m)
 
     async def add_join(self, member: discord.Member):
+        if not self.bot.db_cache.guild_tracking_enabled(member.guild.id, "joins"):
+            return
         sql = """
         INSERT INTO member_join_logs(member_id, guild_id, time)
         VALUES($1, $2, $3)

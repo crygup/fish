@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import datetime
 import math
-from dataclasses import dataclass
+from bisect import bisect_right
 from io import BytesIO
+from typing import Any
 
 from PIL import Image, ImageDraw
 
@@ -18,138 +19,70 @@ STATUS_COLORS: dict[str, tuple[int, int, int]] = {
 STATUS_ORDER = ("online", "idle", "dnd", "offline")
 
 
-@dataclass(frozen=True, slots=True)
-class StatusInterval:
-    status: str
-    started_at: datetime.datetime
-    ended_at: datetime.datetime | None
-
-
-def hourly_statuses(
-    intervals: list[StatusInterval],
-    start_date: datetime.date,
-    *,
-    days: int = 31,
-    now: datetime.datetime | None = None,
-) -> list[list[str | None]]:
-    now = now or datetime.datetime.now(datetime.UTC)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=datetime.UTC)
-    window_start = datetime.datetime.combine(
-        start_date,
-        datetime.time.min,
-        tzinfo=datetime.UTC,
-    )
-    window_end = min(window_start + datetime.timedelta(days=days), now)
-    totals = [
-        [{status: 0.0 for status in STATUS_ORDER} for _ in range(24)]
-        for _ in range(days)
-    ]
-
-    for interval in intervals:
-        if interval.status not in STATUS_COLORS:
-            continue
-        started_at = interval.started_at
-        ended_at = interval.ended_at or now
-        if started_at.tzinfo is None:
-            started_at = started_at.replace(tzinfo=datetime.UTC)
-        if ended_at.tzinfo is None:
-            ended_at = ended_at.replace(tzinfo=datetime.UTC)
-        cursor = max(started_at.astimezone(datetime.UTC), window_start)
-        interval_end = min(ended_at.astimezone(datetime.UTC), window_end)
-        while cursor < interval_end:
-            day_index = (cursor.date() - start_date).days
-            if day_index < 0 or day_index >= days:
-                break
-            next_hour = cursor.replace(
-                minute=0,
-                second=0,
-                microsecond=0,
-            ) + datetime.timedelta(hours=1)
-            segment_end = min(interval_end, next_hour)
-            totals[day_index][cursor.hour][interval.status] += (
-                segment_end - cursor
-            ).total_seconds()
-            cursor = segment_end
-
-    result: list[list[str | None]] = []
-    for day in totals:
-        hours: list[str | None] = []
-        for hour in day:
-            longest = max(hour.values())
-            if longest <= 0:
-                hours.append(None)
-                continue
-            hours.append(
-                next(status for status in STATUS_ORDER if hour[status] == longest)
-            )
-        result.append(hours)
-    return result
-
-
 def merged_hourly_statuses(
-    intervals_by_guild: dict[int, list[StatusInterval]],
-    primary_guild_id: int,
+    rows: list[Any],
+    primary_guild_id: int | None,
     start_date: datetime.date,
-    *,
+    now: datetime.datetime,
+    zone: datetime.tzinfo,
     days: int = 31,
-    now: datetime.datetime | None = None,
-) -> list[list[str | None]]:
-    """Merge user-wide presence without double-counting shared guild events.
+) -> list[list[tuple[str, bool] | None]]:
+    """One local cell per hour. Count elapsed seconds in UTC across DST changes."""
+    midnight = datetime.datetime.combine(start_date, datetime.time.min, tzinfo=zone)
+    # A skipped hour has zero duration; both folds of a repeated hour share a cell.
+    boundaries = [
+        (midnight + datetime.timedelta(hours=i)).timestamp() for i in range(days * 24 + 1)
+    ]
+    end = min(boundaries[-1], now.timestamp())
+    # Choose the best-covered server per hour, preferring this server on ties.
+    # Shared guilds must never multiply a member's activity.
+    totals: dict[tuple[int, int], dict[str, float]] = {}
+    for row in rows:
+        cursor = max(row["started_at"].timestamp(), boundaries[0])
+        stop = min((row["ended_at"] or now).timestamp(), end)
+        hour = bisect_right(boundaries, cursor) - 1
+        while cursor < stop:
+            until = min(stop, boundaries[hour + 1])
+            if until > cursor:
+                counts = totals.setdefault((hour, row["guild_id"]), {})
+                status = row["status"]
+                counts[status] = counts.get(status, 0) + (until - cursor)
+            cursor = until
+            hour += 1
 
-    Discord emits the same user presence through every shared guild. The
-    current guild remains authoritative wherever it has an observation; empty
-    hours are then filled from the most complete remaining guild timelines.
-    """
-    now = now or datetime.datetime.now(datetime.UTC)
-    timelines = {
-        guild_id: hourly_statuses(
-            intervals,
-            start_date,
-            days=days,
-            now=now,
-        )
-        for guild_id, intervals in intervals_by_guild.items()
-    }
-    merged: list[list[str | None]] = [[None] * 24 for _ in range(days)]
-
-    def observed_hours(timeline: list[list[str | None]]) -> int:
-        return sum(status is not None for day in timeline for status in day)
-
-    guild_order: list[int] = []
-    if primary_guild_id in timelines:
-        guild_order.append(primary_guild_id)
-    guild_order.extend(
-        sorted(
-            (guild_id for guild_id in timelines if guild_id != primary_guild_id),
-            key=lambda guild_id: (-observed_hours(timelines[guild_id]), guild_id),
-        )
-    )
-
-    for guild_id in guild_order:
-        timeline = timelines[guild_id]
-        for day_index, day in enumerate(timeline):
-            for hour, status in enumerate(day):
-                if merged[day_index][hour] is None and status is not None:
-                    merged[day_index][hour] = status
-    return merged
+    best: dict[int, tuple[float, bool, int]] = {}
+    result: list[list[tuple[str, bool] | None]] = [[None] * 24 for _ in range(days)]
+    for (hour, guild_id), counts in totals.items():
+        covered = sum(counts.values())
+        score = (covered, guild_id == primary_guild_id, -guild_id)
+        if hour in best and score <= best[hour]:
+            continue
+        best[hour] = score
+        dominant = max(STATUS_ORDER, key=lambda status: counts.get(status, 0))
+        duration = min(end, boundaries[hour + 1]) - boundaries[hour]
+        result[hour // 24][hour % 24] = (dominant, covered < duration - 1)
+    return result
 
 
 def render_status_calendar(
     username: str,
     start_date: datetime.date,
-    statuses: list[list[str | None]],
+    rows: list[Any],
+    primary_guild_id: int | None,
+    now: datetime.datetime,
+    zone: datetime.tzinfo,
 ) -> BytesIO:
+    statuses = merged_hourly_statuses(rows, primary_guild_id, start_date, now, zone)
     columns = 7
     first_weekday = start_date.weekday()
-    rows = math.ceil((first_weekday + len(statuses)) / columns)
+    weeks = math.ceil((first_weekday + len(statuses)) / columns)
     width = 920
     margin = 42
     gap = 10
     cell_width = (width - margin * 2 - gap * (columns - 1)) // columns
     cell_height = 86
     grid_y = 92
-    height = grid_y + rows * cell_height + (rows - 1) * gap + 94
+    height = grid_y + weeks * cell_height + (weeks - 1) * gap + 94
     canvas = Image.new("RGB", (width, height), (17, 18, 20))
     draw = ImageDraw.Draw(canvas)
     label_font = text_font("", 17)
@@ -170,12 +103,15 @@ def render_status_calendar(
         tile_height = cell_height + 1
         tile = Image.new("RGB", (tile_width, tile_height), (43, 45, 49))
         tile_draw = ImageDraw.Draw(tile)
-        for hour, status in enumerate(hours):
+        for hour, cell in enumerate(hours):
+            if cell is None:
+                continue
+            status, partial = cell
             left = round(hour * tile_width / 24)
             right = round((hour + 1) * tile_width / 24)
             tile_draw.rectangle(
-                (left, 0, max(left, right - 1), tile_height - 1),
-                fill=STATUS_COLORS.get(status or "", (43, 45, 49)),
+                (left, tile_height // 2 if partial else 0, max(left, right - 1), tile_height - 1),
+                fill=STATUS_COLORS[status],
             )
         mask = Image.new("L", (tile_width, tile_height), 0)
         ImageDraw.Draw(mask).rounded_rectangle(
@@ -212,11 +148,12 @@ def render_status_calendar(
         )
         draw.text(
             (legend_x + 31, legend_y - 2),
-            status.title(),
+            "DND" if status == "dnd" else status.title(),
             font=legend_font,
             fill=(220, 221, 225),
         )
         legend_x += 142
+    draw.text((legend_x, legend_y + 2), "Half bar = partial data", font=label_font, fill=(220, 221, 225))
 
     output = BytesIO()
     canvas.save(output, "PNG", optimize=True)

@@ -11,8 +11,9 @@ from typing import Any
 
 import asyncpg
 
-from .privacy import erase_user
 from utils.credentials import birthday_reward_subject
+
+from .privacy import erase_user
 
 RESTORE_NOTICE = "Hidden now. You have 31 days to restore this data with `settings restore` or the website."
 PRIVACY_LOCK = 0x4649534844454C
@@ -62,6 +63,51 @@ async def deletion(
                     {"scope": scope, "id": subject_id, "full": full, "restored": False}
                 ),
             )
+
+
+async def delete_statuses(conn: Any, user_id: int, record_id: int | None = None) -> int:
+    """Archive presence periods and their matching compact last-seen entries."""
+    if record_id is None:
+        deleted = 0
+        for table in ("user_status_active", "user_status_history", "user_statuses"):
+            result = await conn.execute(f"DELETE FROM {table} WHERE user_id=$1", user_id)
+            deleted += int(result.rsplit(" ", 1)[-1])
+        return deleted
+    # user_statuses has a composite primary key, not a history ID. An older
+    # deleted interval must not remove the last-seen entry for a later one.
+    removed = await conn.fetchrow(
+        """WITH closed AS (
+               DELETE FROM user_status_history WHERE user_id=$1 AND id=$2
+               RETURNING guild_id, status, started_at, ended_at
+           ), active AS (
+               DELETE FROM user_status_active WHERE user_id=$1 AND id=$2
+               RETURNING guild_id, status, started_at, NULL::timestamptz AS ended_at
+           ), removed AS (
+               SELECT * FROM closed UNION ALL SELECT * FROM active
+           ), cleared AS (
+               DELETE FROM user_statuses s USING removed r
+               WHERE s.user_id=$1 AND s.guild_id=r.guild_id AND s.status=r.status::text
+                 AND s.last_seen = coalesce(r.ended_at, r.started_at)
+           )
+           SELECT guild_id, status::text AS status FROM removed""",
+        user_id,
+        record_id,
+    )
+    if removed is None:
+        return 0
+    # If the latest record was deleted, fall back to the previous observation.
+    # The privacy transaction already holds the exclusive deletion lock.
+    await conn.execute(
+        """INSERT INTO user_statuses (user_id, guild_id, status, last_seen)
+           SELECT user_id, guild_id, status::text, ended_at FROM user_status_history
+           WHERE user_id=$1 AND guild_id=$2 AND status::text=$3
+           ORDER BY started_at DESC, id DESC LIMIT 1
+           ON CONFLICT DO NOTHING""",
+        user_id,
+        removed["guild_id"],
+        removed["status"],
+    )
+    return 1
 
 
 async def delete_account(bot: Any, user_id: int) -> int:
@@ -118,8 +164,47 @@ async def pending_status(
     return {"records": row["records"], "next_expiry": row["next_expiry"]}
 
 
-async def _restore_row(conn: Any, row: Any, column_cache: dict[str, list[str]]) -> bool:
+# Independent history records have no additive conflict rules or dependencies.
+# Group only consecutive, identically shaped inserts so the latest snapshot
+# still wins, even if an older snapshot predates a new column.
+_BULK_HISTORY = frozenset({
+    "voice_sessions",
+    "voice_plays",
+    "tracked_messages",
+    "user_status_active", "user_status_history", "user_statuses", "member_join_logs", "command_logs",
+    "avatars", "guild_avatars", "guild_icons", "guild_name_logs", "username_logs",
+    "display_name_logs", "nickname_logs", "stag_logs", "discrim_logs",
+    "download_events", "emoji_stats", "reaction_logs", "corn_reacts",
+})
+
+
+def _restore_groups(rows: list[Any]):
+    batch = []
+    previous = None
+    for row in rows:
+        table = row["table_name"]
+        key = None
+        if table in _BULK_HISTORY and row["after_data"] is None:
+            key = (table, _json(row["before_data"]).keys())
+        if batch and (key is None or key != previous or len(batch) >= 500):
+            yield batch
+            batch = []
+        batch.append(row)
+        previous = key
+    if batch:
+        yield batch
+
+
+async def _restore_group(
+    conn: Any, group: list[Any], column_cache: dict[str, list[str]]
+) -> int | None:
+    """Return affected rows, zero for newer state, or None to retry later."""
+    row = group[0]
     table = row["table_name"]
+    # Never reopen a deleted interval, including archives from before the split.
+    # Closing at deletion preserves its ID even if a new status has since started.
+    if table == "user_status_active":
+        table = "user_status_history"
     if not re.fullmatch(r"[a-z_][a-z0-9_]*", table):
         raise ValueError("Invalid archived table")
     # Only tables carrying the privacy trigger can be restored, never sessions
@@ -136,18 +221,20 @@ async def _restore_row(conn: Any, row: Any, column_cache: dict[str, list[str]]) 
         column_cache[table] = [c["attname"] for c in columns]
     names = column_cache[table]
     if not names:
-        return False
+        return None
     data = _json(row["before_data"])
     # Newly added columns must use their defaults for older archived rows.
     names = [name for name in names if name in data]
+    if table == "user_status_history" and "ended_at" not in names:
+        names.append("ended_at")
     if not names:
-        return False
+        return None
     key = _json(row["identity_data"])
     if row["after_data"] is not None:
         after = _json(row["after_data"])
         changed = [name for name in names if data.get(name) != after.get(name)]
         if not changed:
-            return True
+            return 0
         # Restore anonymized fields only if they still have the deletion value.
         sets = ", ".join(f'"{name}"=old."{name}"' for name in changed)
         guards = " AND ".join(
@@ -158,12 +245,20 @@ async def _restore_row(conn: Any, row: Any, column_cache: dict[str, list[str]]) 
             f"""UPDATE public."{table}" target SET {sets}
                 FROM jsonb_populate_record(NULL::public."{table}", $1::text::jsonb) old,
                      jsonb_populate_record(NULL::public."{table}", $2::text::jsonb) expected
-                WHERE to_jsonb(target) @> $3::text::jsonb AND {guards}""",
+                WHERE to_jsonb(target.*) @> $3::text::jsonb AND {guards}""",
             json.dumps(data),
             json.dumps(after),
             json.dumps(key),
         )
-        return result != "UPDATE 0"
+        if result != "UPDATE 0":
+            return 1
+        # A newer value wins. Missing rows may still arrive from a parent
+        # archive in the next pass, so defer only those.
+        exists = await conn.fetchval(
+            f'SELECT EXISTS(SELECT 1 FROM public."{table}" t WHERE to_jsonb(t.*) @> $1::text::jsonb)',
+            json.dumps(key),
+        )
+        return 0 if exists else None
 
     # Expired one-shot work must not be executed again after a restore.
     if table == "social_marriages" and await conn.fetchval(
@@ -172,18 +267,18 @@ async def _restore_row(conn: Any, row: Any, column_cache: dict[str, list[str]]) 
         [data["proposer_id"], data["recipient_id"]],
         data["id"],
     ):
-        return False
+        return None
     if table == "social_marriage_members" and await conn.fetchval(
         "SELECT EXISTS(SELECT 1 FROM social_marriage_members WHERE user_id=$1 AND marriage_id<>$2)",
         data["user_id"],
         data["marriage_id"],
     ):
-        return False
+        return None
     if table == "lottery_tickets" and not await conn.fetchval(
         "SELECT EXISTS(SELECT 1 FROM lottery_rounds WHERE round_start=$1 AND status='open')",
         datetime.fromisoformat(data["round_start"]),
     ):
-        return False
+        return None
     if (
         table == "reminders"
         and data.get("expires")
@@ -191,7 +286,7 @@ async def _restore_row(conn: Any, row: Any, column_cache: dict[str, list[str]]) 
             "SELECT $1::timestamptz <= now()", datetime.fromisoformat(data["expires"])
         )
     ):
-        return False
+        return None
     if table in {"user_colors", "user_titles", "user_racing_emojis", "user_rings"}:
         field = "equipped_count" if table == "user_rings" else "equipped"
         if field in data and await conn.fetchval(
@@ -223,18 +318,33 @@ async def _restore_row(conn: Any, row: Any, column_cache: dict[str, list[str]]) 
     elif table == "message_xp":
         conflict = "ON CONSTRAINT message_xp_pkey DO UPDATE SET xp=COALESCE(message_xp.xp,0)+COALESCE(EXCLUDED.xp,0), messages=COALESCE(message_xp.messages,0)+COALESCE(EXCLUDED.messages,0)"
     quoted = ", ".join(f'"{name}"' for name in names)
+    records = [data, *(_json(r["before_data"]) for r in group[1:])]
+    if table == "user_status_history":
+        for record, snapshot in zip(records, group):
+            if record.get("ended_at") is None:
+                record["ended_at"] = max(
+                    snapshot["deleted_at"], datetime.fromisoformat(record["started_at"])
+                ).isoformat()
+    if table == "voice_sessions":
+        # An archived live session stopped at deletion, not days later at restore.
+        for record, snapshot in zip(records, group):
+            if record["left_at"] is None:
+                record["left_at"] = max(
+                    snapshot["deleted_at"], datetime.fromisoformat(record["joined_at"])
+                ).isoformat()
     result = await conn.execute(
         f"""INSERT INTO public."{table}" ({quoted}) OVERRIDING SYSTEM VALUE
-            SELECT {quoted} FROM jsonb_populate_record(NULL::public."{table}", $1::text::jsonb)
+            SELECT {quoted} FROM jsonb_populate_recordset(NULL::public."{table}", $1::text::jsonb)
             ON CONFLICT {conflict}""",
-        json.dumps(data),
+        json.dumps(records),
     )
     # A natural-key duplicate represents newer state, which takes precedence.
-    return result.startswith("INSERT")
+    return int(result.rsplit(" ", 1)[-1])
 
 
 async def restore(pool: Any, subject_id: int, *, scope: str = "user") -> dict[str, int]:
     restored = 0
+    skipped = 0
     column_cache: dict[str, list[str]] = {}
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -252,7 +362,8 @@ async def restore(pool: Any, subject_id: int, *, scope: str = "user") -> dict[st
                 ids,
             )
             rows = await conn.fetch(
-                """SELECT r.* FROM privacy_deleted_rows r
+                """SELECT r.*, d.created_at AS deleted_at FROM privacy_deleted_rows r
+                   JOIN privacy_deletions d ON d.id=r.deletion_id
                    WHERE (r.deletion_id=ANY($1::bigint[]) OR r.deletion_id IN (
                        SELECT deletion_id FROM privacy_deleted_rows WHERE id=ANY($2::bigint[])))
                      AND NOT EXISTS(SELECT 1 FROM privacy_deletion_holds h WHERE h.row_id=r.id)
@@ -262,24 +373,32 @@ async def restore(pool: Any, subject_id: int, *, scope: str = "user") -> dict[st
             )
             # Retry child rows after their parents; savepoints keep one stale FK
             # or changed catalog item from preventing unrelated history recovery.
-            while rows:
+            groups = list(_restore_groups(rows))
+            while groups:
                 deferred = []
-                for row in rows:
+                progress = False
+                for group in groups:
                     try:
                         async with conn.transaction():
-                            if not await _restore_row(conn, row, column_cache):
-                                deferred.append(row)
+                            count = await _restore_group(conn, group, column_cache)
+                            if count is None:
+                                deferred.append(group)
                                 continue
                             await conn.execute(
-                                "DELETE FROM privacy_deleted_rows WHERE id=$1",
-                                row["id"],
+                                "DELETE FROM privacy_deleted_rows WHERE id=ANY($1::bigint[])",
+                                [row["id"] for row in group],
                             )
-                            restored += 1
                     except asyncpg.IntegrityConstraintViolationError:
-                        deferred.append(row)
-                if len(deferred) == len(rows):
+                        # Isolate a stale row instead of losing the whole chunk.
+                        deferred.extend([row] for row in group)
+                        progress |= len(group) > 1
+                    else:
+                        restored += count
+                        skipped += len(group) - count
+                        progress = True
+                if not progress:
                     break
-                rows = deferred
+                groups = deferred
             pending = await conn.fetchval(
                 "SELECT COUNT(*) FROM privacy_deleted_rows WHERE deletion_id=ANY($1::bigint[])",
                 ids,
@@ -295,7 +414,7 @@ async def restore(pool: Any, subject_id: int, *, scope: str = "user") -> dict[st
                     }
                 ),
             )
-    return {"restored": restored, "pending": pending}
+    return {"restored": restored, "skipped": skipped, "pending": pending}
 
 
 async def invalidate(bot: Any, event: dict[str, Any]) -> None:
@@ -303,8 +422,8 @@ async def invalidate(bot: Any, event: dict[str, Any]) -> None:
     if event["scope"] == "user":
         from utils.vars import (
             refresh_user_badges,
-            save_user_badges_document,
             remove_user_badge,
+            save_user_badges_document,
         )
 
         latest = await bot.pool.fetchval(
@@ -344,6 +463,17 @@ async def invalidate(bot: Any, event: dict[str, Any]) -> None:
         bot._privacy_cache_lock = asyncio.Lock()
     async with bot._privacy_cache_lock:
         await bot.populate_cache()
+        mudae = bot.get_cog("Mudae")
+        if mudae is not None and (
+            event["scope"] == "guild" or event.get("full") or event.get("restored")
+        ):
+            await mudae.refresh_tracking(event["scope"], subject)
+        if event.get("restored"):
+            bot.dispatch(
+                "voice_tracking_enabled",
+                subject if event["scope"] == "user" else None,
+                subject if event["scope"] == "guild" else None,
+            )
 
 
 async def privacy_listener(bot: Any) -> None:
