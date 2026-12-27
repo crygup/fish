@@ -43,7 +43,6 @@ except ModuleNotFoundError:
 if TYPE_CHECKING:
     from extensions.context import Context
 
-TESTING = False  # set to False for production Mudae
 MudaeID = 432610292342587392
 
 SPHERE_MAP: dict[int, str] = {
@@ -66,23 +65,9 @@ SPHERE_MAP: dict[int, str] = {
 }
 
 OQ_SPHERE_MAP: dict[int, str] = {
-    sp.id: "red",  # type: ignore
-    spR2.id: "red",  # type: ignore
+    **SPHERE_MAP,
     spP.id: "purple",  # type: ignore
-    spB.id: "blue",  # type: ignore
-    spT.id: "teal",  # type: ignore
-    spG.id: "green",  # type: ignore
-    spY.id: "yellow",  # type: ignore
-    spO.id: "orange",  # type: ignore
-    spB2.id: "blue",  # type: ignore
-    spT2.id: "teal",  # type: ignore
-    spG2.id: "green",  # type: ignore
-    spY2.id: "yellow",  # type: ignore
-    spO2.id: "orange",  # type: ignore
     spP2.id: "purple",  # type: ignore
-    # In OQ, ``spW`` is the red/reward sphere.  It is named differently
-    # from the standard red sphere in alternate Mudae emoji packs.
-    spW2.id: "red",  # type: ignore
 }
 
 # Mudae can install alternate sphere emoji packs.  The alternate custom
@@ -115,37 +100,17 @@ _SPHERE_NAME_MAP.update(
 )
 _SPHERE_HIDDEN_NAMES.add("spu2")
 
-# OQ uses the ``spW`` variant for its red/reward sphere.  The same name is
-# used by OT for a different rare (rainbow) sphere, so keep the OQ alias
-# scoped to the OQ parser instead of changing the shared name map.
-_OQ_SPHERE_NAME_MAP = dict(_SPHERE_NAME_MAP)
-_OQ_SPHERE_NAME_MAP.update({"spw": "red", "spw2": "red"})
-
-# OC has the same upgraded/red reward variant in some alternate packs.
-_OC_SPHERE_NAME_MAP = dict(_SPHERE_NAME_MAP)
-_OC_SPHERE_NAME_MAP.update({"spw": "red", "spw2": "red"})
+# OC and OQ use the same upgraded red sphere that OT calls rainbow.
+_OC_OQ_SPHERE_NAME_MAP = {**_SPHERE_NAME_MAP, "spw": "red", "spw2": "red"}
 
 # ``$ot`` may use a different installed emoji pack from ``$oc``/``$oq``.
 # Keep the alternate IDs observed in Mudae's payload in this map so a gateway
 # event remains classifiable even if Discord omits an emoji name.
 OT_SPHERE_MAP: dict[int, str] = {
-    **SPHERE_MAP,
-    spB2.id: "blue",  # type: ignore
-    spO2.id: "orange",  # type: ignore
-    spY2.id: "yellow",  # type: ignore
+    **OQ_SPHERE_MAP,
     spL2.id: "light",  # type: ignore
-    spG2.id: "green",  # type: ignore
-    spT2.id: "teal",  # type: ignore
-    spP2.id: "purple",  # type: ignore
-    # OT calls this alternate sphere the rainbow/rare reward sphere. Keep
-    # this meaning separate from OC/OQ, where the same emoji is red.
     spW2.id: "rainbow",  # type: ignore
 }
-OT_SPHERE_MAP.update(
-    {
-        spP.id: "purple",  # type: ignore
-    }
-)
 
 # The simulator uses the alternate Mudae sphere pack from the supplied
 # payload.  Keeping the actual custom emoji objects here prevents a semantic
@@ -160,6 +125,7 @@ OT_SIM_EMOJIS: dict[str, discord.PartialEmoji] = {
     "teal": spT2,
     "purple": spP2,
 }
+_OT_DISPLAY_EMOJIS = {**OT_SIM_EMOJIS, "red": sp, "purple": spP}
 
 
 class UnsupportedSphereEmoji(ValueError):
@@ -243,10 +209,8 @@ def _sphere_color(emoji: object, mapping: Mapping[int, str]) -> tuple[bool, str 
     if normalized_name in _SPHERE_HIDDEN_NAMES:
         return True, None
     if normalized_name is not None:
-        if mapping is OQ_SPHERE_MAP:
-            name_map = _OQ_SPHERE_NAME_MAP
-        elif mapping is SPHERE_MAP:
-            name_map = _OC_SPHERE_NAME_MAP
+        if mapping is SPHERE_MAP or mapping is OQ_SPHERE_MAP:
+            name_map = _OC_OQ_SPHERE_NAME_MAP
         else:
             name_map = _SPHERE_NAME_MAP
         color = name_map.get(normalized_name)
@@ -271,6 +235,7 @@ def _sphere_color(emoji: object, mapping: Mapping[int, str]) -> tuple[bool, str 
 
 GRID_SIZE = 5
 CENTER = 12
+OC_MAX_CLICKS = 5
 OQ_TARGET_TOTAL = 4
 OQ_PURPLES_BEFORE_RED = 3
 OQ_MAX_CLICKS = 7
@@ -379,8 +344,7 @@ def _oq_best_clicks(revealed: dict[int, str]) -> list[int]:
     purple_count = sum(color == "purple" for color in revealed.values())
     clicks_used = _oq_clicks_used(revealed)
     if (
-        len(targets) >= OQ_TARGET_TOTAL
-        or "red" in revealed.values()
+        "red" in revealed.values()
         or purple_count >= OQ_PURPLES_BEFORE_RED
         or clicks_used >= OQ_MAX_CLICKS
     ):
@@ -494,11 +458,11 @@ def _ot_required_masks(
 def _ot_layout_statistics(
     number_colors: int,
     revealed_items: tuple[tuple[int, str], ...],
-) -> tuple[int, tuple[int, ...], bool]:
+) -> tuple[int, tuple[int, ...]]:
     """Count all compatible layouts, without a traversal-order cutoff."""
     empty = (0,) * (GRID_SIZE**2)
     if not 6 <= number_colors <= 9 or any(not 0 <= i < 25 for i, _ in revealed_items):
-        return 0, empty, True
+        return 0, empty
 
     required, blue_mask = _ot_required_masks(revealed_items)
     named = dict(OT_COMMON_SHIPS)
@@ -506,7 +470,7 @@ def _ot_layout_statistics(
         named.setdefault(colour, 2)
     rares = number_colors - 1 - len(named)
     if rares < 0:
-        return 0, empty, True
+        return 0, empty
 
     # A tag identifies a named line. Tag zero is any unseen rare colour;
     # counting these as identical avoids counting permutations of unseen names.
@@ -525,7 +489,7 @@ def _ot_layout_statistics(
     tags = (1 << len(named)) - 1
     if fish_native is not None:
         count, blue = fish_native.ot_counts(starts, nonblue, tags, rares)
-        return count, tuple(blue), True
+        return count, tuple(blue)
 
     # Local Python-only installs use the same recurrence. Always decide the
     # first free cell next, so a layout can only be reached in one order.
@@ -549,16 +513,15 @@ def _ot_layout_statistics(
         return total, tuple(blue_counts)
 
     try:
-        count, counts = solve(OT_BOARD_MASK, tags, rares)
-        return count, counts, True
+        return solve(OT_BOARD_MASK, tags, rares)
     finally:
         solve.cache_clear()
 
 
 def _ot_recommendations(
     revealed: dict[int, str], number_colors: int
-) -> tuple[set[int], set[int], list[int], dict[int, float], bool]:
-    """Return safe cells, dangerous cells, ranked moves and blue probabilities."""
+) -> tuple[set[int], set[int], list[int]]:
+    """Return safe cells, dangerous cells and ranked moves."""
 
     revealed_items = tuple(
         sorted(
@@ -566,28 +529,25 @@ def _ot_recommendations(
             for position, colour in revealed.items()
         )
     )
-    layouts, blue_counts, complete = _ot_layout_statistics(
-        number_colors, revealed_items
-    )
+    layouts, blue_counts = _ot_layout_statistics(number_colors, revealed_items)
     unknown = set(range(GRID_SIZE * GRID_SIZE)) - set(revealed)
     if not layouts:
-        return set(), set(), [], {}, complete
+        return set(), set(), []
 
-    probabilities = {position: blue_counts[position] / layouts for position in unknown}
     safe = {position for position in unknown if blue_counts[position] == 0}
     danger = {position for position in unknown if blue_counts[position] == layouts}
     # Never offer a cell that is provably blue as a recommendation.  When all
     # remaining cells are forced blue there simply is no useful click to show.
     candidates = safe if safe else unknown - danger
     if not candidates:
-        return safe, danger, [], probabilities, complete
+        return safe, danger, []
     lowest_blue_count = min(blue_counts[position] for position in candidates)
     ranked = sorted(
         position
         for position in candidates
         if blue_counts[position] == lowest_blue_count
     )
-    return safe, danger, ranked, probabilities, complete
+    return safe, danger, ranked
 
 
 def _ot_color_count(content: str) -> int | None:
@@ -674,7 +634,6 @@ def _possible_red_positions(revealed: dict[int, str]) -> Set[int]:
                 if _same_row(p, pos) or _same_col(p, pos) or _same_diag(p, pos)
             }
 
-    # Remove already-revealed positions
     candidates -= set(revealed)
     return candidates
 
@@ -716,7 +675,6 @@ def _best_next_click(revealed: dict[int, str]) -> Optional[int]:
 
         return max(unrevealed, key=_score)
 
-    # Red not yet found, original minimax logic
     if not revealed:
         return 16  # optimal starting move: row 4, column 2
     candidates = _possible_red_positions(revealed)
@@ -726,15 +684,12 @@ def _best_next_click(revealed: dict[int, str]) -> Optional[int]:
         return next(iter(candidates))
 
     unrevealed_candidates = [p for p in unrevealed if p in candidates]
-    if not unrevealed_candidates:
-        return None
 
     possible_colors = ["teal", "blue"]
     for color, count in remaining.items():
         if count > 0:
             possible_colors.append(color)
-    if sum(1 for c in revealed.values() if c == "red") == 0:
-        possible_colors.append("red")
+    possible_colors.append("red")
 
     best_pos = None
     best_worst = len(candidates)
@@ -752,94 +707,27 @@ def _best_next_click(revealed: dict[int, str]) -> Optional[int]:
     return best_pos
 
 
-class SphereView(discord.ui.View):
-    """5x5 button grid showing sphere chest state."""
+class _LocationView(discord.ui.View):
+    """Send a one-based location without making a move on the source board."""
 
-    message: Optional[discord.Message]
-
-    def __init__(
-        self,
-        ctx: Context,
-        revealed: dict[int, str],
-        recommendation: Optional[int],
-        *,
-        unknown_positions: set[int] | None = None,
-        disabled: bool = False,
-    ):
-        super().__init__(timeout=120)
-        self.ctx = ctx
-        self.revealed = revealed
-        self.recommendation = recommendation
-        self.unknown_positions = set(unknown_positions or ())
-        self.disabled = disabled
-        self.message = None
-        self._build()
-
-    async def _recommendation_click(self, interaction: discord.Interaction) -> None:
-        if self.recommendation is None:
-            await interaction.response.defer()
-            return
-        row, col = _to_rc(self.recommendation)
+    async def _send_location(
+        self, interaction: discord.Interaction, position: int
+    ) -> None:
+        row, column = _to_rc(position)
         await interaction.response.send_message(
-            f"Click button at **row {row + 1}, column {col + 1}** "
+            f"Click button at **row {row + 1}, column {column + 1}** "
             "on the Mudae message above.",
             ephemeral=True,
         )
 
-    def _build(self) -> None:
-        self.clear_items()
-        emoji_map = {
-            "red": sp,
-            "orange": spO,
-            "yellow": spY,
-            "green": spG,
-            "teal": spT,
-            "blue": spB,
-        }
-        hidden = spU
-        for idx in range(GRID_SIZE * GRID_SIZE):
-            row = idx // GRID_SIZE
-            if idx in self.unknown_positions:
-                # Leave an unsupported Mudae emoji blank instead of replacing
-                # it with a potentially misleading clue.  Once an unknown is
-                # seen the entire recommendation grid is disabled by the
-                # caller until the missing emoji is added to our catalogue.
-                btn = discord.ui.Button(
-                    style=discord.ButtonStyle.grey,
-                    label="\u200b",
-                    emoji=None,
-                    disabled=True,
-                    row=row,
-                )
-            elif idx in self.revealed:
-                btn = discord.ui.Button(
-                    style=discord.ButtonStyle.blurple,
-                    emoji=emoji_map[self.revealed[idx]],
-                    disabled=True,
-                    row=row,
-                )
-            elif idx == self.recommendation and not self.disabled:
-                btn = discord.ui.Button(
-                    style=discord.ButtonStyle.green,
-                    emoji=hidden,
-                    disabled=False,
-                    row=row,
-                )
-                btn.callback = self._recommendation_click
-            else:
-                btn = discord.ui.Button(
-                    style=discord.ButtonStyle.grey,
-                    emoji=hidden,
-                    disabled=True,
-                    row=row,
-                )
-                btn.callback = self._recommendation_click
-            if not btn.callback:
-                btn.callback = self._recommendation_click
-            self.add_item(btn)
+    def _recommendation_callback(self, position: int):
+        async def callback(interaction: discord.Interaction) -> None:
+            await self._send_location(interaction, position)
+
+        return callback
 
 
-class SphereQView(discord.ui.View):
+class SphereQView(_LocationView):
     """5x5 OQ grid showing revealed colors and recommended clicks."""
 
     message: Optional[discord.Message]
@@ -861,22 +749,6 @@ class SphereQView(discord.ui.View):
         self.disabled = disabled
         self.message = None
         self._build()
-
-    async def _send_location(
-        self, interaction: discord.Interaction, position: int
-    ) -> None:
-        row, column = _to_rc(position)
-        await interaction.response.send_message(
-            f"Click button at **row {row + 1}, column {column + 1}** "
-            "on the Mudae message above.",
-            ephemeral=True,
-        )
-
-    def _recommendation_callback(self, position: int):
-        async def callback(interaction: discord.Interaction) -> None:
-            await self._send_location(interaction, position)
-
-        return callback
 
     def _build(self) -> None:
         self.clear_items()
@@ -928,7 +800,46 @@ class SphereQView(discord.ui.View):
             self.add_item(button)
 
 
-class SphereOTView(discord.ui.View):
+class SphereView(SphereQView):
+    """OC uses the same grid with one mutable recommended position."""
+
+    def __init__(
+        self,
+        ctx: Context,
+        revealed: dict[int, str],
+        recommendation: Optional[int],
+        *,
+        unknown_positions: set[int] | None = None,
+        disabled: bool = False,
+    ):
+        super().__init__(
+            ctx,
+            revealed,
+            [] if recommendation is None else [recommendation],
+            unknown_positions=unknown_positions,
+            disabled=disabled,
+        )
+
+    @property
+    def recommendation(self) -> int | None:
+        return self.recommendations[0] if self.recommendations else None
+
+    @recommendation.setter
+    def recommendation(self, position: int | None) -> None:
+        self.recommendations = [] if position is None else [position]
+
+    def _recommendation_callback(self, position: int):
+        # A queued OC click must use the current suggestion, not an earlier one.
+        return self._recommendation_click
+
+    async def _recommendation_click(self, interaction: discord.Interaction) -> None:
+        if self.recommendation is None:
+            await interaction.response.defer()
+            return
+        await self._send_location(interaction, self.recommendation)
+
+
+class SphereOTView(_LocationView):
     """5x5 OT board with conservative safe/danger recommendations."""
 
     message: Optional[discord.Message]
@@ -961,55 +872,14 @@ class SphereOTView(discord.ui.View):
         self.message = None
         self._build()
 
-    async def _send_location(
-        self, interaction: discord.Interaction, position: int
-    ) -> None:
-        row, column = _to_rc(position)
-        await interaction.response.send_message(
-            f"Click button at **row {row + 1}, column {column + 1}** "
-            "on the Mudae message above.",
-            ephemeral=True,
-        )
-
-    def _callback(self, position: int):
-        async def callback(interaction: discord.Interaction) -> None:
-            await self._send_location(interaction, position)
-
-        return callback
-
     @staticmethod
     def _emoji_for_colour(colour: str):
-        # Most installations use the IDs already present in utils.emojis.  A
-        # Light sphere ID is included for the alternate pack in the supplied
-        # OT payload.  The helper deliberately has no Unicode fallback: OT
-        # boards use Mudae's custom sphere artwork, and a plain Unicode circle
-        # would misrepresent a clue.  Guild-specific variants are supplied via
-        # ``emoji_overrides`` when parsing the source message.
-        emoji = {
-            # The OT helper follows the alternate pack used by Mudae in the
-            # supplied board.  Using those exact IDs also makes ``simot``
-            # behave like a real Mudae game instead of mixing in Unicode.
-            "orange": OT_SIM_EMOJIS["orange"],
-            "yellow": OT_SIM_EMOJIS["yellow"],
-            "green": OT_SIM_EMOJIS["green"],
-            "teal": OT_SIM_EMOJIS["teal"],
-            "blue": OT_SIM_EMOJIS["blue"],
-            "light": OT_SIM_EMOJIS["light"],
-            # These variants are present in other Mudae installations where
-            # the source message carries a raw emoji override.  The base
-            # constants remain useful for tests and older boards.
-            "red": sp,
-            "purple": spP,
-        }.get(colour)
-        return emoji
+        # Rare colours without a local emoji need an override from the board.
+        return _OT_DISPLAY_EMOJIS.get(colour)
 
     def _build(self) -> None:
         self.clear_items()
-        recommended = set(self.recommendations)
-        # Keep every green recommendation actionable.  Using ``or`` here
-        # discarded ranked recommendations whenever an exact-safe set was
-        # present, leaving some green buttons disabled by the final guard.
-        clickable = self.safe_positions | recommended
+        clickable = self.safe_positions | set(self.recommendations)
         for position in range(GRID_SIZE * GRID_SIZE):
             row = position // GRID_SIZE
             if position in self.unknown_positions:
@@ -1050,7 +920,7 @@ class SphereOTView(discord.ui.View):
                     disabled=True,
                     row=row,
                 )
-            elif position in self.safe_positions:
+            elif position in clickable:
                 button = discord.ui.Button(
                     style=discord.ButtonStyle.green,
                     emoji=spU,
@@ -1058,16 +928,7 @@ class SphereOTView(discord.ui.View):
                     row=row,
                 )
                 if not self.disabled:
-                    button.callback = self._callback(position)
-            elif position in recommended:
-                button = discord.ui.Button(
-                    style=discord.ButtonStyle.green,
-                    emoji=spU,
-                    disabled=self.disabled,
-                    row=row,
-                )
-                if not self.disabled:
-                    button.callback = self._callback(position)
+                    button.callback = self._recommendation_callback(position)
             else:
                 button = discord.ui.Button(
                     style=discord.ButtonStyle.grey,
@@ -1075,16 +936,50 @@ class SphereOTView(discord.ui.View):
                     disabled=True,
                     row=row,
                 )
-            # If there are no exact safe cells, the ranked recommendations are
-            # the only useful actions.  Keep all other cells visibly neutral.
-            if position not in clickable and position not in self.revealed:
-                button.disabled = True
             self.add_item(button)
 
 
 OC_TEXT = "You can click **5** times on the buttons below"
 OQ_TEXT = "You can click **7** times on the buttons below"
 OT_TEXT = "You can click **4** times on the buttons below"
+
+
+def _component_emojis(components: list) -> Iterator[object]:
+    for row in components:
+        for child in row.get("components", []):
+            yield child.get("emoji")
+
+
+def _message_emojis(message: discord.Message) -> Iterator[object]:
+    for row in message.components:
+        if isinstance(row, discord.ActionRow):
+            for child in row.children:
+                if isinstance(child, discord.Button):
+                    yield child.emoji
+
+
+def _parse_grid(
+    emojis: Iterator[object], mapping: Mapping[int, str]
+) -> tuple[dict[int, str] | None, dict[int, object], dict[int, discord.PartialEmoji]]:
+    """An empty grid is absent; hidden or blank buttons still occupy a position."""
+    revealed: dict[int, str] = {}
+    unknown: dict[int, object] = {}
+    overrides: dict[int, discord.PartialEmoji] = {}
+    position = -1
+    for position, emoji in enumerate(emojis):
+        if not emoji:
+            continue
+        known, colour = _sphere_color(emoji, mapping)
+        if not known:
+            unknown[position] = emoji
+        elif colour:
+            revealed[position] = colour
+            if (
+                mapping is OT_SPHERE_MAP
+                and (partial := _component_emoji(emoji)) is not None
+            ):
+                overrides[position] = partial
+    return (revealed if position >= 0 else None), unknown, overrides
 
 
 class SphereCog(Cog):
@@ -1114,215 +1009,40 @@ class SphereCog(Cog):
     def _parse_sphere_components_tolerant(
         self, components: list
     ) -> tuple[Optional[dict[int, str]], dict[int, object]]:
-        """Parse an OC gateway update while retaining unknown cell positions."""
-        revealed: dict[int, str] = {}
-        unknown: dict[int, object] = {}
-        idx = 0
-        found_any = False
-        for action_row in components:
-            for child in action_row.get("components", []):
-                found_any = True
-                emoji = child.get("emoji")
-                if emoji:
-                    known, color = _sphere_color(emoji, SPHERE_MAP)
-                    if not known:
-                        unknown[idx] = emoji
-                    elif color:
-                        revealed[idx] = color
-                idx += 1
-        return (revealed if found_any else None), unknown
-
-    def _parse_sphere_components(self, components: list) -> Optional[dict[int, str]]:
-        """Parse revealed spheres from raw component data (gateway event)."""
-        revealed, unknown = self._parse_sphere_components_tolerant(components)
-        if unknown:
-            raise UnsupportedSphereEmoji(next(iter(unknown.values())))
-        return revealed
+        return _parse_grid(_component_emojis(components), SPHERE_MAP)[:2]
 
     def _parse_sphere_message_tolerant(
         self, message: discord.Message
     ) -> tuple[Optional[dict[int, str]], dict[int, object]]:
-        """Parse an OC message while retaining unknown cell positions."""
-        revealed: dict[int, str] = {}
-        unknown: dict[int, object] = {}
-        idx = 0
-        found_any = False
-        for action_row in message.components:
-            if not isinstance(action_row, discord.ActionRow):
-                continue
-            for child in action_row.children:
-                if not isinstance(child, discord.Button):
-                    continue
-                found_any = True
-                if child.emoji:
-                    known, color = _sphere_color(child.emoji, SPHERE_MAP)
-                    if not known:
-                        unknown[idx] = child.emoji
-                    elif color:
-                        revealed[idx] = color
-                idx += 1
-        return (revealed if found_any else None), unknown
-
-    def _parse_sphere_message(
-        self, message: discord.Message
-    ) -> Optional[dict[int, str]]:
-        """Parse a Mudae sphere chest message from its discord.Message components."""
-        revealed, unknown = self._parse_sphere_message_tolerant(message)
-        if unknown:
-            raise UnsupportedSphereEmoji(next(iter(unknown.values())))
-        return revealed
+        return _parse_grid(_message_emojis(message), SPHERE_MAP)[:2]
 
     def _parse_oq_components_tolerant(
         self, components: list
     ) -> tuple[Optional[dict[int, str]], dict[int, object]]:
-        """Parse an OQ gateway update while retaining unknown cell positions."""
-        revealed: dict[int, str] = {}
-        unknown: dict[int, object] = {}
-        position = 0
-        found_any = False
-        for action_row in components:
-            for child in action_row.get("components", []):
-                found_any = True
-                emoji = child.get("emoji")
-                if emoji:
-                    known, color = _sphere_color(emoji, OQ_SPHERE_MAP)
-                    if not known:
-                        unknown[position] = emoji
-                    elif color:
-                        revealed[position] = color
-                position += 1
-        return (revealed if found_any else None), unknown
-
-    def _parse_oq_components(self, components: list) -> Optional[dict[int, str]]:
-        """Parse an OQ board from raw gateway component data."""
-        revealed, unknown = self._parse_oq_components_tolerant(components)
-        if unknown:
-            raise UnsupportedSphereEmoji(next(iter(unknown.values())))
-        return revealed
+        return _parse_grid(_component_emojis(components), OQ_SPHERE_MAP)[:2]
 
     def _parse_oq_message_tolerant(
         self, message: discord.Message
     ) -> tuple[Optional[dict[int, str]], dict[int, object]]:
-        """Parse an OQ message while retaining unknown cell positions."""
-        revealed: dict[int, str] = {}
-        unknown: dict[int, object] = {}
-        position = 0
-        found_any = False
-        for action_row in message.components:
-            if not isinstance(action_row, discord.ActionRow):
-                continue
-            for child in action_row.children:
-                if not isinstance(child, discord.Button):
-                    continue
-                found_any = True
-                if child.emoji:
-                    known, color = _sphere_color(child.emoji, OQ_SPHERE_MAP)
-                    if not known:
-                        unknown[position] = child.emoji
-                    elif color:
-                        revealed[position] = color
-                position += 1
-        return (revealed if found_any else None), unknown
+        return _parse_grid(_message_emojis(message), OQ_SPHERE_MAP)[:2]
 
-    def _parse_oq_message(self, message: discord.Message) -> Optional[dict[int, str]]:
-        """Parse an OQ board from a cached Discord message."""
-        revealed, unknown = self._parse_oq_message_tolerant(message)
-        if unknown:
-            raise UnsupportedSphereEmoji(next(iter(unknown.values())))
-        return revealed
-
-    def _parse_ot_components_with_emojis(self, components: list) -> tuple[
-        Optional[dict[int, str]],
-        dict[int, object],
-        dict[int, discord.PartialEmoji],
-    ]:
-        """Parse an OT gateway update and retain source custom emojis."""
-
-        revealed: dict[int, str] = {}
-        unknown: dict[int, object] = {}
-        emoji_overrides: dict[int, discord.PartialEmoji] = {}
-        position = 0
-        found_any = False
-        for action_row in components:
-            for child in action_row.get("components", []):
-                found_any = True
-                emoji = child.get("emoji")
-                if emoji:
-                    known, colour = _sphere_color(emoji, OT_SPHERE_MAP)
-                    if not known:
-                        unknown[position] = emoji
-                    elif colour:
-                        revealed[position] = colour
-                        if (partial := _component_emoji(emoji)) is not None:
-                            emoji_overrides[position] = partial
-                position += 1
-        return (revealed if found_any else None), unknown, emoji_overrides
-
-    def _parse_ot_components_tolerant(
+    def _parse_ot_components_with_emojis(
         self, components: list
-    ) -> tuple[Optional[dict[int, str]], dict[int, object]]:
-        """Parse an OT gateway update while retaining unknown cell positions."""
-
-        revealed, unknown, _emoji_overrides = self._parse_ot_components_with_emojis(
-            components
-        )
-        return revealed, unknown
-
-    def _parse_ot_components(self, components: list) -> Optional[dict[int, str]]:
-        """Parse an OT board from raw gateway component data."""
-
-        revealed, unknown = self._parse_ot_components_tolerant(components)
-        if unknown:
-            raise UnsupportedSphereEmoji(next(iter(unknown.values())))
-        return revealed
-
-    def _parse_ot_message_with_emojis(self, message: discord.Message) -> tuple[
+    ) -> tuple[
         Optional[dict[int, str]],
         dict[int, object],
         dict[int, discord.PartialEmoji],
     ]:
-        """Parse a cached OT board and retain source custom emojis."""
+        return _parse_grid(_component_emojis(components), OT_SPHERE_MAP)
 
-        revealed: dict[int, str] = {}
-        unknown: dict[int, object] = {}
-        emoji_overrides: dict[int, discord.PartialEmoji] = {}
-        position = 0
-        found_any = False
-        for action_row in message.components:
-            if not isinstance(action_row, discord.ActionRow):
-                continue
-            for child in action_row.children:
-                if not isinstance(child, discord.Button):
-                    continue
-                found_any = True
-                if child.emoji:
-                    known, colour = _sphere_color(child.emoji, OT_SPHERE_MAP)
-                    if not known:
-                        unknown[position] = child.emoji
-                    elif colour:
-                        revealed[position] = colour
-                        if (partial := _component_emoji(child.emoji)) is not None:
-                            emoji_overrides[position] = partial
-                position += 1
-        return (revealed if found_any else None), unknown, emoji_overrides
-
-    def _parse_ot_message_tolerant(
+    def _parse_ot_message_with_emojis(
         self, message: discord.Message
-    ) -> tuple[Optional[dict[int, str]], dict[int, object]]:
-        """Parse an OT board from a cached Discord message."""
-
-        revealed, unknown, _emoji_overrides = self._parse_ot_message_with_emojis(
-            message
-        )
-        return revealed, unknown
-
-    def _parse_ot_message(self, message: discord.Message) -> Optional[dict[int, str]]:
-        """Parse an OT board from a cached Discord message."""
-
-        revealed, unknown = self._parse_ot_message_tolerant(message)
-        if unknown:
-            raise UnsupportedSphereEmoji(next(iter(unknown.values())))
-        return revealed
+    ) -> tuple[
+        Optional[dict[int, str]],
+        dict[int, object],
+        dict[int, discord.PartialEmoji],
+    ]:
+        return _parse_grid(_message_emojis(message), OT_SPHERE_MAP)
 
     @staticmethod
     def _components_finished(components: list) -> bool:
@@ -1404,10 +1124,11 @@ class SphereCog(Cog):
         revealed: dict[int, str],
         unknown: dict[int, object],
         *,
+        oc: bool = False,
         colour_count: int | None = None,
         emoji_overrides: Mapping[int, object] | None = None,
     ) -> None:
-        """Follow one OT (palette supplied) or OQ game through its final edit."""
+        """Follow one OC, OQ or OT board from the first render through the final edit."""
         finished = all(
             child.disabled
             for row in mudae_msg.components
@@ -1417,8 +1138,11 @@ class SphereCog(Cog):
         )
         with self._board_edits(mudae_msg.id) as edits:
             message = None
+            oc_view: SphereView | None = None
             while True:
-                if colour_count is None:
+                if oc:
+                    finished = finished or len(revealed) >= OC_MAX_CLICKS
+                elif colour_count is None:
                     finished = (
                         finished
                         or "red" in revealed.values()
@@ -1431,11 +1155,29 @@ class SphereCog(Cog):
                     else None
                 )
                 recommendations: list[int] = []
-                if colour_count is not None:
+                view: SphereQView | SphereOTView
+                if oc:
+                    suggestion = None if disabled else _best_next_click(revealed)
+                    if oc_view is None:
+                        oc_view = SphereView(
+                            ctx,
+                            revealed,
+                            suggestion,
+                            unknown_positions=set(unknown),
+                            disabled=disabled,
+                        )
+                    else:
+                        oc_view.revealed = revealed
+                        oc_view.recommendation = suggestion
+                        oc_view.unknown_positions = set(unknown)
+                        oc_view.disabled = disabled
+                        oc_view._build()
+                    view = oc_view
+                elif colour_count is not None:
                     safe: set[int] = set()
                     danger: set[int] = set()
                     if not disabled:
-                        safe, danger, recommendations, _, _ = await asyncio.to_thread(
+                        safe, danger, recommendations = await asyncio.to_thread(
                             _ot_recommendations, revealed, colour_count
                         )
                     view = SphereOTView(
@@ -1463,6 +1205,8 @@ class SphereCog(Cog):
 
                 if message is None:
                     message = await ctx.send(content=error, view=view)
+                    if oc_view is not None:
+                        oc_view.message = message
                 else:
                     try:
                         await message.edit(content=error, view=view)
@@ -1481,7 +1225,12 @@ class SphereCog(Cog):
                             components
                         )
                     else:
-                        board, unknown = self._parse_oq_components_tolerant(components)
+                        parse = (
+                            self._parse_sphere_components_tolerant
+                            if oc
+                            else self._parse_oq_components_tolerant
+                        )
+                        board, unknown = parse(components)
                         emojis = None
                     if board is None:
                         continue
@@ -1578,92 +1327,7 @@ class SphereCog(Cog):
                 "Could not parse the sphere chest grid from the message."
             )
 
-        unknown_error = (
-            str(UnsupportedSphereEmoji(next(iter(unknown.values()))))
-            if unknown
-            else None
-        )
-        await self._show_sphere(
-            ctx,
-            revealed,
-            mudae_msg,
-            unknown_positions=set(unknown),
-            unknown_error=unknown_error,
-        )
-
-    async def _show_sphere(
-        self,
-        ctx: Context,
-        revealed: dict[int, str],
-        mudae_msg: discord.Message,
-        *,
-        unknown_positions: set[int] | None = None,
-        unknown_error: str | None = None,
-    ):
-
-        recommendation = _best_next_click(revealed)
-        has_unknown = bool(unknown_positions)
-        view = SphereView(
-            ctx,
-            revealed,
-            None if has_unknown else recommendation,
-            unknown_positions=unknown_positions,
-            disabled=has_unknown,
-        )
-        if unknown_error:
-            view.message = await ctx.send(content=unknown_error, view=view)
-        else:
-            view.message = await ctx.send(view=view)
-        if has_unknown:
-            return
-
-        while True:
-            try:
-                event = await self.bot.wait_for(
-                    "raw_message_edit",
-                    check=lambda e: e.message_id == mudae_msg.id,
-                    timeout=120.0,
-                )
-            except asyncio.TimeoutError:
-                break
-
-            components = event.data.get("components", [])
-            if not components:
-                continue
-            new_revealed, unknown = self._parse_sphere_components_tolerant(components)
-            if unknown:
-                if new_revealed is not None:
-                    view.revealed = new_revealed
-                view.unknown_positions = set(unknown)
-                view.recommendation = None
-                view.disabled = True
-                view._build()
-                error = str(UnsupportedSphereEmoji(next(iter(unknown.values()))))
-                try:
-                    await view.message.edit(content=error, view=view)
-                except discord.HTTPException:
-                    pass
-                break
-            if new_revealed is None or new_revealed == view.revealed:
-                continue
-
-            if len(new_revealed) >= 5:
-                view.revealed = new_revealed
-                view.recommendation = None
-                view._build()
-                try:
-                    await view.message.edit(view=view)
-                except discord.HTTPException:
-                    pass
-                break
-
-            view.revealed = new_revealed
-            view.recommendation = _best_next_click(new_revealed)
-            view._build()
-            try:
-                await view.message.edit(view=view)
-            except discord.HTTPException:
-                break
+        await self._show_board(ctx, mudae_msg, revealed, unknown, oc=True)
 
     @commands.command(name="oq", aliases=("sphereq",))
     @commands.guild_only()

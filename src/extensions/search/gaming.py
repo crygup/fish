@@ -7,12 +7,15 @@ from urllib.parse import quote, unquote
 
 import discord
 from cachetools import TTLCache
+from discord import app_commands
 from discord.ext import commands
 
 from core import Cog
 from utils.discovery import Results, label, lookup
 from utils.emojis import steam as steam_emoji
 from utils.paginator import LayoutPager
+
+from .patches import show_patches
 
 if TYPE_CHECKING:
     from extensions.context import Context
@@ -173,6 +176,82 @@ class DealsPager(LayoutPager):
 
 
 class GameDiscovery(Cog):
+    @commands.hybrid_group(name="overwatch", aliases=("ow", "ow2"))
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    async def overwatch(self, ctx: Context) -> None:
+        """Browse Overwatch patch notes."""
+        await show_patches(ctx, "Overwatch")
+
+    @overwatch.command(name="patch", aliases=("patches", "patchnotes", "updates"))
+    async def overwatch_patch(self, ctx: Context) -> None:
+        """Browse Overwatch patch notes."""
+        await show_patches(ctx, "Overwatch")
+
+    @commands.hybrid_group(name="deadlock")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    async def deadlock(self, ctx: Context) -> None:
+        """Browse Deadlock patch notes."""
+        await show_patches(ctx, "Deadlock")
+
+    @deadlock.command(name="patch", aliases=("patches", "patchnotes", "updates"))
+    async def deadlock_patch(self, ctx: Context) -> None:
+        """Browse Deadlock patch notes."""
+        await show_patches(ctx, "Deadlock")
+
+    @commands.hybrid_group(name="valorant", aliases=("val",))
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    async def valorant(self, ctx: Context) -> None:
+        """Browse Valorant patch notes."""
+        await show_patches(ctx, "Valorant")
+
+    @valorant.command(name="patch", aliases=("patches", "patchnotes", "updates"))
+    async def valorant_patch(self, ctx: Context) -> None:
+        """Browse Valorant patch notes."""
+        await show_patches(ctx, "Valorant")
+
+    @commands.hybrid_group(
+        name="counterstrike", aliases=("cs", "cs2", "csgo", "counter-strike")
+    )
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    async def counterstrike(self, ctx: Context) -> None:
+        """Browse Counter-Strike patch notes."""
+        await show_patches(ctx, "Counter-Strike")
+
+    @counterstrike.command(name="patch", aliases=("patches", "patchnotes", "updates"))
+    async def counterstrike_patch(self, ctx: Context) -> None:
+        """Browse Counter-Strike patch notes."""
+        await show_patches(ctx, "Counter-Strike")
+
+    @commands.hybrid_group(
+        name="isaac", aliases=("tboi", "boi", "bindingofisaac", "thebindingofisaac")
+    )
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    async def isaac(self, ctx: Context) -> None:
+        """Browse The Binding of Isaac patch notes."""
+        await show_patches(ctx, "The Binding of Isaac")
+
+    @isaac.command(name="patch", aliases=("patches", "patchnotes", "updates"))
+    async def isaac_patch(self, ctx: Context) -> None:
+        """Browse The Binding of Isaac patch notes."""
+        await show_patches(ctx, "The Binding of Isaac")
+
+    @commands.hybrid_group(name="riskofrain2", aliases=("ror2", "ror", "riskofrain"))
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    async def riskofrain2(self, ctx: Context) -> None:
+        """Browse Risk of Rain 2 patch notes."""
+        await show_patches(ctx, "Risk of Rain 2")
+
+    @riskofrain2.command(name="patch", aliases=("patches", "patchnotes", "updates"))
+    async def riskofrain2_patch(self, ctx: Context) -> None:
+        """Browse Risk of Rain 2 patch notes."""
+        await show_patches(ctx, "Risk of Rain 2")
+
     @commands.command(name="deals")
     @commands.cooldown(1, 4, commands.BucketType.user)
     async def deals(

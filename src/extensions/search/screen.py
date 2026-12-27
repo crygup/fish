@@ -3,7 +3,10 @@ from __future__ import annotations
 import asyncio
 import re
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
+import aiohttp
+import discord
 import pycountry
 from bs4 import BeautifulSoup
 from cachetools import TTLCache
@@ -12,6 +15,7 @@ from discord.ext import commands
 
 from core import Cog
 from utils.discovery import Results, label, lookup
+from utils.paginator import LayoutPager
 
 if TYPE_CHECKING:
     from extensions.context import Context
@@ -33,6 +37,201 @@ _WATCH_QUERY = """query WhereWatch($country: Country!, $search: String!) {
 _WATCH_CACHE = TTLCache[tuple[str, str], list[dict[str, Any]]](maxsize=120, ttl=1800)
 _ACTORS = TTLCache[str, Results](maxsize=60, ttl=3600)
 _TMDB = "https://www.themoviedb.org"
+_POSTERS = TTLCache[str, tuple[str, tuple[str, ...]]](maxsize=256, ttl=21600)
+_POSTER_LOCKS = [asyncio.Lock() for _ in range(8)]
+_TITLE_PATH = re.compile(r"/(?:movie|tv)/[0-9]+(?:-[\w-]+)?")
+_FILM_LINK = re.compile(
+    r"(?:https?://(?:www\.|embed\.)?letterboxd\.com)?/(?:[\w-]+/)?film/([\w-]+)(?:/.*)?",
+    re.I,
+)
+_POSTER_QUERY = (
+    "Movie or TV title, optionally with a year, or an IMDb, Letterboxd or TMDB link."
+)
+
+
+def _title_path(body: str) -> str:
+    dom = BeautifulSoup(body, "lxml")
+    for link in dom.select(
+        'a[data-media-type="movie"][href], a[data-media-type="tv"][href]'
+    ):
+        path = str(link["href"]).split("?")[0]
+        if link.get("data-media-adult") != "true" and _TITLE_PATH.fullmatch(path):
+            return path
+    raise commands.BadArgument("No movie or show found. Try the title and year.")
+
+
+def _letterboxd_path(body: str) -> str:
+    dom = BeautifulSoup(body, "lxml")
+    # Miniseries can have an empty movie ID but link to the correct TV entry.
+    for link in dom.select('a[href*="themoviedb.org/"]'):
+        match = re.fullmatch(
+            r"https?://(?:www\.)?themoviedb\.org(/(?:movie|tv)/[0-9]+)/?(?:\?.*)?",
+            str(link["href"]),
+        )
+        if match:
+            return match[1]
+    if dom.body:
+        path = f"/{dom.body.get('data-tmdb-type')}/{dom.body.get('data-tmdb-id')}"
+        if _TITLE_PATH.fullmatch(path):
+            return path
+    raise commands.BadArgument("No poster gallery found for that Letterboxd title.")
+
+
+def _poster_gallery(body: str) -> tuple[str, tuple[str, ...]]:
+    dom = BeautifulSoup(body, "lxml")
+    title = dom.select_one("title")
+    name = title.get_text(strip=True).rsplit(" - Posters", 1)[0] if title else "Poster"
+    name = re.sub(r"\(TV (?:Mini )?Series (\d{4})\)$", r"(\1)", name)
+    originals = dict.fromkeys(
+        str(link["href"])
+        for link in dom.select('a[href*="/original/"]')
+        if link.select_one("img.poster")
+        and re.fullmatch(
+            r"https://image\.tmdb\.org/t/p/original/[\w-]+\.(?:jpg|jpeg|png|webp)",
+            str(link["href"]),
+            re.I,
+        )
+    )
+    if not originals:
+        raise commands.BadArgument("No posters found for that title.")
+    return label(name), tuple(originals)
+
+
+async def _location(session: aiohttp.ClientSession, url: str) -> str:
+    """Read a canonical path from a fixed service, never follow an arbitrary redirect."""
+    try:
+        async with session.head(
+            url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=6)
+        ) as response:
+            if response.status == 429:
+                raise commands.BadArgument(
+                    "Too many poster lookups. Try again in a minute."
+                )
+            if response.status == 200:
+                return url
+            if response.status in (301, 302, 303, 307, 308):
+                return response.headers.get("Location", "").split("?")[0]
+    except (aiohttp.ClientError, TimeoutError):
+        pass
+    raise commands.BadArgument("Couldn't resolve that title link.")
+
+
+async def _imdb_path(session: aiohttp.ClientSession, imdb: str) -> str:
+    query = (
+        f'SELECT ?movie ?tv WHERE {{ ?item wdt:P345 "{imdb}" . '
+        "OPTIONAL { ?item wdt:P4947 ?movie } OPTIONAL { ?item wdt:P4983 ?tv } } LIMIT 3"
+    )
+    try:
+        async with asyncio.timeout(4):
+            data = await lookup(
+                session,
+                "Wikidata",
+                "https://query.wikidata.org/sparql",
+                params={"query": query, "format": "json"},
+            )
+        for row in data["results"]["bindings"]:
+            for kind in ("movie", "tv"):
+                number = row.get(kind, {}).get("value", "")
+                if re.fullmatch(r"[0-9]+", number):
+                    return f"/{kind}/{number}"
+    except (TimeoutError, commands.BadArgument, KeyError, TypeError):
+        pass
+    # Newly released films may already be linked on Letterboxd.
+    return await _location(session, f"https://embed.letterboxd.com/imdb/{imdb}/")
+
+
+async def _resolve_poster_path(session: aiohttp.ClientSession, query: str) -> str:
+    if short := re.fullmatch(r"https?://(?:www\.)?boxd\.it/([a-z0-9]+)/?", query, re.I):
+        query = await _location(session, "https://boxd.it/" + short[1])
+    elif imdb := re.fullmatch(
+        r"(?:https?://(?:(?:www|m)\.)?imdb\.com/title/)?(tt[0-9]{5,12})(?:/.*)?",
+        query,
+        re.I,
+    ):
+        query = await _imdb_path(session, imdb[1].lower())
+
+    if film := _FILM_LINK.fullmatch(query):
+        body = await lookup(
+            session,
+            "Letterboxd",
+            f"https://embed.letterboxd.com/film/{film[1]}/",
+            html=True,
+        )
+        return await asyncio.to_thread(_letterboxd_path, body)
+    if direct := re.fullmatch(
+        r"(?:https?://(?:www\.)?themoviedb\.org)?(/(?:movie|tv)/\d+[-\w]*)(?:/images/posters)?/?",
+        query,
+        re.I,
+    ):
+        return direct[1]
+    if "://" in query or len(query) > 200:
+        raise commands.BadArgument(
+            "Use a movie or show title, or an IMDb, Letterboxd or TMDB title link."
+        )
+    body = await lookup(
+        session,
+        "TMDB",
+        _TMDB + "/search",
+        params={"query": re.sub(r"\((\d{4})\)$", r"\1", query), "language": "en-US"},
+        html=True,
+    )
+    return await asyncio.to_thread(_title_path, body)
+
+
+async def _movie_posters(ctx: Context, query: str):
+    query = " ".join(query.strip().strip("<>").split())
+    if not query or len(query) > 2048:
+        raise commands.BadArgument("Provide a movie or show title or link.")
+    # Drop tracking parameters but keep case-sensitive Letterboxd short codes.
+    if "://" in query:
+        query = re.split("[?#]", query, 1)[0].rstrip("/")
+        key = query
+    else:
+        key = query.casefold()
+    async with _POSTER_LOCKS[hash(key) % len(_POSTER_LOCKS)]:
+        if cached := _POSTERS.get(key):
+            return cached
+        path = await _resolve_poster_path(ctx.session, query)
+        # Numeric IDs and title searches can point to the same gallery.
+        canonical = path.split("-", 1)[0]
+        if cached := _POSTERS.get(canonical):
+            _POSTERS[key] = cached
+            return cached
+        if path == canonical:
+            location = await _location(
+                ctx.session, _TMDB + path + "/images/posters?language=en-US"
+            )
+            path = urlsplit(location).path.removesuffix("/images/posters")
+            if not _TITLE_PATH.fullmatch(path) or path.split("-", 1)[0] != canonical:
+                raise commands.BadArgument(
+                    "Couldn't verify the poster gallery for that title."
+                )
+        body = await lookup(
+            ctx.session,
+            "TMDB",
+            _TMDB + path + "/images/posters",
+            params={"language": "en-US"},
+            html=True,
+        )
+        result = await asyncio.to_thread(_poster_gallery, body)
+        _POSTERS[key] = _POSTERS[canonical] = result
+        return result
+
+
+class PosterPages:
+    def __init__(self, title: str, urls: tuple[str, ...]):
+        self.title = title
+        self.urls = urls
+
+    def get_max_pages(self) -> int:
+        return len(self.urls)
+
+    def format_page(self, page_number: int) -> list[discord.ui.Item[Any]]:
+        url = self.urls[page_number]
+        return [
+            discord.ui.TextDisplay(f"## {self.title}"),
+            discord.ui.MediaGallery(discord.MediaGalleryItem(url)),
+        ]
 
 
 def _country_query(value: str) -> tuple[str, str]:
@@ -169,6 +368,28 @@ async def _watch_titles(ctx: Context, country: str, title: str) -> list[dict[str
 
 
 class Screen(Cog):
+    @commands.hybrid_command(name="poster")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    @app_commands.describe(query=_POSTER_QUERY)
+    @commands.cooldown(1, 5, commands.BucketType.user)
+    async def poster(self, ctx: Context, *, query: str) -> None:
+        """View a full-size movie or TV show poster."""
+        async with ctx.typing():
+            title, urls = await _movie_posters(ctx, query)
+            await LayoutPager(PosterPages(title, urls[:1]), ctx=ctx).start()
+
+    @commands.hybrid_command(name="posters")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    @app_commands.describe(query=_POSTER_QUERY)
+    @commands.cooldown(1, 5, commands.BucketType.user)
+    async def posters(self, ctx: Context, *, query: str) -> None:
+        """Browse alternate posters for a movie or TV show."""
+        async with ctx.typing():
+            title, urls = await _movie_posters(ctx, query)
+            await LayoutPager(PosterPages(title, urls), ctx=ctx).start()
+
     @commands.hybrid_command(name="actor")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)

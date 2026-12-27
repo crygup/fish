@@ -4,7 +4,6 @@ import asyncio
 import datetime
 import re
 from typing import TYPE_CHECKING, Any, Optional, cast
-from urllib.parse import urlparse
 
 import aiohttp
 import discord
@@ -13,36 +12,13 @@ from discord.ext import commands
 
 from core import Cog
 from extensions.context import Context, GuildContext
+from utils.formats import component_text as _twitch_text
+from utils.formats import display_url as _twitch_url
+from utils.regexes import TWITCH_CHANNEL_RE, TWITCH_URL_RE
 
 if TYPE_CHECKING:
     from core import Fishie
     from extensions.events import Events
-
-
-TWITCH_CHANNEL_RE = re.compile(r"^[A-Za-z0-9_]{1,25}$")
-TWITCH_URL_RE = re.compile(
-    r"https?://(?:www\.)?twitch\.tv/(?P<name>[A-Za-z0-9_]{1,25})(?:[/?#].*)?$",
-    re.IGNORECASE,
-)
-
-
-def _twitch_text(value: object, limit: int = 1_800) -> str:
-    text = discord.utils.escape_mentions(
-        discord.utils.escape_markdown(str(value or ""))
-    ).strip()
-    if len(text) > limit:
-        text = text[: limit - 1].rsplit(" ", 1)[0].rstrip() + "…"
-    return text
-
-
-def _twitch_url(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    value = value.strip()
-    parsed = urlparse(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return None
-    return value
 
 
 def _twitch_timestamp(value: object) -> int | None:
@@ -171,11 +147,7 @@ class TwitchAccountView(discord.ui.LayoutView):
         if broadcaster_type:
             details.append(f"**Account type:** {broadcaster_type.title()}")
 
-        children.append(
-            discord.ui.TextDisplay(
-                "\n".join(details) or "No additional channel information was provided."
-            )
-        )
+        children.append(discord.ui.TextDisplay("\n".join(details)))
 
         banner = _twitch_url(user.get("offline_image_url"))
         if banner:
@@ -350,10 +322,6 @@ class Twitch(Cog):
         await ctx.send("Twitch live announcements:\n" + "\n".join(lines))
 
     @twitch.command(name="follow", with_app_command=False)
-    @app_commands.describe(
-        channel_name="Twitch channel name or handle to follow.",
-        announcement_channel="Text channel for live announcements. Defaults to this channel.",
-    )
     @commands.has_guild_permissions(manage_guild=True)
     @commands.guild_only()
     async def twitch_follow(
@@ -413,7 +381,6 @@ class Twitch(Cog):
         )
 
     @twitch.command(name="mention", with_app_command=False)
-    @app_commands.describe(channel_name="Followed Twitch channel name or handle.")
     @commands.has_guild_permissions(manage_guild=True)
     @commands.guild_only()
     async def twitch_message(
@@ -463,7 +430,6 @@ class Twitch(Cog):
     @twitch.command(
         name="unfollow", aliases=("remove", "delete"), with_app_command=False
     )
-    @app_commands.describe(channel_name="Followed Twitch channel name or handle.")
     @commands.has_guild_permissions(manage_guild=True)
     @commands.guild_only()
     async def twitch_unfollow(self, ctx: GuildContext, channel_name: str):

@@ -1,4 +1,4 @@
-from re import Pattern
+from re import IGNORECASE, Pattern
 from re import compile as comp
 
 # fmt: off
@@ -10,6 +10,11 @@ TIKTOK_RE: Pattern[str] = comp(
 INSTAGRAM_RE: Pattern[str] = comp(
     r"https://(?:(?:www\.)?instagram\.com|(?:www\.)?kkinstagram\.com)/"
     r"(p|tv|reels?)/[a-zA-Z0-9_-]{5,}"
+)
+TWITCH_CHANNEL_RE = comp(r"^[A-Za-z0-9_]{1,25}$")
+TWITCH_URL_RE = comp(
+    r"https?://(?:www\.)?twitch\.tv/(?P<name>[A-Za-z0-9_]{1,25})(?:[/?#].*)?$",
+    IGNORECASE,
 )
 TWITCH_RE: Pattern[str] = comp(
     r"https?://(?:clips\.twitch\.tv/|(?:(?:www|m)\.)?twitch\.tv/(?:[A-Za-z0-9_]{1,25}/)?clip/)"

@@ -20,6 +20,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, TypeAlias
 
+from services.rows import row_value as _row_value
+
 from .wishes import normalize_wish
 
 # PostgreSQL BIGINT (used by Discord snowflake columns) is signed.  Checking
@@ -71,17 +73,6 @@ class InvalidSourceGuild(WishCopyError):
 
 class SameWishCopyGuild(WishCopyError):
     """Raised when source and destination servers are identical."""
-
-
-def _row_value(row: Mapping[str, Any] | Any, key: str, default: Any = None) -> Any:
-    """Read a mapping or asyncpg Record without importing asyncpg."""
-
-    if isinstance(row, Mapping):
-        return row.get(key, default)
-    try:
-        return row[key]
-    except (KeyError, IndexError, TypeError):
-        return getattr(row, key, default)
 
 
 def parse_copy_mode(value: object) -> WishCopyMode:

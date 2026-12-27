@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Mapping, Optional
 
+from services.rows import row_value as _row_value
+
 # ``$imab`` renders one bundle over one or more pages.  Keep the parser and
 # persistence-facing models here so command handlers and the event listener
 # can share the same normalization rules without importing Discord-specific
@@ -285,17 +287,6 @@ MudaeSeriesWish = MudaeWishRecord
 SeriesWishRecord = MudaeWishRecord
 
 
-def _row_value(row: Mapping[str, Any] | object, key: str, default: Any = None) -> Any:
-    """Read a value from an asyncpg Record or a regular mapping/object."""
-
-    if isinstance(row, Mapping):
-        return row.get(key, default)
-    try:
-        return row[key]  # type: ignore[index]
-    except (KeyError, IndexError, TypeError):
-        return getattr(row, key, default)
-
-
 def _optional_int(value: Any) -> int | None:
     if value is None:
         return None
@@ -426,7 +417,17 @@ def parse_mudae_embed(embed: object) -> Optional[ParsedMudaeWish]:
         footer = getattr(embed, "footer", None)
         footer_value = getattr(footer, "text", None) if footer else None
         footer_text = footer_value if isinstance(footer_value, str) else None
+    return _parse_mudae_parts(character, description, footer_text, allow_claimed=False)
 
+
+def _parse_mudae_parts(
+    character: str | None,
+    description: str,
+    footer_text: str | None,
+    *,
+    allow_claimed: bool,
+) -> ParsedMudaeWish | None:
+    """Validate spawn fields shared by fresh rolls and claim edits."""
     if not isinstance(character, str) or not character.strip():
         return None
 
@@ -439,7 +440,7 @@ def parse_mudae_embed(embed: object) -> Optional[ParsedMudaeWish]:
         return None
     if footer_text and PAGINATION_FOOTER_RE.fullmatch(footer_text):
         return None
-    if footer_text and CLAIMED_FOOTER_RE.search(footer_text):
+    if not allow_claimed and footer_text and CLAIMED_FOOTER_RE.search(footer_text):
         return None
 
     match = KAKERA_RE.search(description)

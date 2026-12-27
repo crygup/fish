@@ -40,10 +40,7 @@ def normalize_anilist_title(value: object) -> str:
     """
 
     text = unicodedata.normalize("NFKC", str(value or "")).casefold()
-    # Apostrophes are not semantically meaningful for title lookup.  Removing
-    # them (rather than replacing them with spaces) makes ``wasn't`` and
-    # ``wasnt`` equivalent while punctuation such as dashes remains a word
-    # boundary.
+    # Drop apostrophes within words; dashes still separate words.
     text = re.sub(r"['\u2019\u2018`´]", "", text)
     text = text.replace("&", " and ")
     text = re.sub(r"[^\w]+", " ", text, flags=re.UNICODE)
@@ -151,12 +148,8 @@ def anilist_datetime(value: object) -> datetime.datetime | None:
         return None
     try:
         year = int(value.get("year") or 0)
-        if not year:
-            return None
         month = int(value.get("month") or 1)
         day = int(value.get("day") or 1)
-        if not 1 <= month <= 12 or not 1 <= day <= 31:
-            return None
         return datetime.datetime(year, month, day, tzinfo=datetime.timezone.utc)
     except (TypeError, ValueError, OverflowError):
         return None
@@ -225,7 +218,6 @@ def anilist_notification_schedule(
     if status == "NOT_YET_RELEASED":
         if start_date is not None and (include_due or start_date > now):
             return None, None, start_date
-        return None, None, None
     return None, None, None
 
 

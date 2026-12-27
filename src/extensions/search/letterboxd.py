@@ -11,7 +11,7 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from io import BytesIO
-from typing import TYPE_CHECKING, Any, Mapping, cast
+from typing import TYPE_CHECKING, Any, Literal, Mapping, cast
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
@@ -19,27 +19,32 @@ import discord
 from bs4 import BeautifulSoup
 from cachetools import TTLCache
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from PIL import Image
-from playwright.async_api import async_playwright
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeout
+from playwright.async_api import async_playwright
 
 from core import Cog
-from utils import to_thread
+from utils import emojis, to_thread
 from utils.converters import LetterboxdConverter
 from utils.discovery import label as result_label
 from utils.discovery import lookup
+from utils.formats import display_url as _movie_safe_url
+from utils.network import read_remote_image as _read_remote_image
 from utils.paginator import LayoutPager
 from utils.paths import FILES_ROOT
 from utils.regexes import LBD_URL_RE
+
+from . import letterboxd_import as exports
+from . import letterboxd_sync
+from .letterboxd_stats import FilmIndex
 
 if TYPE_CHECKING:
     from core import Fishie
     from extensions.context import Context
 
 POSTER_HEIGHT = 300
-MAX_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
 MAX_IMAGE_DIMENSION = 8_192
 LBD_LOGO = "https://a.ltrbxd.com/logos/letterboxd-decal-dots-pos-rgb-500px.png"
@@ -54,9 +59,20 @@ _POSTER_ROWS = TTLCache[tuple[str, ...], bytes](
 _PUBLIC_PROFILES = TTLCache[
     str, tuple[list[str], list[str], str | None, dict[str, str], str | None, str]
 ](maxsize=100, ttl=120)
+_PROFILE_EMBED = "https://embed.letterboxd.com"
 _PROFILE_READER = "https://r.jina.ai/https://letterboxd.com/"
 FILMS_PAGE_SIZE = 50
-FILMS_CACHE_SECONDS = 24 * 60 * 60
+FILMS_CACHE_SECONDS = 15 * 60
+_PROFILE_INPUT = "Letterboxd username, profile link, or @user."
+_WATCHLIST_PAGES = TTLCache[tuple[str, int], tuple[int, list[str]]](maxsize=400, ttl=FILMS_CACHE_SECONDS)
+_MOVIE_EMOJIS = {
+    "IMDb": emojis.imdb,
+    "Letterboxd": emojis.letterboxd,
+    "Rotten Tomatoes": emojis.rottentomatoes,
+    "Metacritic": emojis.metacritic,
+}
+_MOVIE_PAGES = TTLCache[str, dict[str, str]](maxsize=1024, ttl=86400)
+_LETTERBOXD_RATINGS = TTLCache[str, tuple[str, str] | None](maxsize=1024, ttl=1800)
 
 
 def _poster_url(value: str) -> str | None:
@@ -99,6 +115,22 @@ class _DiaryFilm:
     omdb_loaded: bool = False
     review_loaded: bool = False
 
+    @classmethod
+    def from_viewing(
+        cls, viewing: str, entry: dict[str, Any], review: str | None = None
+    ) -> _DiaryFilm:
+        return cls(
+            title=entry["title"],
+            film_url=entry["url"],
+            year=entry.get("year"),
+            watched_date=entry.get("watched"),
+            rewatch=entry.get("rewatch", False),
+            rating=entry.get("rating"),
+            poster_url=entry.get("poster"),
+            review_text=review,
+            omdb_loaded=viewing.startswith("private:"),
+        )
+
 
 @dataclass(slots=True)
 class _FilmsCache:
@@ -108,9 +140,7 @@ class _FilmsCache:
     total: int
     page_size: int = FILMS_PAGE_SIZE
     pages: dict[int, list[_DiaryFilm]] = field(default_factory=dict)
-    expires_at: datetime.datetime = field(
-        default_factory=lambda: datetime.datetime.now(datetime.timezone.utc)
-    )
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     @property
     def page_count(self) -> int:
@@ -158,7 +188,7 @@ def _films_parse_diary_row(data: Mapping[str, object]) -> _DiaryFilm:
     # The diary table often renders only ``Apr 2025`` in the calendar cell.
     # Prefer its day-link (``/diary/for/YYYY/MM/DD/``) whenever the text is not
     # a complete date so we do not silently lose the watched date.
-    if watched_date is not None and _films_date_timestamp(watched_date) is None:
+    if watched_date is not None and _films_date(watched_date) is None:
         watched_date = None
     if watched_date is None:
         date_href = str(data.get("date_href") or "")
@@ -184,7 +214,9 @@ def _films_parse_diary_row(data: Mapping[str, object]) -> _DiaryFilm:
                 rewatch_text,
             )
         )
-    ) or _films_url_is_rewatch(film_url)
+    )
+    if rewatch_value is None:
+        rewatch = _films_url_is_rewatch(film_url)
     return _DiaryFilm(
         title=title,
         film_url=film_url,
@@ -221,37 +253,26 @@ def _movie_text(value: object, limit: int = 1_500) -> str:
     return text
 
 
-def _movie_safe_url(value: object) -> str | None:
-    """Only use ordinary HTTP(S) URLs supplied by OMDb."""
-    if not isinstance(value, str):
-        return None
-    value = value.strip()
-    parsed = urlparse(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return None
-    return value
-
-
 def _movie_available(value: object) -> str | None:
     text = html.unescape(str(value or "")).strip()
     return text if text and text.casefold() != "n/a" else None
 
 
 def _movie_runtime(value: object) -> str | None:
-    """Add an hours/minutes representation to OMDb's minute runtime."""
+    """Keep the runtime compact enough for the release line."""
     runtime = _movie_available(value)
     if runtime is None:
         return None
     match = re.fullmatch(r"(\d+)\s*(?:minutes?|mins?|m)", runtime, re.IGNORECASE)
     if match is None:
         return runtime
-    total_minutes = int(match.group(1))
-    hours, minutes = divmod(total_minutes, 60)
-    return f"{total_minutes} min ({hours}h{minutes}m)"
+    hours, minutes = divmod(int(match.group(1)), 60)
+    if not hours:
+        return f"{minutes}m" if minutes else None
+    return f"{hours}h {minutes}m" if minutes else f"{hours}h"
 
 
-def _movie_release_timestamp(value: object) -> int | None:
-    """Convert OMDb's release date into a Discord timestamp."""
+def _movie_release_date(value: object) -> datetime.date | None:
     release_date = _movie_available(value)
     if not release_date:
         return None
@@ -260,12 +281,153 @@ def _movie_release_timestamp(value: object) -> int | None:
             parsed = datetime.datetime.strptime(release_date, date_format)
         except ValueError:
             continue
-        return int(parsed.replace(tzinfo=datetime.timezone.utc).timestamp())
+        return parsed.date()
     return None
 
 
-def _films_date_timestamp(value: object) -> int | None:
-    """Parse diary dates while accepting both ISO and Letterboxd text dates."""
+def _movie_footer(data: dict[str, Any]) -> str:
+    # A release is a calendar date, not an instant in the viewer's time zone.
+    date = None
+    if day := _movie_release_date(data.get("Released")):
+        date = f"{day:%B} {day.day}, {day.year}"
+    elif year := re.match(r"\d{4}", str(data.get("Year", ""))):
+        date = year[0]
+    parts = (
+        date,
+        _movie_runtime(data.get("Runtime")),
+        _movie_available(data.get("Rated")),
+    )
+    return " · ".join(_movie_text(part, 45) for part in parts if part)
+
+
+async def _movie_pages(session: aiohttp.ClientSession, imdb_id: str) -> dict[str, str]:
+    """Resolve site-specific paths by IMDb ID, never by guessing a title slug."""
+    if not re.fullmatch(r"tt\d+", imdb_id):
+        return {}
+    if imdb_id in _MOVIE_PAGES:
+        return _MOVIE_PAGES[imdb_id]
+    query = (
+        'SELECT ?rt ?mc ?lb WHERE { ?item wdt:P345 "' + imdb_id + '" . '
+        "OPTIONAL { ?item wdt:P1258 ?rt } OPTIONAL { ?item wdt:P1712 ?mc } "
+        "OPTIONAL { ?item wdt:P6127 ?lb } } LIMIT 4"
+    )
+    try:
+        async with asyncio.timeout(2):
+            data = await lookup(
+                session,
+                "Wikidata",
+                "https://query.wikidata.org/sparql",
+                params={"query": query, "format": "json"},
+            )
+        rows = data["results"]["bindings"]
+        if not isinstance(rows, list):
+            return {}
+    except (commands.BadArgument, TimeoutError, KeyError, TypeError):
+        return {}
+
+    pages = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for key, pattern, site, base in (
+            (
+                "rt",
+                r"(?:m|tv)/[\w-]+",
+                "Rotten Tomatoes",
+                "https://www.rottentomatoes.com/",
+            ),
+            ("mc", r"(?:movie|tv)/[\w-]+", "Metacritic", "https://www.metacritic.com/"),
+            ("lb", r"[\w-]+", "Letterboxd", "https://letterboxd.com/film/"),
+        ):
+            field = row.get(key)
+            path = field.get("value") if isinstance(field, dict) else None
+            if isinstance(path, str) and re.fullmatch(pattern, path, re.ASCII):
+                pages.setdefault(site, base + path + ("" if key == "rt" else "/"))
+    _MOVIE_PAGES[imdb_id] = pages
+    return pages
+
+
+async def _letterboxd_rating(
+    session: aiohttp.ClientSession, imdb_id: str, film_url: str | None
+) -> tuple[str, str] | None:
+    """Get the public average and film page for a movie or listed series."""
+    if not re.fullmatch(r"tt\d+", imdb_id):
+        return None
+    url = film_url or f"https://letterboxd.com/imdb/{imdb_id}"
+    if url in _LETTERBOXD_RATINGS:
+        return _LETTERBOXD_RATINGS[url]
+
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=2)) as response:
+            if response.status in (403, 404):
+                _LETTERBOXD_RATINGS[url] = None
+                return None
+            page = str(response.url)
+            if response.status != 200 or not re.fullmatch(
+                r"https://letterboxd\.com/film/[\w-]+/?", page, re.ASCII
+            ):
+                return None
+            # The average is in the page head. Don't fetch reviews or user ratings.
+            head = bytearray()
+            async for chunk in response.content.iter_chunked(4096):
+                head.extend(chunk)
+                if len(head) >= 16384 or b"</head>" in head:
+                    break
+    except (aiohttp.ClientError, TimeoutError):
+        return None
+
+    soup = BeautifulSoup(head.decode("utf-8", "replace"), "html.parser")
+    meta = soup.find("meta", attrs={"name": "twitter:data2"})
+    value = str(meta.get("content", "")) if meta else ""
+    match = re.fullmatch(r"(\d(?:\.\d+)?) out of 5", value.strip())
+    result = None
+    if match and 0 < (average := float(match[1])) <= 5:
+        result = page, f"{average:.2f}"
+    _LETTERBOXD_RATINGS[url] = result
+    return result
+
+
+def _movie_buttons(
+    data: dict[str, Any], pages: dict[str, str]
+) -> list[discord.ui.Button]:
+    links = pages.copy()
+    imdb_id = str(data.get("imdbID", ""))
+    if re.fullmatch(r"tt\d+", imdb_id):
+        links["IMDb"] = f"https://www.imdb.com/title/{imdb_id}/"
+    tomatoes = _movie_available(data.get("tomatoURL"))
+    if tomatoes and re.fullmatch(
+        r"https?://(?:www\.)?rottentomatoes\.com/(?:m|tv)/[\w-]+/?", tomatoes
+    ):
+        links.setdefault("Rotten Tomatoes", tomatoes.replace("http://", "https://"))
+
+    scores = {}
+    ratings = data.get("Ratings")
+    for rating in ratings if isinstance(ratings, list) else ():
+        if not isinstance(rating, dict):
+            continue
+        site = _movie_available(rating.get("Source"))
+        if site == "Internet Movie Database":
+            site = "IMDb"
+        value = _movie_available(rating.get("Value"))
+        if site in _MOVIE_EMOJIS and value:
+            scores[site] = value
+    for site, key, scale in (
+        ("IMDb", "imdbRating", 10),
+        ("Letterboxd", "letterboxdRating", 5),
+        ("Metacritic", "Metascore", 100),
+    ):
+        if value := _movie_available(data.get(key)):
+            scores.setdefault(site, f"{value}/{scale}")
+
+    return [
+        discord.ui.Button(label=scores[site][:30], emoji=emoji, url=links[site])
+        for site, emoji in _MOVIE_EMOJIS.items()
+        if site in scores and site in links
+    ]
+
+
+def _films_date(value: object) -> datetime.date | None:
+    """A diary day is a calendar date, not a localizable instant."""
     if not isinstance(value, str) or not value.strip():
         return None
     text = value.strip().replace("Z", "+00:00")
@@ -286,22 +448,54 @@ def _films_date_timestamp(value: object) -> int | None:
                 continue
         else:
             return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
-    return int(parsed.timestamp())
+    return parsed.date()
 
 
-async def _read_remote_image(response: aiohttp.ClientResponse) -> bytes | None:
-    if response.content_length and response.content_length > MAX_REMOTE_IMAGE_BYTES:
-        return None
-    chunks: list[bytes] = []
-    total = 0
-    async for chunk in response.content.iter_chunked(64 * 1024):
-        total += len(chunk)
-        if total > MAX_REMOTE_IMAGE_BYTES:
-            return None
-        chunks.append(chunk)
-    return b"".join(chunks)
+def _film_footer(page: int, total: int, caption: str) -> discord.ui.TextDisplay:
+    position = f"Page {page + 1:,}/{total:,} · " if total > 1 else ""
+    return discord.ui.TextDisplay(f"-# {position}{caption}")
+
+
+def _review_excerpt(text: str | None, limit: int = 120) -> str:
+    if not text or text.startswith(letterboxd_sync.SPOILER_NOTICE):
+        return ""
+    return _movie_text(" ".join(text.split()), limit)
+
+
+def _viewing_card(
+    entry: _DiaryFilm,
+    username: str,
+    section: Literal["diary", "reviews"],
+    page: int,
+    total: int,
+    text: str,
+) -> list[discord.ui.Item[Any]]:
+    metadata = entry.omdb or {}
+    title = result_label(entry.title, 180)
+    year = entry.year or _movie_available(metadata.get("Year"))
+    if year and not title.endswith(f"({year})"):
+        title += f" ({result_label(year, 12)})"
+    if url := _movie_safe_url(entry.film_url):
+        title = f"[{title}]({url})"
+    lines = [f"### {title}"]
+    details = [_movie_text(entry.rating, 40)] if entry.rating else []
+    if watched := _films_date(entry.watched_date):
+        action = "Rewatched" if entry.rewatch else "Watched"
+        details.append(f"{action} {watched:%b} {watched.day}, {watched.year}")
+    elif entry.rewatch:
+        details.append("Rewatch")
+    if details:
+        lines.append(" · ".join(details))
+    if text:
+        lines.append("\n" + text)
+    body = discord.ui.TextDisplay("\n".join(lines))
+    poster = _movie_safe_url(metadata.get("Poster")) or _movie_safe_url(entry.poster_url)
+    caption = f"[{result_label(username)}’s {section}](https://letterboxd.com/{username}/{section}/)"
+    return [
+        discord.ui.Section(body, accessory=discord.ui.Thumbnail(poster)) if poster else body,
+        discord.ui.Separator(),
+        _film_footer(page, total, caption),
+    ]
 
 
 def _watchlist_page(html: str) -> tuple[int, list[str]]:
@@ -338,7 +532,7 @@ def _watchlist_page(html: str) -> tuple[int, list[str]]:
 class WatchlistPages:
     """Load one Letterboxd grid only when entering its part of the list."""
 
-    def __init__(self, ctx: Context, username: str):
+    def __init__(self, ctx: Context, username: str, saved=None):
         self.ctx = ctx
         self.username = username
         self.url = f"https://letterboxd.com/{username}/watchlist/"
@@ -346,14 +540,30 @@ class WatchlistPages:
         self.grid_size = 28
         self.pages: dict[int, list[str]] = {}
         self.page_size = 7
+        if saved is not None:
+            self.total = len(saved)
+            self.grid_size = max(1, self.total)
+            self.pages[0] = [
+                f"[{result_label(title,95)}](https://letterboxd.com/film/{slug}/)"
+                if slug else result_label(title,95)
+                for slug, title in saved
+            ]
 
     async def prepare_page(self, page_number: int) -> bool:
         first = page_number * self.page_size
+        if self.pages and first >= self.total:
+            return False
         grid, offset = divmod(first, self.grid_size)
         if grid not in self.pages:
             url = self.url + (f"page/{grid+1}/" if grid else "")
-            body = await lookup(self.ctx.session, "Letterboxd", url, html=True)
-            total, rows = await asyncio.to_thread(_watchlist_page, body)
+            key = self.username.casefold(), grid
+            page = _WATCHLIST_PAGES.get(key)
+            if page is None:
+                body = await lookup(self.ctx.session, "Letterboxd", url, html=True)
+                page = await asyncio.to_thread(_watchlist_page, body)
+                if page[1]:
+                    _WATCHLIST_PAGES[key] = page
+            total, rows = page
             if not rows:
                 return False
             if not grid:
@@ -375,31 +585,136 @@ class WatchlistPages:
         grid, offset = divmod(first, self.grid_size)
         rows = self.pages[grid][offset : offset + self.page_size]
         return [
-            discord.ui.TextDisplay(
-                f"## [{result_label(self.username)}’s watchlist]({self.url})"
-            ),
+            discord.ui.TextDisplay(f"### [{result_label(self.username)}’s watchlist]({self.url})"),
             discord.ui.Separator(),
             discord.ui.TextDisplay(
                 "\n".join(f"{n:,}. {row}" for n, row in enumerate(rows, first + 1))
             ),
             discord.ui.Separator(),
-            discord.ui.TextDisplay(
-                f"-# Page {page_number+1:,}/{self.get_max_pages():,} · {self.total:,} titles · Letterboxd"
+            _film_footer(
+                page_number, self.get_max_pages(),
+                f"{self.total:,} film{'s' if self.total != 1 else ''}",
             ),
         ]
+
+
+class LetterboxdReviewPages:
+    """One review per Discord page, backed by a snapshot or lazy public pages."""
+
+    def __init__(self, cog: Letterboxd, session, user: str, entries):
+        self.cog = cog
+        self.index = cog._film_index()
+        self.session = session
+        self.user = user
+        self.entries = letterboxd_sync.by_watch_date(entries or ())
+        self.total = len(self.entries)
+        self.public = (
+            letterboxd_sync.public_review_batches(self.index, session, user)
+            if entries is None
+            else None
+        )
+        self.lock = asyncio.Lock()
+        self.pages: dict[int, dict[str, Any]] = {}
+
+    def get_max_pages(self) -> int:
+        return self.total
+
+    async def prepare_page(self, page_number: int) -> bool:
+        async with self.lock:
+            if page_number in self.pages:
+                return True
+            if self.total and page_number >= self.total:
+                return False
+            while self.public is not None and page_number >= len(self.entries):
+                batch = await anext(self.public, None)
+                if batch is None:
+                    self.public = None
+                    break
+                self.total, rows = batch
+                self.entries.extend(rows)
+                if page_number >= self.total:
+                    return False
+            if not 0 <= page_number < len(self.entries):
+                return False
+            key, entry = self.entries[page_number]
+            row = dict(entry)
+            if slug := entry.get("slug"):
+                detail = await letterboxd_sync.review_detail(
+                    self.index, self.session, self.user, key, entry
+                )
+                if detail:
+                    text, poster = detail
+                    body, spoiler = letterboxd_sync.review_body(text)
+                    if body:
+                        if spoiler or letterboxd_sync.review_body(entry)[1]:
+                            row["spoiler_review"] = body
+                        else:
+                            row["review"] = body
+                    row["poster"] = _poster_url(poster or "")
+                if not row.get("poster"):
+                    row["poster"] = await self.cog._film_poster(
+                        self.session, f"/film/{slug}/"
+                    )
+            self.pages[page_number] = row
+            return True
+
+    def format_page(self, page_number: int) -> list[discord.ui.Item[Any]]:
+        entry = self.pages[page_number]
+        text, spoiler = letterboxd_sync.review_body(entry)
+        body = _movie_text(text, 2_500)
+        if spoiler and body:
+            body = "||" + body.replace("||", "｜｜") + "||"
+        if not body and (url := _movie_safe_url(entry.get("url"))):
+            body = f"[Read review]({url})"
+        viewing, _ = self.entries[page_number]
+        film = _DiaryFilm.from_viewing(viewing, entry)
+        if not letterboxd_sync.review_date(entry):
+            film.watched_date = None
+        return _viewing_card(
+            film,
+            self.user,
+            "reviews",
+            page_number,
+            self.total,
+            body,
+        )
 
 
 class Letterboxd(Cog):
     emoji = discord.PartialEmoji(name="\U0001f3ac")
     BASE = "https://letterboxd.com"
     _profile_retry_at = 0.0
-    _letterboxd_films_cache: dict[str, _FilmsCache]
+    _letterboxd_films_cache: TTLCache[str, _FilmsCache]
 
-    def _films_caches(self) -> dict[str, _FilmsCache]:
+    async def cog_load(self):
+        if not self.bot.is_legacy_bot:
+            self._sync_links.start()
+
+    async def cog_unload(self):
+        self._sync_links.cancel()
+
+    @tasks.loop(seconds=15)
+    async def _sync_links(self):
+        if not self.bot.is_ready():
+            return
+        try:
+            await letterboxd_sync.sync_pending(self)
+        except Exception:
+            self.bot.logger.exception("Letterboxd profile sync failed")
+
+    def _film_index(self) -> FilmIndex:
+        if not hasattr(self, "_letterboxd_index"):
+            self._letterboxd_index = FilmIndex(snapshot=self._saved)
+        return self._letterboxd_index
+
+    async def _saved(self, username, *sections):
+        return await letterboxd_sync.refresh(self, None, username, sections=sections)
+
+    def _films_caches(self) -> TTLCache[str, _FilmsCache]:
         """Create the in-process diary cache lazily for the combined Search cog."""
         caches = getattr(self, "_letterboxd_films_cache", None)
         if caches is None:
-            caches = {}
+            caches = TTLCache[str, _FilmsCache](maxsize=128, ttl=FILMS_CACHE_SECONDS)
             self._letterboxd_films_cache = caches
         return caches
 
@@ -414,14 +729,12 @@ class Letterboxd(Cog):
     @commands.hybrid_command(name="watchlist")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    @app_commands.describe(
-        username="Letterboxd name, profile URL or @user. Defaults to your linked account."
-    )
+    @app_commands.describe(username=_PROFILE_INPUT)
     @commands.cooldown(1, 5, commands.BucketType.user)
     async def watchlist(
         self, ctx: Context, username: str = commands.param(default=commands.Author)
     ) -> None:
-        """Browse a user's public Letterboxd watchlist."""
+        """Browse a Letterboxd watchlist."""
         async with ctx.typing():
             if isinstance(username, str):
                 username = re.sub(r"/watchlist/?$", "", username.strip(), flags=re.I)
@@ -430,10 +743,37 @@ class Letterboxd(Cog):
                 raise commands.BadArgument(
                     "Provide a Letterboxd username or profile link."
                 )
-            pages = WatchlistPages(ctx, resolved)
+            saved = await self._saved(resolved, "watchlist")
+            saved = await exports.personal(ctx, resolved, saved, "watchlist") or saved
+            pages = WatchlistPages(ctx, resolved, saved.get("watchlist") if saved else None)
             if not await pages.prepare_page(0):
                 raise commands.BadArgument(
-                    "No public watchlist found. It may be empty or private."
+                    "This watchlist is empty or private."
+                )
+            await LayoutPager(pages, ctx=ctx).start()
+
+    @commands.hybrid_command(name="reviews")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    @app_commands.describe(username=_PROFILE_INPUT)
+    @commands.cooldown(1, 5, commands.BucketType.user)
+    async def reviews(
+        self, ctx: Context, username: str = commands.param(default=commands.Author)
+    ) -> None:
+        """Read Letterboxd reviews by watch date."""
+        async with ctx.typing():
+            if isinstance(username, str):
+                username = re.sub(r"/reviews/?$", "", username.strip(), flags=re.I)
+            user = (await self._resolve_letterboxd_username(ctx, username)).casefold()
+            saved = await self._saved(user, "reviews")
+            snapshot = await exports.personal(ctx, user, saved, "reviews") or saved
+            # A large profile may exceed the full sync limit. A missing section
+            # can still be browsed on demand; an empty one is authoritative.
+            entries = snapshot.get("reviews") if snapshot is not None else None
+            pages = LetterboxdReviewPages(self, ctx.session, user, entries)
+            if not await pages.prepare_page(0):
+                raise commands.BadArgument(
+                    f"No reviews found for **{result_label(user)}**."
                 )
             await LayoutPager(pages, ctx=ctx).start()
 
@@ -444,27 +784,21 @@ class Letterboxd(Cog):
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    @app_commands.describe(
-        username="Letterboxd username, profile URL, or Discord user."
-    )
+    @app_commands.describe(username=_PROFILE_INPUT)
     @commands.cooldown(1, 5, commands.BucketType.user)
     async def films(
         self,
         ctx: Context,
         username: str = commands.param(
             default=commands.Author,
-            description="Letterboxd username, profile URL, or Discord user",
+            description=_PROFILE_INPUT,
         ),
     ) -> None:
-        """Show a user's diary one film at a time."""
+        """Browse a Letterboxd diary."""
         async with ctx.typing():
             resolved = await self._resolve_letterboxd_username(ctx, username)
             cache = await self._films_cache_for(ctx, resolved)
             source = FilmsPageSource(self, ctx, cache)
-            if not await source.prepare_page(0):
-                raise commands.BadArgument(
-                    f"No diary entries were found for **{resolved}**."
-                )
             view = LayoutPager(
                 source,
                 ctx=ctx,
@@ -473,83 +807,137 @@ class Letterboxd(Cog):
             )
             await view.start()
 
+    def _clear_letterboxd_cache(self, key: str, changed: set[str]):
+        if changed & {"diary", "reviews"}:
+            self._films_caches().pop(key, None)
+        if changed & {"profile", "diary", "films"}:
+            _PUBLIC_PROFILES.pop(key, None)
+            getattr(self, "_last_profiles", {}).pop(key, None)
+        if "reviews" in changed and "profile" not in changed:
+            getattr(self, "_profile_reviews", {}).pop(key, None)
+        if "watchlist" in changed:
+            for page in list(_WATCHLIST_PAGES):
+                if page[0] == key:
+                    _WATCHLIST_PAGES.pop(page, None)
+
     @films.command(name="update", aliases=("refresh",))
-    @commands.cooldown(1, 30 * 60, commands.BucketType.user)
-    @app_commands.allowed_installs(guilds=True, users=True)
-    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    @app_commands.describe(
-        username="Letterboxd username, profile URL, or Discord user to refresh."
-    )
+    @commands.cooldown(1, 60, commands.BucketType.user)
+    @app_commands.describe(username="Your linked Letterboxd account.")
     async def films_update(
-        self,
-        ctx: Context,
-        username: str = commands.param(
-            default=commands.Author,
-            description="Letterboxd username, profile URL, or Discord user",
-        ),
+        self, ctx: Context, username: str = commands.param(default=commands.Author)
     ) -> None:
-        """Clear a user's cached diary. This is limited to once per 30 minutes."""
+        """Refresh your Letterboxd profile once a day."""
         resolved = await self._resolve_letterboxd_username(ctx, username)
-        self._films_caches().pop(resolved.casefold(), None)
+        async with ctx.typing():
+            complete = await letterboxd_sync.refresh(self, ctx.author.id, resolved, manual=True)
         await ctx.send(
-            f"Cleared the cached Letterboxd diary for **{resolved}**.",
+            "Letterboxd profile updated." if complete else
+            "Partially updated. I’ll retry the rest later.",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
     async def _films_cache_for(self, ctx: Context, username: str) -> _FilmsCache:
         key = username.casefold()
-        now = datetime.datetime.now(datetime.timezone.utc)
-        cache = self._films_caches().get(key)
-        if cache is not None and cache.expires_at > now:
+        snapshot = await self._saved(username, "diary", "reviews")
+        private = await exports.personal(ctx, username, snapshot, "diary")
+        snapshot = private or snapshot
+        cache = None if private else self._films_caches().get(key)
+        if cache is not None:
             return cache
 
-        _total, entries = await self._scrape_diary_page(ctx, username, 1)
-        if not entries:
+        if snapshot and "diary" in snapshot:
+            reviews = dict(snapshot.get("reviews", []))
+            diary = snapshot["diary"]
+            cache = _FilmsCache(username, len(diary))
+            for start in range(0, len(diary), cache.page_size):
+                cache.pages[start // cache.page_size + 1] = [
+                    _DiaryFilm.from_viewing(
+                        viewing, entry, reviews.get(viewing, {}).get("review")
+                    )
+                    for viewing, entry in diary[start : start + cache.page_size]
+                ]
+        else:
+            cache = _FilmsCache(username, 0)
+            total, entries = await self._scrape_diary_page(ctx, cache, 1)
+            cache.total = max(total, len(entries))
+            cache.page_size = len(entries) or FILMS_PAGE_SIZE
+            cache.pages[1] = entries
+        if not cache.pages.get(1):
             raise commands.BadArgument(
-                f"No diary entries were found for **{username}**."
+                f"No diary entries found for **{result_label(username)}**."
             )
-        # Keep this command focused on the latest page.  Letterboxd can expose
-        # a large page count in its navigation, but those older pages are not
-        # needed for the command and should not inflate the paginator total.
-        entries = entries[:FILMS_PAGE_SIZE]
-        cache = _FilmsCache(
-            username=username,
-            total=len(entries),
-            pages={1: entries},
-            expires_at=now + datetime.timedelta(seconds=FILMS_CACHE_SECONDS),
-        )
-        self._films_caches()[key] = cache
+        if not private:
+            self._films_caches()[key] = cache
         return cache
 
     async def _films_prepare_page(
         self, ctx: Context, cache: _FilmsCache, page_number: int
     ) -> bool:
         """Load one diary page and the requested film's remote metadata."""
+        if not 0 <= page_number < cache.total:
+            return False
         diary_page = _films_page_for_index(page_number, cache.page_size)
-        if diary_page != 1 or diary_page not in cache.pages:
-            return False
-        entries = cache.pages[diary_page]
-        if not entries:
-            return False
-
-        offset = page_number % cache.page_size
-        if offset >= len(entries):
-            return False
-        entry = entries[offset]
-        if not entry.omdb_loaded:
-            entry.omdb = await self._films_fetch_omdb(entry)
-            entry.omdb_loaded = True
-        if entry.review_url and not entry.review_loaded:
-            entry.review_text = await self._films_fetch_review(entry.review_url)
-            entry.review_loaded = True
+        async with cache.lock:
+            if diary_page not in cache.pages:
+                total, entries = await self._scrape_diary_page(ctx, cache, diary_page)
+                if not entries:
+                    return False
+                cache.pages[diary_page] = entries
+                end = (diary_page - 1) * cache.page_size + len(entries)
+                if len(entries) < cache.page_size:
+                    cache.total = end
+                elif total > end:
+                    cache.total = total
+            entries = cache.pages[diary_page]
+            offset = page_number % cache.page_size
+            if offset >= len(entries):
+                return False
+            entry = entries[offset]
+            if not entry.omdb_loaded:
+                entry.omdb = await self._films_fetch_omdb(entry)
+                entry.omdb_loaded = True
+            if entry.review_url and not entry.review_loaded:
+                entry.review_text = await self._films_fetch_review(entry.review_url)
+                entry.review_loaded = True
         return True
 
     async def _scrape_diary_page(
         self,
         ctx: Context,
-        username: str,
+        cache: _FilmsCache,
         page_number: int,
     ) -> tuple[int, list[_DiaryFilm]]:
+        username = cache.username
+        try:
+            rows, total, pages = await letterboxd_sync._section_page(
+                self._film_index(), ctx.session, username.casefold(), "diary", page_number
+            )
+        except (commands.BadArgument, ValueError):
+            pass
+        else:
+            entries = [
+                _DiaryFilm.from_viewing(viewing, entry)
+                for viewing, entry in rows.items()
+            ]
+            if total is None and page_number == 1 and pages > 1:
+                # Navigation counts grids, not viewings. Count only the last
+                # grid to make Previous from the first film wrap correctly.
+                try:
+                    last, _, _ = await letterboxd_sync._section_page(
+                        self._film_index(), ctx.session, username.casefold(), "diary", pages
+                    )
+                except (commands.BadArgument, ValueError):
+                    last = {}
+                if last:
+                    cache.pages[pages] = [
+                        _DiaryFilm.from_viewing(viewing, entry)
+                        for viewing, entry in last.items()
+                    ]
+                total = (pages - 1) * len(entries) + (len(last) or len(entries))
+            if total is None:
+                total = (page_number - 1) * cache.page_size + len(entries)
+            return total, entries
+
         url = f"{self.BASE}/{username}{_films_diary_suffix(page_number)}"
         result = await self._scrape_diary_route(ctx, username, page_number, url)
         # Release Chromium and its slot before trying the alternate route.
@@ -624,13 +1012,9 @@ class Letterboxd(Cog):
                     raw = await row.evaluate("""
                         row => {
                           const links = [...row.querySelectorAll('a[href]')];
-                          const film = links.find(a => {
+                          const film = row.querySelector('.primaryname a[href]') || links.find(a => {
                             const href = a.getAttribute('href') || '';
                             return href.includes('/film/') && !href.includes('/diary/');
-                          });
-                          const diary = links.find(a => {
-                            const href = a.getAttribute('href') || '';
-                            return href.includes('/diary/');
                           });
                           const time = row.querySelector('time');
                           const dateCell = row.querySelector(
@@ -675,10 +1059,7 @@ class Letterboxd(Cog):
                             return href.includes('/diary/entry/') ||
                                    href.includes('/review/');
                           });
-                          const rewatchCell = row.querySelector(
-                            'td.col-rewatch.js-td-rewatch, ' +
-                            '.col-rewatch.js-td-rewatch, .td-rewatch'
-                          );
+                          const rewatchCell = row.querySelector('.col-rewatch, .td-rewatch');
                           // The icon is meaningful only inside Letterboxd's
                           // dedicated rewatch column.  Generic controls can
                           // also use the ``icon-rewatch`` class elsewhere in
@@ -776,12 +1157,13 @@ class Letterboxd(Cog):
                               film?.textContent || ''
                             ).trim(),
                             film_url: href,
-                            diary_url: diary?.getAttribute('href') || '',
                             date_href: dateLink?.getAttribute('href') || '',
                             watched_date: time?.getAttribute('datetime') ||
                               (dateCell?.textContent || '').trim(),
                             review_url: review?.getAttribute('href') || '',
-                            rewatch,
+                            rewatch: rewatchCell?.classList.contains('icon-status-off') ||
+                              rewatchValues.some(value => /^(?:0|false|no)$/i.test(value || ''))
+                              ? false : rewatch || (rewatchCell ? false : null),
                             year,
                             rating,
                             poster_url: posterUrl,
@@ -794,9 +1176,6 @@ class Letterboxd(Cog):
                     film_url = str(data.get("film_url") or "")
                     if film_url.startswith("/"):
                         data["film_url"] = urljoin(self.BASE, film_url)
-                    diary_url = str(data.get("diary_url") or "")
-                    if diary_url.startswith("/"):
-                        data["diary_url"] = urljoin(self.BASE, diary_url)
                     review_url = str(data.get("review_url") or "")
                     if review_url.startswith("/"):
                         data["review_url"] = urljoin(self.BASE, review_url)
@@ -963,10 +1342,10 @@ class Letterboxd(Cog):
             return 0, []
 
         entries: list[_DiaryFilm] = []
-        seen: set[str] = set()
         matches = list(
             re.finditer(
-                r"\[([^\]]+)\]\((https?://(?:www\.)?letterboxd\.com/film/[^)]+)\)",
+                rf"\[([^\]]+)\]\((https?://(?:www\.)?letterboxd\.com/"
+                rf"(?:{re.escape(username)}/)?film/[\w-]+(?:/\d+)?/?)\)",
                 body,
                 re.IGNORECASE,
             )
@@ -974,14 +1353,14 @@ class Letterboxd(Cog):
         for index, match in enumerate(matches):
             title = html.unescape(match.group(1)).strip()
             film_url = match.group(2).strip()
-            if film_url in seen or not title:
+            if not title or title.casefold() in {"review", "reviewed"}:
                 continue
-            seen.add(film_url)
             next_start = (
                 matches[index + 1].start() if index + 1 < len(matches) else len(body)
             )
             segment = body[match.start() : next_start]
             before = body[max(0, match.start() - 500) : match.start()]
+            days = re.findall(r"/diary/for/(\d{4}/\d\d/\d\d)/", before)
             rating_match = re.findall(r"[★☆]{1,5}½?", segment)
             release_match = re.search(r"\b(?:18|19|20)\d{2}\b", segment)
             poster_matches = re.findall(
@@ -997,11 +1376,12 @@ class Letterboxd(Cog):
                     {
                         "title": title,
                         "film_url": film_url,
+                        "watched_date": days[-1].replace("/", "-") if days else "",
                         "year": release_match.group(0) if release_match else "",
                         "rating": rating_match[-1] if rating_match else "",
                         "poster_url": poster_matches[-1] if poster_matches else "",
                         "review_url": review_match.group(1) if review_match else "",
-                        "rewatch": bool(
+                        "rewatch": _films_url_is_rewatch(film_url) or bool(
                             re.search(
                                 r"\b(?:rewatched|rewatch\s*[:\-]?\s*(?:yes|true)|(?:seen|watched)\s+(?:this\s+)?(?:film|movie)\s+before)\b",
                                 segment,
@@ -1088,35 +1468,191 @@ class Letterboxd(Cog):
                     await browser.close()
         return None
 
-    @commands.hybrid_command(name="letterboxd", aliases=("lbxd",))
-    @app_commands.describe(
-        username="Letterboxd username, profile URL, or Discord user."
-    )
+    @commands.hybrid_group(name="letterboxd", aliases=("lbxd",), fallback="profile")
+    @app_commands.describe(username=_PROFILE_INPUT)
     @commands.cooldown(1, 5, commands.BucketType.user)
     async def letterboxd(
         self,
         ctx: Context,
         username: str = commands.param(
             default=commands.Author,
-            description="A Letterboxd username, profile URL, or Discord user",
+            description=_PROFILE_INPUT,
         ),
     ):
-        """Show a Letterboxd profile with favourites and recent films."""
-        if isinstance(username, str):
-            if m := LBD_URL_RE.fullmatch(username.strip().rstrip("/")):
-                username = m.group(1)
-        converter = LetterboxdConverter()
-        username = await converter.convert(ctx, username)
-        if m := LBD_URL_RE.match(username):
-            username = m.group(1)
+        """View a Letterboxd profile."""
+        username = await self._resolve_letterboxd_username(ctx, username)
         url = f"{self.BASE}/{username}/"
         async with ctx.typing():
-            data = await self._scrape_profile(username, url, ctx.session)
-            if not data:
-                return
+            snapshot = await self._saved(username, "profile")
+            profile = None
+            if snapshot and (saved := snapshot.get("profile")):
+                profile = (
+                    saved["favorites"], saved["recent"], saved["avatar"],
+                    saved["stats"], saved["name"], saved["bio"],
+                )
+            data = await self._scrape_profile(username, url, ctx.session, profile=profile)
             fav_urls, recent_urls, av, stats, dn, bio = data
             view = ToggleView(self, ctx, username, url, dn, av, stats, bio, fav_urls, recent_urls)
             await view.send()
+
+    async def _letterboxd_personal(self, ctx, username, category, sort="watched"):
+        if category in {"directors", "actors"} and username in ("rating", "watched"):
+            sort, username = username, ctx.author
+        async with ctx.typing():
+            resolved = await self._resolve_letterboxd_username(ctx, username)
+            try:
+                async with asyncio.timeout(90):
+                    index = self._film_index()
+                    result = await index.personal(
+                        ctx.session, resolved, category, sort, ctx=ctx
+                    )
+            except TimeoutError:
+                raise commands.BadArgument(
+                    "Letterboxd timed out. Try again."
+                ) from None
+        await result.send(ctx)
+
+    @letterboxd.command(name="update", aliases=("refresh",), with_app_command=False)
+    @commands.cooldown(1, 60, commands.BucketType.user)
+    async def letterboxd_update(
+        self, ctx: Context, username: str = commands.param(default=commands.Author)
+    ) -> None:
+        """Refresh your Letterboxd profile once a day."""
+        await self.films_update(ctx, username)
+
+    @letterboxd.command(name="import")
+    @commands.cooldown(1, 60, commands.BucketType.user)
+    @commands.max_concurrency(2, per=commands.BucketType.default)
+    @app_commands.describe(archive="Your Letterboxd export ZIP.")
+    async def letterboxd_import(
+        self, ctx: Context, archive: discord.Attachment | None = None
+    ):
+        """Import your Letterboxd data privately."""
+        if not archive or (ctx.guild and not ctx.interaction):
+            return await ctx.send(
+                "Attach your [Letterboxd ZIP](https://letterboxd.com/user/exportdata/) "
+                "to `/films import` or DM it with `fish letterboxd import`.",
+                ephemeral=True,
+            )
+        if (
+            not archive.filename.lower().endswith(".zip")
+            or archive.size > exports.MAX_UPLOAD
+        ):
+            return await ctx.send(
+                "Attach the original Letterboxd ZIP (up to 8 MB).", ephemeral=True
+            )
+        async with ctx.typing(ephemeral=True):
+            username = await self._resolve_letterboxd_username(ctx, ctx.author)
+            added = await exports.store(
+                self.bot.pool, ctx.author.id, username, await archive.read()
+            )
+        labels = {
+            "watched": "film",
+            "ratings": "rating",
+            "diary": "diary entry",
+            "reviews": "review",
+            "watchlist": "watchlist item",
+        }
+        counts = [
+            f"{n:,} "
+            + (
+                label
+                if n == 1
+                else label[:-1] + "ies"
+                if label.endswith("y")
+                else label + "s"
+            )
+            for key, label in labels.items()
+            if (n := added.get(key))
+        ]
+        message = (
+            "Added " + ", ".join(counts) + "."
+            if counts
+            else ("Added missing profile data." if added else "Already up to date.")
+        )
+        await ctx.send(message, ephemeral=True)
+
+    @letterboxd.command(name="directors")
+    @commands.cooldown(1, 10, commands.BucketType.user)
+    @app_commands.describe(username=_PROFILE_INPUT, sort="Films watched or average rating.")
+    async def letterboxd_directors(
+        self,
+        ctx: Context,
+        username: str = commands.param(default=commands.Author),
+        sort: Literal["watched", "rating"] = "watched",
+    ):
+        """See your top directors."""
+        await self._letterboxd_personal(ctx, username, "directors", sort)
+
+    @letterboxd.command(name="actors", aliases=("cast",))
+    @commands.cooldown(1, 10, commands.BucketType.user)
+    @app_commands.describe(username=_PROFILE_INPUT, sort="Films watched or average rating.")
+    async def letterboxd_actors(
+        self,
+        ctx: Context,
+        username: str = commands.param(default=commands.Author),
+        sort: Literal["watched", "rating"] = "watched",
+    ):
+        """See your top actors."""
+        await self._letterboxd_personal(ctx, username, "actors", sort)
+
+    @letterboxd.command(name="collections", aliases=("collection",))
+    @commands.cooldown(1, 10, commands.BucketType.user)
+    @app_commands.describe(username=_PROFILE_INPUT)
+    async def letterboxd_collections(
+        self, ctx: Context, username: str = commands.param(default=commands.Author)
+    ):
+        """Check your film collection progress."""
+        await self._letterboxd_personal(ctx, username, "collections")
+
+    @letterboxd.command(name="stats")
+    @commands.cooldown(1, 10, commands.BucketType.user)
+    @app_commands.describe(username=_PROFILE_INPUT)
+    async def letterboxd_stats(
+        self, ctx: Context, username: str = commands.param(default=commands.Author)
+    ):
+        """See your Letterboxd stats."""
+        await self._letterboxd_personal(ctx, username, "stats")
+
+    async def _letterboxd_server(self, ctx, category, metric="films"):
+        async with ctx.typing():
+            try:
+                async with asyncio.timeout(90):
+                    result = await self._film_index().server(ctx, category, metric)
+            except TimeoutError:
+                raise commands.BadArgument(
+                    "Letterboxd timed out. Try again."
+                ) from None
+        await result.send(ctx)
+
+    @letterboxd.command(name="leaderboard", aliases=("top",))
+    @commands.guild_only()
+    @commands.max_concurrency(1, per=commands.BucketType.guild)
+    @commands.cooldown(1, 15, commands.BucketType.user)
+    @app_commands.describe(
+        metric="Total films, watch hours or this year's diary entries."
+    )
+    async def letterboxd_leaderboard(
+        self, ctx: Context, metric: Literal["films", "hours", "diary"] = "films"
+    ):
+        """Compare film stats in this server."""
+        await self._letterboxd_server(ctx, "leaderboard", metric)
+
+    @letterboxd.command(name="popular")
+    @commands.guild_only()
+    @commands.max_concurrency(1, per=commands.BucketType.guild)
+    @commands.cooldown(1, 15, commands.BucketType.user)
+    async def letterboxd_popular(self, ctx: Context):
+        """See this server’s most watched films."""
+        await self._letterboxd_server(ctx, "popular")
+
+    @letterboxd.command(name="activity")
+    @commands.guild_only()
+    @commands.max_concurrency(1, per=commands.BucketType.guild)
+    @commands.cooldown(1, 15, commands.BucketType.user)
+    async def letterboxd_activity(self, ctx: Context):
+        """See recent Letterboxd activity in this server."""
+        await self._letterboxd_server(ctx, "activity")
 
     @commands.hybrid_command(name="movie")
     @app_commands.allowed_installs(guilds=True, users=True)
@@ -1150,6 +1686,7 @@ class Letterboxd(Cog):
         params = {
             "apikey": random.choice(keys),
             "plot": "full",
+            "tomatoes": "true",
             "r": "json",
             "type": media_type,
         }
@@ -1161,8 +1698,8 @@ class Letterboxd(Cog):
         else:
             params["t"] = query[:255]
 
-        try:
-            async with ctx.typing():
+        async with ctx.typing():
+            try:
                 async with self.bot.session.get(
                     "https://www.omdbapi.com/",
                     params=params,
@@ -1173,23 +1710,35 @@ class Letterboxd(Cog):
                             "OMDb could not process that lookup."
                         )
                     movie_data = await response.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
-            raise commands.BadArgument("OMDb could not process that lookup.") from exc
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+                raise commands.BadArgument(
+                    "OMDb could not process that lookup."
+                ) from exc
 
-        if not isinstance(movie_data, dict) or movie_data.get("Response") != "True":
-            error = _movie_available(
-                movie_data.get("Error") if isinstance(movie_data, dict) else None
+            if not isinstance(movie_data, dict) or movie_data.get("Response") != "True":
+                error = _movie_available(
+                    movie_data.get("Error") if isinstance(movie_data, dict) else None
+                )
+                raise commands.BadArgument(
+                    _movie_text(error, 300)
+                    if error
+                    else "No result was found for that query."
+                )
+            imdb_id = str(movie_data.get("imdbID", ""))
+            pages = await _movie_pages(self.bot.session, imdb_id)
+            letterboxd = await _letterboxd_rating(
+                self.bot.session, imdb_id, pages.get("Letterboxd")
             )
-            raise commands.BadArgument(
-                _movie_text(error, 300)
-                if error
-                else "No result was found for that query."
-            )
+            if letterboxd:
+                page, movie_data["letterboxdRating"] = letterboxd
+                pages = {**pages, "Letterboxd": page}
 
-        view = self._movie_view(movie_data)
+        view = self._movie_view(movie_data, pages)
         await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
 
-    def _movie_view(self, movie_data: dict[str, Any]) -> discord.ui.LayoutView:
+    def _movie_view(
+        self, movie_data: dict[str, Any], pages: dict[str, str] | None = None
+    ) -> discord.ui.LayoutView:
         title = _movie_text(
             _movie_available(movie_data.get("Title")) or "Unknown movie", 180
         )
@@ -1201,104 +1750,46 @@ class Letterboxd(Cog):
             1_800,
         )
         poster = _movie_safe_url(movie_data.get("Poster"))
-        children: list[discord.ui.Item[Any]] = []
+        children: list[discord.ui.Item[Any]] = [
+            discord.ui.TextDisplay(title_display),
+            discord.ui.TextDisplay(plot),
+        ]
         if poster:
-            children.append(
-                discord.ui.Section(
-                    discord.ui.TextDisplay(title_display),
-                    discord.ui.TextDisplay(plot),
-                    accessory=discord.ui.Thumbnail(poster),
-                )
-            )
-        else:
-            children.extend(
-                (
-                    discord.ui.TextDisplay(title_display),
-                    discord.ui.TextDisplay(plot),
-                )
-            )
-        children.append(discord.ui.Separator())
-
+            children = [
+                discord.ui.Section(*children, accessory=discord.ui.Thumbnail(poster))
+            ]
         details: list[str] = []
         for label, key in (
-            ("Rated", "Rated"),
-            ("Runtime", "Runtime"),
             ("Genre", "Genre"),
             ("Director", "Director"),
             ("Writer", "Writer"),
             ("Actors", "Actors"),
-            ("Language", "Language"),
             ("Production", "Production"),
             ("Box office", "BoxOffice"),
         ):
             value = _movie_available(movie_data.get(key))
             if value:
-                if key == "Runtime":
-                    value = _movie_runtime(value)
                 details.append(f"**{label}:** {_movie_text(value, 800)}")
         if str(movie_data.get("Type", "")).casefold() == "series":
             seasons = _movie_available(movie_data.get("totalSeasons"))
             if seasons:
                 details.append(f"**Seasons:** {_movie_text(seasons, 80)}")
 
-        rating_values: list[str] = []
-        ratings = movie_data.get("Ratings")
-        if isinstance(ratings, list):
-            for rating in ratings:
-                if not isinstance(rating, dict):
-                    continue
-                source = _movie_text(_movie_available(rating.get("Source")), 120)
-                value = _movie_text(_movie_available(rating.get("Value")), 120)
-                if source and value:
-                    if source.casefold() == "internet movie database":
-                        source = "IMDb"
-                    rating_values.append(f"{source}: {value}")
-        if rating_values:
-            details.append(f"**Ratings:** {' · '.join(rating_values)}")
-
-        children.append(
-            discord.ui.TextDisplay(
-                "\n".join(details)[:3_500] or "No additional details were provided."
-            )
-        )
-        imdb_id = movie_data.get("imdbID")
-        release_timestamp = _movie_release_timestamp(movie_data.get("Released"))
-        buttons: list[discord.ui.Button] = []
-        if isinstance(imdb_id, str) and re.fullmatch(r"tt\d+", imdb_id):
-            buttons.append(
-                discord.ui.Button(
-                    label="IMDb",
-                    style=discord.ButtonStyle.link,
-                    url=f"https://www.imdb.com/title/{imdb_id}/",
-                )
-            )
-            buttons.append(
-                discord.ui.Button(
-                    label="Letterboxd",
-                    style=discord.ButtonStyle.link,
-                    url=f"https://letterboxd.com/imdb/{imdb_id}",
-                )
-            )
-        footer_parts = [
-            (
-                f"IMDb ID: {_movie_text(imdb_id, 40)}"
-                if imdb_id
-                else "IMDb ID: Unavailable"
-            )
-        ]
-        if release_timestamp is not None:
-            footer_parts.append(f"Released: <t:{release_timestamp}:D>")
-        footer_parts.append("Data from OMDb")
-        children.append(discord.ui.TextDisplay(f"-# {' · '.join(footer_parts)}"))
+        if details:
+            children.append(discord.ui.Separator())
+            children.append(discord.ui.TextDisplay("\n".join(details)[:1_800]))
+        ratings = _movie_buttons(movie_data, pages or {})
+        if ratings:
+            children.append(discord.ui.ActionRow(*ratings))
+        if footer := _movie_footer(movie_data):
+            children.append(discord.ui.TextDisplay(f"-# {footer}"))
 
         container = discord.ui.Container(*children, accent_color=self.bot.embedcolor)
         view = discord.ui.LayoutView(timeout=None)
         view.add_item(container)
-        if buttons:
-            view.add_item(discord.ui.ActionRow(*buttons))
         return view
 
-    async def _scrape_profile(self, username, url, session):
+    async def _scrape_profile(self, username, url, session, *, profile=None):
         key = username.casefold()
         if cached := _PUBLIC_PROFILES.get(key):
             return cached
@@ -1306,15 +1797,16 @@ class Letterboxd(Cog):
         if task is None:
             if len(_PROFILE_TASKS) >= 12:
                 raise commands.BadArgument("Letterboxd is busy. Please try again shortly.")
-            task = asyncio.create_task(self._load_profile(username, url, session))
+            task = asyncio.create_task(self._load_profile(username, url, session, profile=profile))
             _PROFILE_TASKS[key] = task
             task.add_done_callback(lambda _: _PROFILE_TASKS.pop(key, None))
         return await asyncio.shield(task)
 
-    async def _load_profile(self, username, url, session):
+    async def _load_profile(self, username, url, session, *, profile=None):
         key = username.casefold()
-        profile = None
-        if time.monotonic() >= self._profile_retry_at:
+        if profile is None:
+            profile = await self._public_profile(session, username)
+        if not profile and time.monotonic() >= self._profile_retry_at:
             profile = await self._browser_profile(url, username)
 
         # RSS can supply artwork and the member's name, but it doesn't list
@@ -1322,7 +1814,8 @@ class Letterboxd(Cog):
         feed_name, feed = None, {}
         if not profile or "films" not in profile[3]:
             reader, (feed_name, feed) = await asyncio.gather(
-                self._scrape_reader_profile(session, username),
+                # The profile home page may be blocked even when child pages load.
+                self._public_profile(session, username, reader=True),
                 self._scrape_rss_posters(session, username),
             )
             profile = reader or profile
@@ -1346,7 +1839,7 @@ class Letterboxd(Cog):
                     fav,
                     list(feed.values())[:4] or activity,
                     avatar,
-                    {**stats, "cached": "yes"},
+                    stats,
                     name,
                     bio,
                 )
@@ -1374,41 +1867,13 @@ class Letterboxd(Cog):
         if "followers" not in stats or "following" not in stats:
             stats.update(await self._scrape_network_stats(session, username))
 
-        async def resolve(src: str) -> str | None:
-            # LazyPoster sometimes contains only an empty image. Use the exact
-            # linked film, not a title search or a guessed CDN filename.
-            if not src.startswith("/"):
-                return src
-            if src in feed:
-                return feed[src]
-            if not re.fullmatch(r"/film/[\w-]+/", src):
-                return None
-            try:
-                async with session.get(
-                    self.BASE + src,
-                    timeout=aiohttp.ClientTimeout(total=4),
-                    allow_redirects=False,
-                ) as response:
-                    if response.status != 200:
-                        return None
-                    body = await response.text()
-            except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeError):
-                return None
-            for script in re.findall(
-                r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
-                body,
-                re.I | re.S,
-            ):
-                match = re.search(r'"image"\s*:\s*"([^"]+)"', script)
-                if match and (poster := _poster_url(match[1])):
-                    return poster
-            return None
-
         activity = activity or list(feed.values())[:4]
-        sources = list(dict.fromkeys(fav + activity))
-        resolved = dict(
-            zip(sources, await asyncio.gather(*(resolve(s) for s in sources)))
+        resolved: dict[str, str | None] = {src: feed.get(src, src) for src in fav + activity}
+        missing = [src for src, url in resolved.items() if url and url.startswith("/")]
+        posters = await asyncio.gather(
+            *(self._film_poster(session, src) for src in missing)
         )
+        resolved.update(zip(missing, posters))
         favourites = [poster for s in fav if (poster := resolved[s])]
         recent = [poster for s in activity if (poster := resolved[s])]
         result = favourites, recent, avatar, stats, name or feed_name or username, bio
@@ -1417,6 +1882,39 @@ class Letterboxd(Cog):
             _PUBLIC_PROFILES[key] = result
             self._last_profiles[key] = result
         return result
+
+    async def _film_poster(self, session, path: str) -> str | None:
+        """Resolve a lazy poster from its exact film, never from a title search."""
+        if not re.fullmatch(r"/film/[\w-]+/", path):
+            return None
+        if not hasattr(self, "_film_posters"):
+            self._film_posters = TTLCache[str, str](maxsize=1024, ttl=3600)
+            self._poster_fetches = asyncio.Semaphore(6)
+        async with self._poster_fetches:
+            if poster := self._film_posters.get(path):
+                return poster
+            for host in (self.BASE, _PROFILE_EMBED):
+                try:
+                    async with session.get(
+                        host + path,
+                        timeout=aiohttp.ClientTimeout(total=3),
+                        allow_redirects=False,
+                    ) as response:
+                        if response.status != 200:
+                            continue
+                        body = await response.text()
+                except (aiohttp.ClientError, TimeoutError, UnicodeError):
+                    continue
+                for script in re.findall(
+                    r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+                    body,
+                    re.I | re.S,
+                ):
+                    match = re.search(r'"image"\s*:\s*"([^"]+)"', script)
+                    if match and (poster := _poster_url(match[1])):
+                        self._film_posters[path] = poster
+                        return poster
+        return None
 
     async def _browser_profile(self, url, username, *, films=False):
         try:
@@ -1476,25 +1974,19 @@ class Letterboxd(Cog):
             self.bot.logger.debug("Letterboxd navigation unavailable: %s", type(exc).__name__)
             return None
 
-    async def _scrape_reader_profile(self, session, username):
-        """Read public profile data through the read-only Jina page reader.
-
-        Letterboxd sometimes protects only the profile home route with an edge
-        challenge while leaving child pages available. The reader is used only
-        as a fallback and returns the rendered public profile, including the
-        four favourites that are not present on the films page.
-        """
-        # Markdown can omit the profile header or mislabel a lazy image with
-        # another film's alt text. The rendered HTML retains the film links.
-        for reader in (_PROFILE_READER, _PROFILE_READER.replace("/https:", "/http:")):
+    async def _public_profile(self, session, username, *, reader=False):
+        """Parse Letterboxd's public embed page or the reader's HTML fallback."""
+        headers = {"User-Agent": "Fishie Letterboxd lookup"}
+        sources = (f"{_PROFILE_EMBED}/",)
+        if reader:
+            headers["X-Return-Format"] = "html"
+            sources = (_PROFILE_READER, _PROFILE_READER.replace("/https:", "/http:"))
+        for source in sources:
             try:
                 async with session.get(
-                    f"{reader}{username}/",
-                    headers={
-                        "User-Agent": "Fishie Letterboxd lookup",
-                        "X-Return-Format": "html",
-                    },
-                    timeout=aiohttp.ClientTimeout(total=10),
+                    f"{source}{username}/",
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=10 if reader else 4),
                 ) as response:
                     if response.status == 429:
                         return None
@@ -1524,6 +2016,9 @@ class Letterboxd(Cog):
             if "films" not in stats:
                 continue
             avatar = dom.select_one(".profile-avatar img[src]")
+            avatar_url = str(avatar["src"]) if avatar else ""
+            if not avatar_url.startswith("https://secure.gravatar.com/avatar/"):
+                avatar_url = _poster_url(avatar_url)
             name = dom.select_one(".person-display-name .label")
             bio = dom.select_one(".js-bio-content, .profile-bio")
             fav = await self._scrape_posters(dom, "#favourites")
@@ -1534,7 +2029,7 @@ class Letterboxd(Cog):
             return (
                 fav,
                 recent,
-                _poster_url(str(avatar["src"])) if avatar else None,
+                avatar_url,
                 stats,
                 name.get_text(strip=True) if name else None,
                 bio.get_text(" ", strip=True) if bio else "",
@@ -1574,10 +2069,17 @@ class Letterboxd(Cog):
                 posters.setdefault(film[1], poster)
         return name or None, posters
 
-    async def _scrape_reviews_profile(self, username, url):
+    async def _scrape_reviews_profile(self, username):
         cached = getattr(self, "_profile_reviews", {}).get(username.casefold())
         if cached is not None:
             return cached
+        snapshot = await self._saved(username, "reviews")
+        if snapshot and "reviews" in snapshot:
+            recent = [
+                _ReviewPreview(r["title"], r["url"], r.get("rating"), r.get("review", ""))
+                for _, r in letterboxd_sync.by_watch_date(snapshot["reviews"])[:2]
+            ]
+            return recent, []
         async with _BROWSERS, async_playwright() as pw:
             browser = None
             try:
@@ -1653,7 +2155,7 @@ class Letterboxd(Cog):
         """Read public follower/following counts from Letterboxd network pages."""
 
         async def _fetch(kind):
-            for host in (self.BASE, "https://embed.letterboxd.com"):
+            for host in (_PROFILE_EMBED, self.BASE):
                 try:
                     async with session.get(
                         f"{host}/{username}/{kind}/",
@@ -1702,7 +2204,7 @@ class Letterboxd(Cog):
 
     async def _scrape_profile_bio(self, session, username):
         """Attempt to read the profile bio from public profile markup."""
-        for host in (self.BASE, "https://embed.letterboxd.com"):
+        for host in (_PROFILE_EMBED, self.BASE):
             try:
                 async with session.get(
                     f"{host}/{username}/",
@@ -1840,14 +2342,14 @@ class Letterboxd(Cog):
                     continue
                 rating = article.select_one(".inline-rating svg[aria-label]")
                 text = article.select_one(".js-review-body p, .body-text p")
-                date = article.select_one("time")
+                if article.select_one(".js-spoiler-container, .js-review-body[hidden]"):
+                    text = None
                 target.append(
-                    _RE(
+                    _ReviewPreview(
                         link.get_text(strip=True),
                         self.BASE + path,
                         str(rating["aria-label"]) if rating else "",
                         text.get_text(" ", strip=True) if text else "",
-                        date.get_text(strip=True) if date else "",
                     )
                 )
         return recent, popular
@@ -1875,39 +2377,6 @@ class Letterboxd(Cog):
         if cookies:
             await context.add_cookies(cookies)
 
-    @staticmethod
-    def _make_embed(ctx, dn, av, url, stats, bio=""):
-        e = discord.Embed(color=ctx.bot.embedcolor, url=url, description=bio or None)
-        e.set_author(name=f"{dn}'s profile", url=url, icon_url=av or LBD_LOGO)
-        _add_stats(e, stats)
-        e.set_footer(text="Letterboxd", icon_url=LBD_LOGO)
-        return e
-
-    @staticmethod
-    def _make_reviews_embed(ctx, dn, av, url, stats, bio, recent, popular):
-        e = discord.Embed(color=ctx.bot.embedcolor, url=url, description=bio or None)
-        e.set_author(name=f"{dn}'s Reviews", url=url, icon_url=av or LBD_LOGO)
-        _add_stats(e, stats)
-        if recent:
-            lines = []
-            for r in recent:
-                s = f" {r.rating}" if r.rating else ""
-                line = f"[**{r.title}**]({r.film_url}){s}"
-                if r.text:
-                    line += f"\n> {r.text[:150]}{'...' if len(r.text)>150 else ''}"
-                lines.append(line)
-            e.add_field(name="Recent Reviews", value="\n".join(lines), inline=False)
-        if popular:
-            lines = []
-            for r in popular:
-                s = f" {r.rating}" if r.rating else ""
-                line = f"[**{r.title}**]({r.film_url}){s}"
-                if r.text:
-                    line += f"\n> {r.text[:150]}{'...' if len(r.text)>150 else ''}"
-                lines.append(line)
-            e.add_field(name="Popular Reviews", value="\n".join(lines), inline=False)
-        e.set_footer(text="Letterboxd", icon_url=LBD_LOGO)
-        return e
 
     @staticmethod
     def _decode_poster(data):
@@ -1987,7 +2456,6 @@ class Letterboxd(Cog):
             x += img.width
         b = BytesIO()
         c.save(b, format="PNG", compress_level=2)
-        b.seek(0)
         return b
 
 
@@ -2015,84 +2483,49 @@ class FilmsPageSource:
             return [discord.ui.TextDisplay("That diary entry is not available.")]
 
         entry = entries[offset]
-        safe_title = _movie_text(entry.title, 180)
-        film_url = _movie_safe_url(entry.film_url)
-        heading = f"## [{safe_title}]({film_url})" if film_url else f"## {safe_title}"
-        details: list[str] = []
-        if entry.rating:
-            details.append(f"**Rating:** { _movie_text(entry.rating, 40) }")
-        watched_timestamp = _films_date_timestamp(entry.watched_date)
-        if watched_timestamp is not None:
-            details.append(f"**Watched:** <t:{watched_timestamp}:D>")
-        if entry.omdb:
-            released = _movie_release_timestamp(entry.omdb.get("Released"))
-            if released is not None:
-                details.append(f"**Released:** <t:{released}:D>")
-        if entry.year and not any(
-            detail.startswith("**Released:**") for detail in details
-        ):
-            details.append(f"**Released:** {_movie_text(entry.year, 12)}")
-        if entry.rewatch:
-            details.append("**Rewatch:** Yes")
-        if not details:
-            details.append("No diary details were provided.")
-
-        body = heading + "\n" + "\n".join(details)
-        if entry.review_text:
-            body += "\n\n**Review**\n" + _movie_text(entry.review_text, 2_400)
-
-        poster = None
-        if entry.omdb:
-            poster = _movie_safe_url(entry.omdb.get("Poster"))
-        if poster is None:
-            poster = _movie_safe_url(entry.poster_url)
-        items: list[discord.ui.Item[Any]] = []
-        if poster:
-            items.append(
-                discord.ui.Section(
-                    discord.ui.TextDisplay(body[:3_900]),
-                    accessory=discord.ui.Thumbnail(poster),
-                )
-            )
-        else:
-            items.append(discord.ui.TextDisplay(body[:3_900]))
-        items.extend(
-            (
-                discord.ui.Separator(),
-                discord.ui.TextDisplay(
-                    f"-# Page {page_number + 1}/{self.get_max_pages()} · Letterboxd diary"
-                ),
-            )
+        return _viewing_card(
+            entry,
+            self.cache.username,
+            "diary",
+            page_number,
+            self.get_max_pages(),
+            _review_excerpt(entry.review_text, 200),
         )
-        return items
 
 
-class _RE:
-    __slots__ = ("title", "film_url", "rating", "text", "date")
+@dataclass(slots=True)
+class _ReviewPreview:
+    title: str
+    film_url: str
+    rating: str | None
+    text: str
 
-    def __init__(self, t, fu, r, tx, d):
-        self.title = t
-        self.film_url = fu
-        self.rating = r
-        self.text = tx
-        self.date = d
+    def summary(self) -> str:
+        title = result_label(self.title, 90)
+        if url := _movie_safe_url(self.film_url):
+            title = f"[{title}]({url})"
+        if self.rating:
+            title += f"  {_movie_text(self.rating, 25)}"
+        if excerpt := _review_excerpt(self.text):
+            title += f"\n> {excerpt}"
+        return title
 
 
-def _add_stats(embed, stats):
-    p = []
-    if "films" in stats:
-        p.append(f"**{stats['films']}** total")
-    if "this year" in stats:
-        p.append(f"**{stats['this year']}** this year")
-    if p:
-        embed.add_field(name="Films", value="\n".join(p), inline=True)
-    p = []
-    if "followers" in stats:
-        p.append(f"**{stats['followers']}** Followers")
-    if "following" in stats:
-        p.append(f"**{stats['following']}** Following")
-    if p:
-        embed.add_field(name="Network", value="\n".join(p), inline=True)
+def _profile_summary(stats: dict[str, str], bio: str) -> str:
+    lines = []
+    if bio:
+        lines.append(_movie_text(" ".join(bio.split()), 180))
+    for group in (("films", "this year"), ("followers", "following")):
+        values = []
+        for key in group:
+            if key not in stats:
+                continue
+            value = _movie_text(stats[key], 20)
+            label = key.removesuffix("s") if value == "1" else key
+            values.append(f"**{value}** {label}")
+        if values:
+            lines.append(" · ".join(values))
+    return "\n".join(lines)
 
 
 class ToggleView(discord.ui.View):
@@ -2118,13 +2551,30 @@ class ToggleView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.ctx.author.id:
             return True
-        await interaction.response.send_message("Run your own Letterboxd lookup to use these buttons.", ephemeral=True)
+        await interaction.response.send_message("Use `/films profile` to open your own.", ephemeral=True)
         return False
 
-    def _update_buttons(self, active):
-        self.favs_btn.disabled = not self._urls["favs"] or active == "favs"
-        self.recent_btn.disabled = not self._urls["recent"] or active == "recent"
-        self.reviews_btn.disabled = active == "reviews"
+    def _update_buttons(self, active: str | None) -> None:
+        for key, button in (
+            ("favs", self.favs_btn),
+            ("recent", self.recent_btn),
+            ("reviews", self.reviews_btn),
+        ):
+            button.disabled = active == key or (key in self._urls and not self._urls[key])
+            button.style = (
+                discord.ButtonStyle.primary if active == key else discord.ButtonStyle.secondary
+            )
+
+    def _embed(self, *, reviews: bool = False) -> discord.Embed:
+        name = " ".join(self.dn.split())[:100] or self.username
+        if name.casefold() != self.username.casefold():
+            name += f" (@{self.username})"
+        url = self.url + "reviews/" if reviews else self.url
+        embed = discord.Embed(color=self.ctx.bot.embedcolor, url=url)
+        embed.set_author(name=name, url=url, icon_url=self.av or LBD_LOGO)
+        if not reviews:
+            embed.description = _profile_summary(self.stats, self.bio) or None
+        return embed
 
     async def _grid(self, tab: str):
         row = self._rows.get(tab)
@@ -2133,13 +2583,7 @@ class ToggleView(discord.ui.View):
             if not row:
                 return None
             self._rows[tab] = row
-        embed = self.cog._make_embed(self.ctx, self.dn, self.av, self.url, self.stats, self.bio)
-        label = "Favorites" if tab == "favs" else "Recent"
-        if self.stats.get("cached"):
-            label += " · Cached profile"
-        elif "this year" not in self.stats and not self._urls["favs"]:
-            label += " · Full profile temporarily unavailable"
-        embed.set_footer(text=f"Letterboxd · {label}", icon_url=LBD_LOGO)
+        embed = self._embed()
         embed.set_image(url=f"attachment://{tab}.png")
         self._update_buttons(tab)
         # discord.File is single-use, even when revisiting an already rendered row.
@@ -2152,8 +2596,7 @@ class ToggleView(discord.ui.View):
                 self.message = await self.ctx.send(embed=embed, file=file, view=self)
                 return
         self._update_buttons(None)
-        embed = self.cog._make_embed(self.ctx, self.dn, self.av, self.url, self.stats, self.bio)
-        self.message = await self.ctx.send(embed=embed, view=self)
+        self.message = await self.ctx.send(embed=self._embed(), view=self)
 
     async def _show_grid(self, interaction, tab):
         await interaction.response.defer()
@@ -2168,25 +2611,27 @@ class ToggleView(discord.ui.View):
         if self._reviews_embed:
             return True
         try:
-            recent, popular = await self.cog._scrape_reviews_profile(
-                self.username, self.url
-            )
+            recent, popular = await self.cog._scrape_reviews_profile(self.username)
         except commands.BadArgument as error:
             await interaction.followup.send(str(error), ephemeral=True)
             return False
         if not recent and not popular:
             await interaction.followup.send("No reviews found.", ephemeral=True)
             return False
-        self._reviews_embed = Letterboxd._make_reviews_embed(
-            self.ctx,
-            self.dn or self.username,
-            self.av,
-            self.url,
-            self.stats,
-            self.bio,
-            recent,
-            popular,
-        )
+        embed = self._embed(reviews=True)
+        seen = set()
+        sections = []
+        for heading, items in (("Recent", recent), ("Popular", popular)):
+            summaries = []
+            for review in items:
+                if review.film_url and review.film_url in seen:
+                    continue
+                summaries.append(review.summary())
+                seen.add(review.film_url)
+            if summaries:
+                sections.append(f"**{heading}**\n" + "\n".join(summaries))
+        embed.description = "\n\n".join(sections)
+        self._reviews_embed = embed
         return True
 
     @discord.ui.button(label="Favorites", style=discord.ButtonStyle.blurple, row=0)

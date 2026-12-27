@@ -25,6 +25,8 @@ from utils.anilist import (
 )
 from utils.credentials import decrypt_credential
 from utils.formats import plural
+from utils.network import read_remote_image as _read_remote_image
+from utils.views import check_list_owner
 
 from .discovery import AnimeDiscovery
 
@@ -34,22 +36,8 @@ if TYPE_CHECKING:
 
 
 ANILIST_GRAPHQL_URL = "https://graphql.anilist.co"
-MAX_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
 MAX_IMAGE_DIMENSION = 8_192
-
-
-async def _read_remote_image(response: aiohttp.ClientResponse) -> bytes | None:
-    if response.content_length and response.content_length > MAX_REMOTE_IMAGE_BYTES:
-        return None
-    chunks: list[bytes] = []
-    total = 0
-    async for chunk in response.content.iter_chunked(64 * 1024):
-        total += len(chunk)
-        if total > MAX_REMOTE_IMAGE_BYTES:
-            return None
-        chunks.append(chunk)
-    return b"".join(chunks)
 
 
 ANILIST_MEDIA_RE = re.compile(
@@ -135,50 +123,7 @@ query ($name: String) {
   }
 }
 """
-ANILIST_MEDIA_QUERY = """
-query ($search: String!, $type: MediaType!) {
-  Page(perPage: 10) {
-    media(search: $search, type: $type, sort: SEARCH_MATCH) {
-      id
-      type
-      siteUrl
-      title { romaji english native userPreferred }
-      description
-      format
-      status
-      episodes
-      chapters
-      volumes
-      duration
-      nextAiringEpisode { airingAt episode }
-      season
-      seasonYear
-      averageScore
-      genres
-      isAdult
-      coverImage { extraLarge }
-      isFavourite
-      mediaListEntry { id status progress score }
-      relations {
-        edges {
-          relationType
-          node {
-            id
-            type
-            siteUrl
-            title { romaji english native userPreferred }
-            startDate { year month day }
-            nextAiringEpisode { airingAt episode }
-          }
-        }
-      }
-    }
-  }
-}
-"""
-ANILIST_MEDIA_BY_ID_QUERY = """
-query ($id: Int!) {
-  Media(id: $id) {
+_ANILIST_MEDIA_FIELDS = """
     id
     type
     siteUrl
@@ -212,10 +157,24 @@ query ($id: Int!) {
         }
       }
     }
-  }
-}
 """
-ANILIST_CURRENT_LIST_QUERY = """
+ANILIST_MEDIA_QUERY = f"""
+query ($search: String!, $type: MediaType!) {{
+  Page(perPage: 10) {{
+    media(search: $search, type: $type, sort: SEARCH_MATCH) {{
+      {_ANILIST_MEDIA_FIELDS}
+    }}
+  }}
+}}
+"""
+ANILIST_MEDIA_BY_ID_QUERY = f"""
+query ($id: Int!) {{
+  Media(id: $id) {{
+    {_ANILIST_MEDIA_FIELDS}
+  }}
+}}
+"""
+_ANILIST_CURRENT_LIST = """
 query ($userName: String!, $type: MediaType!, $statuses: [MediaListStatus!]!) {
   MediaListCollection(
     userName: $userName
@@ -240,59 +199,26 @@ query ($userName: String!, $type: MediaType!, $statuses: [MediaListStatus!]!) {
       }
     }
   }
-  Viewer { mediaListOptions { scoreFormat } }
-}
 """
-ANILIST_CURRENT_LIST_PUBLIC_QUERY = """
-query ($userName: String!, $type: MediaType!, $statuses: [MediaListStatus!]!) {
-  MediaListCollection(
-    userName: $userName
-    type: $type
-    status_in: $statuses
-  ) {
-    lists {
-      entries {
-        id
-        mediaId
-        status
-        progress
-        score
-        repeat
-        media {
-          id
-          siteUrl
-          title { userPreferred english romaji native }
-          episodes
-          chapters
-        }
-      }
-    }
-  }
-}
-"""
+ANILIST_CURRENT_LIST_QUERY = (
+    _ANILIST_CURRENT_LIST + "  Viewer { mediaListOptions { scoreFormat } }\n}\n"
+)
+ANILIST_CURRENT_LIST_PUBLIC_QUERY = _ANILIST_CURRENT_LIST + "}\n"
 ANILIST_USER_QUERY = """
 query ($name: String!) {
   User(name: $name) {
     id
     name
-    siteUrl
   }
 }
 """
 ANILIST_RECENT_ACTIVITY_QUERY = """
 query ($userId: Int!, $page: Int!, $perPage: Int!) {
   Page(page: $page, perPage: $perPage) {
-    pageInfo {
-      total
-      currentPage
-      lastPage
-      hasNextPage
-      perPage
-    }
+    pageInfo { lastPage }
     activities(userId: $userId, sort: ID_DESC) {
       ... on ListActivity {
         __typename
-        id
         createdAt
         siteUrl
         status
@@ -308,19 +234,14 @@ query ($userId: Int!, $page: Int!, $perPage: Int!) {
       }
       ... on TextActivity {
         __typename
-        id
         createdAt
-        siteUrl
         text(asHtml: false)
       }
       ... on MessageActivity {
         __typename
-        id
         createdAt
-        siteUrl
         message(asHtml: false)
         recipient { name }
-        messenger { name }
       }
     }
   }
@@ -360,7 +281,6 @@ query ($search: String!) {
       favourites
       media(perPage: 6, sort: POPULARITY_DESC) {
         nodes {
-          id
           type
           siteUrl
           title { userPreferred english romaji native }
@@ -407,13 +327,7 @@ mutation ($animeId: Int, $mangaId: Int) {
   }
 }
 """
-ANILIST_LIST_STATUSES = (
-    ("CURRENT", "Watching", "Currently watching this anime"),
-    ("PLANNING", "Planning", "Plan to watch/read this title"),
-    ("COMPLETED", "Completed", "Finished watching this anime"),
-    ("PAUSED", "On Hold", "Temporarily paused"),
-    ("DROPPED", "Dropped", "Stopped watching this anime"),
-)
+ANILIST_LIST_STATUSES = ("CURRENT", "PLANNING", "COMPLETED", "PAUSED", "DROPPED")
 ANILIST_SMILEY_SCORE_FORMATS = {"POINT_3", "SMILEY"}
 ANILIST_SCORE_LIMITS = {
     "POINT_100": 100,
@@ -920,11 +834,10 @@ def _media_status_label(status: str | None, media_kind: str) -> str:
 def _media_status_description(status: str, media_kind: str) -> str:
     activity = "watching" if media_kind == "anime" else "reading"
     infinitive = "watch" if media_kind == "anime" else "read"
-    past_activity = "watching" if media_kind == "anime" else "reading"
     return {
         "CURRENT": f"Currently {activity} this {media_kind}",
         "PLANNING": f"Plan to {infinitive} this {media_kind}",
-        "COMPLETED": f"Finished {past_activity} this {media_kind}",
+        "COMPLETED": f"Finished {activity} this {media_kind}",
         "PAUSED": "Temporarily paused",
         "DROPPED": f"Stopped {activity} this {media_kind}",
     }.get(status, "Update the AniList list status")
@@ -933,9 +846,8 @@ def _media_status_description(status: str, media_kind: str) -> str:
 def _media_progress_text(media: dict[str, Any], media_kind: str) -> str:
     entry = media.get("mediaListEntry")
     progress = int(entry.get("progress") or 0) if isinstance(entry, dict) else 0
-    field = "episodes" if media_kind == "anime" else "chapters"
     unit = "episodes" if media_kind == "anime" else "chapters"
-    total = media.get(field)
+    total = media.get(unit)
     if total:
         return f"**Progress:** {progress:,}/{int(total):,} {unit}"
     return f"**Progress:** {progress:,} {unit}"
@@ -990,6 +902,33 @@ def _graphql_error(payload: Any) -> str | None:
         if isinstance(error, dict) and isinstance(error.get("message"), str):
             return error["message"]
     return None
+
+
+def _check_anilist_read(
+    status: int,
+    payload: Any,
+    operation: str,
+    *,
+    reconnect: bool,
+    reject_partial: bool = False,
+) -> str:
+    """Check a command read and retain any escaped detail for empty results."""
+    if status == 429:
+        raise commands.BadArgument(
+            "AniList is currently rate limited. Please try again in a minute."
+        )
+    if status == 401 and reconnect:
+        raise commands.BadArgument(
+            "The AniList connection has expired. Please reconnect AniList "
+            "with `fish accounts`."
+        )
+    if status >= 500:
+        raise commands.BadArgument(ANILIST_TEMPORARY_OUTAGE_MESSAGE)
+    error = _graphql_error(payload)
+    detail = f" ({discord.utils.escape_markdown(error)})" if error else ""
+    if status != 200 or (reject_partial and error):
+        raise commands.BadArgument(f"AniList rejected {operation}{detail}.")
+    return detail
 
 
 def _media_statistics(profile: dict[str, Any], media_type: str) -> dict[str, Any]:
@@ -1169,6 +1108,17 @@ def _media_stats_text(media_type: str, statistics: dict[str, Any]) -> str:
     )
 
 
+def _lookup_header(
+    title: str, body: str, image_url: str | None
+) -> list[discord.ui.Item[Any]]:
+    heading = discord.ui.TextDisplay(title)
+    text = discord.ui.TextDisplay(body)
+    if image_url:
+        thumbnail = discord.ui.Thumbnail(str(image_url))
+        return [discord.ui.Section(heading, text, accessory=thumbnail)]
+    return [heading, text]
+
+
 class AniListProfileView(discord.ui.LayoutView):
     def __init__(
         self,
@@ -1198,29 +1148,12 @@ class AniListProfileView(discord.ui.LayoutView):
             favourites = [(name, url) for name, url, _, _ in character_entries]
         else:
             favourites = _favourite_entries(profile, self.media_type)
-        children: list[discord.ui.Item[Any]] = []
-
-        if avatar:
-            children.append(
-                discord.ui.Section(
-                    discord.ui.TextDisplay(
-                        f"## [{discord.utils.escape_markdown(name)}]({profile_url})\n"
-                        f"-# ID: {profile.get('id')}"
-                    ),
-                    discord.ui.TextDisplay(_clean_about(profile.get("about"))),
-                    accessory=discord.ui.Thumbnail(str(avatar)),
-                )
-            )
-        else:
-            children.extend(
-                [
-                    discord.ui.TextDisplay(
-                        f"## [{discord.utils.escape_markdown(name)}]({profile_url})\n"
-                        f"-# ID: {profile.get('id')}"
-                    ),
-                    discord.ui.TextDisplay(_clean_about(profile.get("about"))),
-                ]
-            )
+        children = _lookup_header(
+            f"## [{discord.utils.escape_markdown(name)}]({profile_url})\n"
+            f"-# ID: {profile.get('id')}",
+            _clean_about(profile.get("about")),
+            avatar,
+        )
 
         if self.media_type == "characters":
             children.extend(
@@ -1325,7 +1258,6 @@ class CharacterLookupView(discord.ui.LayoutView):
         if native_name and str(native_name) != name:
             title += f"\n-# {discord.utils.escape_markdown(str(native_name))}"
 
-        children: list[discord.ui.Item[Any]] = []
         description, character_metadata = _character_description_data(
             character.get("description")
         )
@@ -1334,22 +1266,7 @@ class CharacterLookupView(discord.ui.LayoutView):
         description_text = (
             description if self.description_expanded else description_preview
         )
-        description_display = discord.ui.TextDisplay(description_text)
-        if image_url:
-            children.append(
-                discord.ui.Section(
-                    discord.ui.TextDisplay(title),
-                    description_display,
-                    accessory=discord.ui.Thumbnail(str(image_url)),
-                )
-            )
-        else:
-            children.extend(
-                (
-                    discord.ui.TextDisplay(title),
-                    description_display,
-                )
-            )
+        children = _lookup_header(title, description_text, image_url)
 
         if description_truncated:
             more = discord.ui.Button(
@@ -1480,11 +1397,139 @@ def _spoiler_character_value(value: object) -> str:
     return f"||{_display_character_value(value)}||"
 
 
+async def _check_media_control(
+    view: MediaLookupView | MediaListView, interaction: discord.Interaction
+) -> bool:
+    if interaction.user.id != view.ctx.author.id:
+        message = "Run the command yourself to manage AniList progress."
+    else:
+        # A queued button from the old layout can run after navigation.
+        control = (interaction.data or {}).get("custom_id")
+        if (
+            not view.is_finished()
+            and control
+            and any(
+                getattr(item, "custom_id", None) == control
+                for item in view.walk_children()
+            )
+        ):
+            return True
+        message = "This selection has expired. Use the current controls."
+    await interaction.response.send_message(message, ephemeral=True)
+    return False
+
+
+async def _claim_media_dialog(
+    dialog: discord.ui.Modal | discord.ui.LayoutView, interaction: discord.Interaction
+) -> bool:
+    if dialog.is_finished():
+        await interaction.response.defer()
+        return False
+    dialog.stop()
+    return True
+
+
+class _MediaTarget:
+    """Keep the rendered entry and its AniList identity across interaction awaits."""
+
+    def __init__(self, view: MediaLookupView | MediaListView) -> None:
+        self.kind = view.media_kind
+        if isinstance(view, MediaListView):
+            self.item = view._selected_entry() or {}
+            raw_id = self.item.get("mediaId")
+            media = self.item.get("media")
+            if raw_id is None and isinstance(media, dict):
+                raw_id = media.get("id")
+        else:
+            self.item = view.media
+            raw_id = self.item.get("id")
+        self.media_id = None
+        if isinstance(raw_id, (int, str)) and not isinstance(raw_id, bool):
+            try:
+                self.media_id = int(raw_id)
+            except ValueError:
+                pass
+
+    async def valid(
+        self, view: MediaLookupView | MediaListView, interaction: discord.Interaction
+    ) -> bool:
+        current = _MediaTarget(view)
+        if self.media_id is None:
+            error = "AniList did not return a valid media entry."
+        elif (
+            view.is_finished()
+            or not view.access_token
+            or current.item is not self.item
+            or current.kind != self.kind
+            or current.media_id != self.media_id
+        ):
+            error = "This selection has expired. Open the title again to edit it."
+        else:
+            return True
+        await interaction.followup.send(error, ephemeral=True)
+        return False
+
+
+async def _save_media_entry(
+    view: MediaLookupView | MediaListView,
+    interaction: discord.Interaction,
+    variables: dict[str, Any],
+) -> dict[str, Any] | None:
+    try:
+        response_status, payload = await view.cog._anilist_request(
+            ANILIST_SAVE_RATING_MUTATION
+            if "score" in variables
+            else ANILIST_SAVE_MEDIA_MUTATION,
+            variables,
+            view.access_token,
+        )
+    except commands.BadArgument as error:
+        await interaction.followup.send(str(error), ephemeral=True)
+        return None
+    error_message = _graphql_error(payload)
+    if response_status != 200 or error_message:
+        detail = f" ({error_message})" if error_message else ""
+        await interaction.followup.send(
+            f"AniList could not update this title{detail}.", ephemeral=True
+        )
+        return None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    entry = data.get("SaveMediaListEntry") if isinstance(data, dict) else None
+    if not isinstance(entry, dict):
+        await interaction.followup.send(
+            "AniList did not return an updated list entry.", ephemeral=True
+        )
+        return None
+    return entry
+
+
+def _progress_buttons(
+    view: MediaLookupView | MediaListView, progress: int, total: int | None
+) -> tuple[discord.ui.Button, ...]:
+    minus = discord.ui.Button(
+        label="-", style=discord.ButtonStyle.secondary, disabled=progress <= 0
+    )
+    plus = discord.ui.Button(
+        label="+", style=discord.ButtonStyle.secondary,
+        disabled=bool(total and progress >= total),
+    )
+    set_progress = discord.ui.Button(
+        label="Set Progress", style=discord.ButtonStyle.primary
+    )
+    minus.callback = view._decrease_progress
+    plus.callback = view._increase_progress
+    set_progress.callback = view._open_progress_modal
+    return minus, plus, set_progress
+
+
 class MediaProgressModal(discord.ui.Modal, title="Set Progress"):
-    def __init__(self, view: "MediaLookupView") -> None:
+    def __init__(self, view: MediaLookupView | MediaListView) -> None:
         super().__init__()
         self.view = view
-        unit = "episode" if view.media_kind == "anime" else "chapter"
+        self.target = _MediaTarget(view)
+        self.total = view._progress_total()
+        self.save = view._save_progress if isinstance(view, MediaListView) else view._save_entry
+        unit = "episode" if self.target.kind == "anime" else "chapter"
         self.progress = discord.ui.TextInput(
             label=f"{unit.title()} progress",
             placeholder=f"Enter the {unit} number",
@@ -1503,19 +1548,22 @@ class MediaProgressModal(discord.ui.Modal, title="Set Progress"):
             value = int(str(self.progress.value).strip())
         except ValueError:
             await interaction.response.send_message(
-                "Enter a whole number for the episode progress.", ephemeral=True
+                "Enter a whole number for the progress."
+                if isinstance(self.view, MediaListView)
+                else "Enter a whole number for the episode progress.",
+                ephemeral=True,
             )
             return
-        total = self.view._progress_total()
-        unit = "episode" if self.view.media_kind == "anime" else "chapter"
+        total = self.total
+        unit = "episode" if self.target.kind == "anime" else "chapter"
         if value < 0 or (total and value > total):
             maximum = f" and no more than {total}" if total else ""
             await interaction.response.send_message(
                 f"{unit.title()} progress must be 0{maximum}.", ephemeral=True
             )
             return
-        await interaction.response.defer()
-        await self.view._save_entry(interaction, progress=value)
+        if await _claim_media_dialog(self, interaction):
+            await self.save(interaction, self.target, progress=value)
 
 
 class MediaRatingModal(discord.ui.Modal, title="Set Rating"):
@@ -1526,6 +1574,7 @@ class MediaRatingModal(discord.ui.Modal, title="Set Rating"):
     ) -> None:
         super().__init__()
         self.view = view
+        self.target = _MediaTarget(view)
         self.source_message = source_message
         maximum = _media_rating_limit_text(view.media)
         score_range = (
@@ -1561,16 +1610,18 @@ class MediaRatingModal(discord.ui.Modal, title="Set Rating"):
                 ephemeral=True,
             )
             return
-        score = _normalise_media_rating(self.view.media, value)
-        await interaction.response.defer()
+        score = _normalise_media_rating(self.target.item, value)
+        if not await _claim_media_dialog(self, interaction):
+            return
         saved = await self.view._save_entry(
             interaction,
+            self.target,
             score=score,
             source_message=self.source_message,
             update_original=False,
         )
         if saved:
-            rating = _media_user_rating(self.view.media)
+            rating = _media_user_rating(self.target.item)
             await interaction.followup.send(
                 view=MediaRatingNoticeView(
                     self.view,
@@ -1588,11 +1639,12 @@ class MediaRatingChoiceView(discord.ui.LayoutView):
     ) -> None:
         super().__init__(timeout=120)
         self.media_view = view
+        self.target = _MediaTarget(view)
         self.source_message = source_message
         self._render()
 
     def _render(self) -> None:
-        title = _anime_title(self.media_view.media)
+        title = _anime_title(self.target.item)
         children: list[discord.ui.Item[Any]] = [
             discord.ui.TextDisplay(
                 f"### Set rating for {discord.utils.escape_markdown(title)}\n"
@@ -1625,15 +1677,17 @@ class MediaRatingChoiceView(discord.ui.LayoutView):
         return False
 
     async def _set_score(self, interaction: discord.Interaction, score: float) -> None:
-        await interaction.response.defer()
+        if not await _claim_media_dialog(self, interaction):
+            return
         saved = await self.media_view._save_entry(
             interaction,
+            self.target,
             score=score,
             source_message=self.source_message,
             update_original=False,
         )
         if saved:
-            rating = _media_user_rating(self.media_view.media)
+            rating = _media_user_rating(self.target.item)
             await interaction.edit_original_response(
                 view=MediaRatingNoticeView(
                     self.media_view,
@@ -1665,44 +1719,6 @@ class MediaRatingNoticeView(discord.ui.LayoutView):
         )
 
 
-class MediaListProgressModal(discord.ui.Modal, title="Set Progress"):
-    def __init__(self, view: "MediaListView") -> None:
-        super().__init__()
-        self.view = view
-        unit = "episode" if view.media_kind == "anime" else "chapter"
-        self.progress = discord.ui.TextInput(
-            label=f"{unit.title()} progress",
-            placeholder=f"Enter the {unit} number",
-            required=True,
-            max_length=6,
-        )
-        self.add_item(self.progress)
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        if interaction.user.id != self.view.ctx.author.id:
-            await interaction.response.send_message(
-                "This progress dialog is not for you.", ephemeral=True
-            )
-            return
-        try:
-            value = int(str(self.progress.value).strip())
-        except ValueError:
-            await interaction.response.send_message(
-                "Enter a whole number for the progress.", ephemeral=True
-            )
-            return
-        total = self.view._progress_total()
-        unit = "episode" if self.view.media_kind == "anime" else "chapter"
-        if value < 0 or (total and value > total):
-            maximum = f" and no more than {total}" if total else ""
-            await interaction.response.send_message(
-                f"{unit.title()} progress must be 0{maximum}.", ephemeral=True
-            )
-            return
-        await interaction.response.defer()
-        await self.view._save_progress(interaction, value)
-
-
 class MediaListView(discord.ui.LayoutView):
     """Components V2 view for a user's currently active AniList entries."""
 
@@ -1729,6 +1745,7 @@ class MediaListView(discord.ui.LayoutView):
         self.page = 0
         self.selected_index = 0 if entries else None
         self.media_select: discord.ui.Select[Any] | None = None
+        self._navigation_lock = asyncio.Lock()
         self._render()
 
     @property
@@ -1881,26 +1898,10 @@ class MediaListView(discord.ui.LayoutView):
                     discord.ui.ActionRow(media_select),
                 ]
             )
-            if self.access_token:
-                progress = self._progress_for(selected)
-                total = self._progress_total_for(selected)
-                minus = discord.ui.Button(
-                    label="-",
-                    style=discord.ButtonStyle.secondary,
-                    disabled=progress <= 0,
-                )
-                plus = discord.ui.Button(
-                    label="+",
-                    style=discord.ButtonStyle.secondary,
-                    disabled=bool(total and progress >= total),
-                )
-                set_progress = discord.ui.Button(
-                    label="Set Progress", style=discord.ButtonStyle.primary
-                )
-                minus.callback = self._decrease_progress
-                plus.callback = self._increase_progress
-                set_progress.callback = self._open_progress_modal
-                children.append(discord.ui.ActionRow(minus, plus, set_progress))
+            buttons = _progress_buttons(
+                self, self._progress_for(selected), self._progress_total_for(selected)
+            )
+            children.append(discord.ui.ActionRow(*buttons))
 
         children.extend(
             [
@@ -1929,12 +1930,7 @@ class MediaListView(discord.ui.LayoutView):
         )
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.ctx.author.id:
-            return True
-        await interaction.response.send_message(
-            "Run the command yourself to manage AniList progress.", ephemeral=True
-        )
-        return False
+        return await _check_media_control(self, interaction)
 
     async def _select_entry(self, interaction: discord.Interaction) -> None:
         if self.media_select is None or not self.media_select.values:
@@ -1942,122 +1938,84 @@ class MediaListView(discord.ui.LayoutView):
                 "Select a title first.", ephemeral=True
             )
             return
-        self.selected_index = int(self.media_select.values[0])
-        self._render()
-        await interaction.response.edit_message(
-            view=self,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        selected = int(self.media_select.values[0])
+        await self._set_selection(interaction, self.page, selected)
 
     async def _previous_page(self, interaction: discord.Interaction) -> None:
-        self.page = (self.page - 1) % self.page_count
-        start = self.page * self.PAGE_SIZE
-        if self.selected_index is None or not (
-            start <= self.selected_index < start + self.PAGE_SIZE
-        ):
-            self.selected_index = start
-        self._render()
-        await interaction.response.edit_message(
-            view=self,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        page = (self.page - 1) % self.page_count
+        await self._set_selection(interaction, page, page * self.PAGE_SIZE)
 
     async def _next_page(self, interaction: discord.Interaction) -> None:
-        self.page = (self.page + 1) % self.page_count
-        start = self.page * self.PAGE_SIZE
-        if self.selected_index is None or not (
-            start <= self.selected_index < start + self.PAGE_SIZE
-        ):
-            self.selected_index = start
-        self._render()
-        await interaction.response.edit_message(
-            view=self,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        page = (self.page + 1) % self.page_count
+        await self._set_selection(interaction, page, page * self.PAGE_SIZE)
+
+    async def _set_selection(
+        self, interaction: discord.Interaction, page: int, selected: int
+    ) -> None:
+        original_page = self.page
+        await interaction.response.defer()
+        async with self._navigation_lock:
+            start = page * self.PAGE_SIZE
+            if (
+                self.is_finished()
+                or self.page != original_page
+                or not start
+                <= selected
+                < min(start + self.PAGE_SIZE, len(self.entries))
+            ):
+                await interaction.followup.send(
+                    "This page has changed. Select a title again.", ephemeral=True
+                )
+                return
+            self.page = page
+            self.selected_index = selected
+            self._render()
+            await interaction.edit_original_response(
+                view=self, allowed_mentions=discord.AllowedMentions.none()
+            )
 
     async def _decrease_progress(self, interaction: discord.Interaction) -> None:
-        await self._change_progress(interaction, -1)
+        await self._save_progress(interaction, _MediaTarget(self), amount=-1)
 
     async def _increase_progress(self, interaction: discord.Interaction) -> None:
-        await self._change_progress(interaction, 1)
-
-    async def _change_progress(
-        self, interaction: discord.Interaction, amount: int
-    ) -> None:
-        entry = self._selected_entry()
-        if entry is None:
-            await interaction.response.send_message(
-                "Select a title first.", ephemeral=True
-            )
-            return
-        current = self._progress_for(entry)
-        total = self._progress_total_for(entry)
-        new_progress = max(0, current + amount)
-        if total:
-            new_progress = min(new_progress, total)
-        if new_progress == current:
-            await interaction.response.send_message(
-                "Progress is already at that limit.", ephemeral=True
-            )
-            return
-        await interaction.response.defer()
-        await self._save_progress(interaction, new_progress)
+        await self._save_progress(interaction, _MediaTarget(self), amount=1)
 
     async def _open_progress_modal(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(MediaListProgressModal(self))
+        await interaction.response.send_modal(MediaProgressModal(self))
 
     async def _save_progress(
-        self, interaction: discord.Interaction, progress: int
+        self,
+        interaction: discord.Interaction,
+        target: _MediaTarget,
+        *,
+        progress: int | None = None,
+        amount: int | None = None,
     ) -> None:
-        entry = self._selected_entry()
-        if entry is None:
-            await interaction.followup.send("Select a title first.", ephemeral=True)
-            return
-        raw_media_id: object = entry.get("mediaId")
-        if raw_media_id is None:
-            media = entry.get("media")
-            raw_media_id = media.get("id") if isinstance(media, dict) else None
-        if isinstance(raw_media_id, bool) or not isinstance(raw_media_id, (int, str)):
-            await interaction.followup.send(
-                "AniList did not return a valid media entry.", ephemeral=True
+        await interaction.response.defer()
+        async with self._navigation_lock:
+            if not await target.valid(self, interaction):
+                return
+            if amount is not None:
+                current = self._progress_for(target.item)
+                total = self._progress_total_for(target.item)
+                progress = max(0, current + amount)
+                if total:
+                    progress = min(progress, total)
+                if progress == current:
+                    await interaction.followup.send(
+                        "Progress is already at that limit.", ephemeral=True
+                    )
+                    return
+            updated = await _save_media_entry(
+                self, interaction, {"mediaId": target.media_id, "progress": progress}
             )
-            return
-        try:
-            media_id = int(raw_media_id)
-        except (TypeError, ValueError):
-            await interaction.followup.send(
-                "AniList did not return a valid media entry.", ephemeral=True
+            if updated is None or not await target.valid(self, interaction):
+                return
+            target.item.update(updated)
+            self._render()
+            await interaction.edit_original_response(
+                view=self, allowed_mentions=discord.AllowedMentions.none()
             )
-            return
-        try:
-            response_status, payload = await self.cog._anilist_request(
-                ANILIST_SAVE_MEDIA_MUTATION,
-                {"mediaId": media_id, "progress": progress},
-                self.access_token,
-            )
-        except commands.BadArgument as error:
-            await interaction.followup.send(str(error), ephemeral=True)
-            return
-        error_message = _graphql_error(payload)
-        if response_status != 200 or error_message:
-            detail = f" ({error_message})" if error_message else ""
-            await interaction.followup.send(
-                f"AniList could not update this title{detail}.", ephemeral=True
-            )
-            return
-        data = payload.get("data") if isinstance(payload, dict) else None
-        updated = data.get("SaveMediaListEntry") if isinstance(data, dict) else None
-        if not isinstance(updated, dict):
-            await interaction.followup.send(
-                "AniList did not return an updated list entry.", ephemeral=True
-            )
-            return
-        entry.update(updated)
-        self._render()
-        await interaction.edit_original_response(
-            view=self,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
 
 
 class MediaLookupView(discord.ui.LayoutView):
@@ -2144,23 +2102,7 @@ class MediaLookupView(discord.ui.LayoutView):
                 for genre in self.media["genres"][:8]
             )
             details.append(f"**Genres:** {genres}")
-        children: list[discord.ui.Item[Any]] = []
-        profile_text = title_text
-        if cover:
-            children.append(
-                discord.ui.Section(
-                    discord.ui.TextDisplay(profile_text),
-                    discord.ui.TextDisplay(description_text),
-                    accessory=discord.ui.Thumbnail(str(cover)),
-                )
-            )
-        else:
-            children.extend(
-                [
-                    discord.ui.TextDisplay(profile_text),
-                    discord.ui.TextDisplay(description_text),
-                ]
-            )
+        children = _lookup_header(title_text, description_text, cover)
         if description_truncated:
             more = discord.ui.Button(
                 label="^" if self.description_expanded else "...",
@@ -2196,7 +2138,7 @@ class MediaLookupView(discord.ui.LayoutView):
                         value=value,
                         default=status == value,
                     )
-                    for value, _, _ in ANILIST_LIST_STATUSES
+                    for value in ANILIST_LIST_STATUSES
                 ]
                 status_select = discord.ui.Select(
                     placeholder="Update list status",
@@ -2208,22 +2150,7 @@ class MediaLookupView(discord.ui.LayoutView):
                 status_select.callback = self._status_selected
                 children.append(discord.ui.ActionRow(status_select))
 
-                progress = self._progress()
-                total = self._progress_total()
-                minus = discord.ui.Button(
-                    label="-",
-                    style=discord.ButtonStyle.secondary,
-                    disabled=progress <= 0,
-                )
-                plus = discord.ui.Button(
-                    label="+",
-                    style=discord.ButtonStyle.secondary,
-                    disabled=bool(total and progress >= total),
-                )
-                jump = discord.ui.Button(
-                    label="Set Progress",
-                    style=discord.ButtonStyle.primary,
-                )
+                buttons = _progress_buttons(self, self._progress(), self._progress_total())
                 favourite = discord.ui.Button(
                     emoji=(
                         "\u2764\ufe0f"
@@ -2237,13 +2164,10 @@ class MediaLookupView(discord.ui.LayoutView):
                     label=rating or "Rate",
                     style=discord.ButtonStyle.secondary,
                 )
-                minus.callback = self._decrease_progress
-                plus.callback = self._increase_progress
-                jump.callback = self._open_progress_modal
                 favourite.callback = self._toggle_favourite
                 rating_button.callback = self._open_rating
                 children.append(
-                    discord.ui.ActionRow(minus, plus, jump, favourite, rating_button)
+                    discord.ui.ActionRow(*buttons, favourite, rating_button)
                 )
         else:
             children.append(
@@ -2276,8 +2200,6 @@ class MediaLookupView(discord.ui.LayoutView):
             )
             previous_button.callback = self._show_previous_media
             navigation.append(previous_button)
-
-        if previous is not None or sequel is not None:
             next_button = discord.ui.Button(
                 label=">",
                 style=discord.ButtonStyle.secondary,
@@ -2317,34 +2239,36 @@ class MediaLookupView(discord.ui.LayoutView):
         interaction: discord.Interaction,
         relation: dict[str, Any] | None,
         *,
-        deferred: bool = False,
+        wrap: str | None = None,
     ) -> None:
-        if relation is None:
-            message = "That related AniList title is not available."
-            if deferred:
-                await interaction.followup.send(message, ephemeral=True)
-            else:
-                await interaction.response.send_message(message, ephemeral=True)
-            return
-        try:
-            media_id = int(relation["id"])
-        except (KeyError, TypeError, ValueError):
-            message = "AniList did not return a valid related title."
-            if deferred:
-                await interaction.followup.send(message, ephemeral=True)
-            else:
-                await interaction.response.send_message(message, ephemeral=True)
-            return
-
-        if not deferred:
-            await interaction.response.defer()
-        try:
-            current_id = int(self.media["id"])
-        except (KeyError, TypeError, ValueError):
-            current_id = None
-        if current_id == media_id:
-            return
+        original = self.media
+        await interaction.response.defer()
         async with self._navigation_lock:
+            if self.is_finished() or self.media is not original:
+                await interaction.followup.send(
+                    "This selection has expired. Select a title again.", ephemeral=True
+                )
+                return
+            try:
+                if relation is None and wrap:
+                    media_id = await self._chain_edge_id(wrap)
+                else:
+                    media_id = int(relation["id"]) if relation is not None else None
+            except (KeyError, TypeError, ValueError):
+                await interaction.followup.send(
+                    "AniList did not return a valid related title.", ephemeral=True
+                )
+                return
+            except commands.BadArgument as error:
+                await interaction.followup.send(str(error), ephemeral=True)
+                return
+            if media_id is None:
+                await interaction.followup.send(
+                    "That related AniList title is not available.", ephemeral=True
+                )
+                return
+            if str(original.get("id")) == str(media_id):
+                return
             try:
                 response_status, payload = await self.cog._anilist_request(
                     ANILIST_MEDIA_BY_ID_QUERY,
@@ -2364,7 +2288,9 @@ class MediaLookupView(discord.ui.LayoutView):
                     ephemeral=True,
                 )
                 return
-            score_format = self.media.get("_viewerScoreFormat")
+            if self.is_finished() or self.media is not original:
+                return
+            score_format = original.get("_viewerScoreFormat")
             if score_format:
                 media["_viewerScoreFormat"] = score_format
             media_type = str(media.get("type") or "").casefold()
@@ -2430,47 +2356,19 @@ class MediaLookupView(discord.ui.LayoutView):
             "AniList returned an excessively long relation chain."
         )
 
-    async def _show_previous_media(self, interaction: discord.Interaction) -> None:
+    async def _show_season(
+        self, interaction: discord.Interaction, direct: str, wrap: str
+    ) -> None:
         relation = _media_relation_target(
-            self.media,
-            relation_types={"PREQUEL"},
-            media_type=self.media_kind.upper(),
+            self.media, relation_types={direct}, media_type=self.media_kind.upper()
         )
-        if relation is not None:
-            await self._show_related_media(interaction, relation)
-            return
-        await interaction.response.defer()
-        try:
-            media_id = await self._chain_edge_id("SEQUEL")
-        except commands.BadArgument as error:
-            await interaction.followup.send(str(error), ephemeral=True)
-            return
-        await self._show_related_media(
-            interaction,
-            {"id": media_id} if media_id is not None else None,
-            deferred=True,
-        )
+        await self._show_related_media(interaction, relation, wrap=wrap)
+
+    async def _show_previous_media(self, interaction: discord.Interaction) -> None:
+        await self._show_season(interaction, "PREQUEL", "SEQUEL")
 
     async def _show_next_media(self, interaction: discord.Interaction) -> None:
-        relation = _media_relation_target(
-            self.media,
-            relation_types={"SEQUEL"},
-            media_type=self.media_kind.upper(),
-        )
-        if relation is not None:
-            await self._show_related_media(interaction, relation)
-            return
-        await interaction.response.defer()
-        try:
-            media_id = await self._chain_edge_id("PREQUEL")
-        except commands.BadArgument as error:
-            await interaction.followup.send(str(error), ephemeral=True)
-            return
-        await self._show_related_media(
-            interaction,
-            {"id": media_id} if media_id is not None else None,
-            deferred=True,
-        )
+        await self._show_season(interaction, "SEQUEL", "PREQUEL")
 
     async def _show_opposite_media(self, interaction: discord.Interaction) -> None:
         opposite_kind = "manga" if self.media_kind == "anime" else "anime"
@@ -2482,51 +2380,41 @@ class MediaLookupView(discord.ui.LayoutView):
         await self._show_related_media(interaction, relation)
 
     async def _expand_description(self, interaction: discord.Interaction) -> None:
-        self.description_expanded = not self.description_expanded
-        self._render()
-        await interaction.response.edit_message(view=self)
+        await self._toggle_panel(interaction, editor=False)
 
     async def _toggle_editor(self, interaction: discord.Interaction) -> None:
-        self.editor_open = not self.editor_open
-        self._render()
-        await interaction.response.edit_message(
-            view=self,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._toggle_panel(interaction, editor=True)
+
+    async def _toggle_panel(
+        self, interaction: discord.Interaction, *, editor: bool
+    ) -> None:
+        original = self.media
+        await interaction.response.defer()
+        async with self._navigation_lock:
+            if self.is_finished() or self.media is not original:
+                return
+            if editor:
+                self.editor_open = not self.editor_open
+            else:
+                self.description_expanded = not self.description_expanded
+            self._render()
+            await interaction.edit_original_response(
+                view=self, allowed_mentions=discord.AllowedMentions.none()
+            )
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.ctx.author.id:
-            return True
-        await interaction.response.send_message(
-            "Run the command yourself to manage AniList progress.", ephemeral=True
-        )
-        return False
+        return await _check_media_control(self, interaction)
 
     async def _status_selected(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        await self._save_entry(interaction, status=self.status_select.values[0])
+        await self._save_entry(
+            interaction, _MediaTarget(self), status=self.status_select.values[0]
+        )
 
     async def _decrease_progress(self, interaction: discord.Interaction) -> None:
-        await self._change_progress(interaction, -1)
+        await self._save_entry(interaction, _MediaTarget(self), amount=-1)
 
     async def _increase_progress(self, interaction: discord.Interaction) -> None:
-        await self._change_progress(interaction, 1)
-
-    async def _change_progress(
-        self, interaction: discord.Interaction, amount: int
-    ) -> None:
-        progress = self._progress()
-        total = self._progress_total()
-        new_progress = max(0, progress + amount)
-        if total:
-            new_progress = min(new_progress, total)
-        if new_progress == progress:
-            await interaction.response.send_message(
-                "Progress is already at that limit.", ephemeral=True
-            )
-            return
-        await interaction.response.defer()
-        await self._save_entry(interaction, progress=new_progress)
+        await self._save_entry(interaction, _MediaTarget(self), amount=1)
 
     async def _open_progress_modal(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(MediaProgressModal(self))
@@ -2542,101 +2430,93 @@ class MediaLookupView(discord.ui.LayoutView):
         await interaction.response.send_modal(MediaRatingModal(self, source_message))
 
     async def _toggle_favourite(self, interaction: discord.Interaction) -> None:
+        target = _MediaTarget(self)
         await interaction.response.defer()
-        try:
-            media_id = int(self.media["id"])
-        except (KeyError, TypeError, ValueError):
-            await interaction.followup.send(
-                "AniList did not return a valid media entry.", ephemeral=True
+        async with self._navigation_lock:
+            if not await target.valid(self, interaction):
+                return
+            variables = (
+                {"animeId": target.media_id}
+                if target.kind == "anime"
+                else {"mangaId": target.media_id}
             )
-            return
-        variables = (
-            {"animeId": media_id}
-            if self.media_kind == "anime"
-            else {"mangaId": media_id}
-        )
-        try:
-            response_status, payload = await self.cog._anilist_request(
-                ANILIST_TOGGLE_FAVOURITE_MUTATION,
-                variables,
-                self.access_token,
-            )
-        except commands.BadArgument as error:
-            await interaction.followup.send(str(error), ephemeral=True)
-            return
-        error_message = _graphql_error(payload)
-        data = payload.get("data") if isinstance(payload, dict) else None
-        if (
-            response_status != 200
-            or error_message
-            or not isinstance(data, dict)
-            or not isinstance(data.get("ToggleFavourite"), dict)
-        ):
-            detail = f" ({error_message})" if error_message else ""
-            await interaction.followup.send(
-                f"AniList could not update this favourite{detail}.", ephemeral=True
-            )
-            return
-        self.media["isFavourite"] = not bool(self.media.get("isFavourite"))
-        self._render()
-        await interaction.edit_original_response(view=self)
+            try:
+                response_status, payload = await self.cog._anilist_request(
+                    ANILIST_TOGGLE_FAVOURITE_MUTATION,
+                    variables,
+                    self.access_token,
+                )
+            except commands.BadArgument as error:
+                await interaction.followup.send(str(error), ephemeral=True)
+                return
+            error_message = _graphql_error(payload)
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if (
+                response_status != 200
+                or error_message
+                or not isinstance(data, dict)
+                or not isinstance(data.get("ToggleFavourite"), dict)
+            ):
+                detail = f" ({error_message})" if error_message else ""
+                await interaction.followup.send(
+                    f"AniList could not update this favourite{detail}.", ephemeral=True
+                )
+                return
+            if not await target.valid(self, interaction):
+                return
+            target.item["isFavourite"] = not bool(target.item.get("isFavourite"))
+            self._render()
+            await interaction.edit_original_response(view=self)
 
     async def _save_entry(
         self,
         interaction: discord.Interaction,
+        target: _MediaTarget,
         *,
         status: str | None = None,
         progress: int | None = None,
+        amount: int | None = None,
         score: float | None = None,
         source_message: discord.Message | None = None,
         update_original: bool = True,
     ) -> bool:
-        variables: dict[str, Any] = {"mediaId": int(self.media["id"])}
-        if status is not None:
-            variables["status"] = status
-        if progress is not None:
-            variables["progress"] = progress
-        if score is not None:
-            variables["score"] = score
-        try:
-            response_status, payload = await self.cog._anilist_request(
-                (
-                    ANILIST_SAVE_RATING_MUTATION
-                    if score is not None
-                    else ANILIST_SAVE_MEDIA_MUTATION
-                ),
-                variables,
-                self.access_token,
-            )
-        except commands.BadArgument as error:
-            await interaction.followup.send(str(error), ephemeral=True)
-            return False
-        error_message = _graphql_error(payload)
-        if response_status != 200 or error_message:
-            detail = f" ({error_message})" if error_message else ""
-            await interaction.followup.send(
-                f"AniList could not update this anime{detail}.", ephemeral=True
-            )
-            return False
-        data = payload.get("data") if isinstance(payload, dict) else None
-        entry = data.get("SaveMediaListEntry") if isinstance(data, dict) else None
-        if not isinstance(entry, dict):
-            await interaction.followup.send(
-                "AniList did not return an updated list entry.", ephemeral=True
-            )
-            return False
-        self.media["mediaListEntry"] = entry
-        self._render()
-        if source_message is not None:
-            try:
-                await source_message.edit(view=self)
-            except discord.HTTPException:
-                self.cog.bot.logger.debug(
-                    "Could not refresh AniList media message after saving entry"
-                )
-        if update_original:
-            await interaction.edit_original_response(view=self)
-        return True
+        await interaction.response.defer()
+        async with self._navigation_lock:
+            if not await target.valid(self, interaction):
+                return False
+            if amount is not None:
+                current = self._progress()
+                total = self._progress_total()
+                progress = max(0, current + amount)
+                if total:
+                    progress = min(progress, total)
+                if progress == current:
+                    await interaction.followup.send(
+                        "Progress is already at that limit.", ephemeral=True
+                    )
+                    return False
+            variables: dict[str, Any] = {"mediaId": target.media_id}
+            if status is not None:
+                variables["status"] = status
+            if progress is not None:
+                variables["progress"] = progress
+            if score is not None:
+                variables["score"] = score
+            entry = await _save_media_entry(self, interaction, variables)
+            if entry is None or not await target.valid(self, interaction):
+                return False
+            target.item["mediaListEntry"] = entry
+            self._render()
+            if source_message is not None:
+                try:
+                    await source_message.edit(view=self)
+                except discord.HTTPException:
+                    self.cog.bot.logger.debug(
+                        "Could not refresh AniList media message after saving entry"
+                    )
+            if update_original:
+                await interaction.edit_original_response(view=self)
+            return True
 
 
 class AniListSettingsView(discord.ui.LayoutView):
@@ -2710,34 +2590,20 @@ class AniListSettingsView(discord.ui.LayoutView):
         return False
 
 
-def _profile_view(
-    ctx: Context,
-    profile: dict[str, Any],
-    media_type: str = "anime",
-    image_files: dict[str, str] | None = None,
-) -> discord.ui.LayoutView:
-    available_media = {
-        media
-        for media in ("anime", "manga")
-        if int(_media_statistics(profile, media).get("count") or 0) > 0
-    }
-    if _favourite_character_entries(profile):
-        available_media.add("characters")
-    if media_type not in available_media and available_media:
-        media_type = next(
-            (
-                media
-                for media in ("anime", "manga", "characters")
-                if media in available_media
-            ),
-            "anime",
-        )
-    return AniListProfileView(
-        ctx,
-        profile,
-        media_type,
-        available_media,
-        image_files or {},
+async def _anilist_default_media(ctx: Context) -> str:
+    preference = await ctx.bot.pool.fetchval(
+        "SELECT anilist_default_media FROM user_settings WHERE user_id = $1",
+        ctx.author.id,
+    )
+    return preference if preference in {"anime", "manga", "characters"} else "anime"
+
+
+async def send_anilist_settings(ctx: Context, *, ephemeral: bool) -> None:
+    default_media = await _anilist_default_media(ctx)
+    await ctx.send(
+        view=AniListSettingsView(ctx, default_media),
+        ephemeral=ephemeral,
+        allowed_mentions=discord.AllowedMentions.none(),
     )
 
 
@@ -2821,15 +2687,9 @@ def _recent_progress_text(
 def _recent_activity_rating(activity: dict[str, Any]) -> str | None:
     """Extract an optional rating without adding a placeholder when absent."""
 
-    candidates: list[object] = [activity.get("rating"), activity.get("score")]
-    media = _recent_activity_media(activity)
-    media_entry = media.get("mediaListEntry")
-    if isinstance(media_entry, dict):
-        candidates.extend((media_entry.get("rating"), media_entry.get("score")))
-    media_entry = activity.get("mediaListEntry")
-    if isinstance(media_entry, dict):
-        candidates.extend((media_entry.get("rating"), media_entry.get("score")))
-    for value in candidates:
+    media_entry = _recent_activity_media(activity).get("mediaListEntry")
+    nested_score = media_entry.get("score") if isinstance(media_entry, dict) else None
+    for value in (activity.get("rating"), nested_score):
         if value is None or (isinstance(value, str) and not value.strip()):
             continue
         if isinstance(value, bool):
@@ -2838,11 +2698,8 @@ def _recent_activity_rating(activity: dict[str, Any]) -> str | None:
             if value <= 0:
                 continue
             score_format = None
-            media = _recent_activity_media(activity)
-            media_entry = media.get("mediaListEntry")
             if isinstance(media_entry, dict):
                 score_format = media_entry.get("scoreFormat")
-            score_format = score_format or activity.get("scoreFormat")
             score_format = score_format or activity.get("_scoreFormat")
             if score_format in ANILIST_SMILEY_SCORE_FORMATS:
                 index = max(
@@ -2856,8 +2713,6 @@ def _recent_activity_rating(activity: dict[str, Any]) -> str | None:
                 return f"{value:g}/10"
             if score_format == "POINT_5":
                 return f"{value:g}/5"
-            if score_format == "POINT_3":
-                return f"{value:g}/3"
             return f"{value:g}"
         text = _recent_activity_text(value, limit=80)
         if text:
@@ -3083,14 +2938,7 @@ class AniListRecentView(discord.ui.LayoutView):
         )
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.ctx.author.id:
-            return True
-        await interaction.response.send_message(
-            "Only the person who opened this list can use its controls.",
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        return False
+        return await check_list_owner(interaction, self.ctx.author.id)
 
     async def on_timeout(self) -> None:
         for button in self._buttons:
@@ -3187,34 +3035,16 @@ class Anime(AnimeDiscovery):
         media: dict[str, Any] | None = None
         fallback_media: dict[str, Any] | None = None
         wanted_title = normalize_anilist_title(search)
-        error_message: str | None = None
+        detail = ""
         for candidate in anilist_search_variants(search):
             response_status, payload = await self._anilist_request(
                 ANILIST_MEDIA_QUERY,
                 {"search": candidate, "type": media_type},
                 access_token,
             )
-            error_message = _graphql_error(payload)
-            if response_status == 429:
-                raise commands.BadArgument(
-                    "AniList is currently rate limited. Please try again in a minute."
-                )
-            if response_status == 401:
-                raise commands.BadArgument(
-                    "The AniList connection has expired. Please reconnect AniList "
-                    "with `fish accounts`."
-                )
-            if response_status >= 500:
-                raise commands.BadArgument(ANILIST_TEMPORARY_OUTAGE_MESSAGE)
-            if response_status != 200:
-                detail = (
-                    f" ({discord.utils.escape_markdown(error_message)})"
-                    if error_message
-                    else ""
-                )
-                raise commands.BadArgument(
-                    f"AniList rejected the {media_type.lower()} search{detail}."
-                )
+            detail = _check_anilist_read(
+                response_status, payload, f"the {media_type.lower()} search", reconnect=True
+            )
             data = payload.get("data") if isinstance(payload, dict) else None
             page = data.get("Page") if isinstance(data, dict) else None
             results = page.get("media") if isinstance(page, dict) else None
@@ -3229,11 +3059,6 @@ class Anime(AnimeDiscovery):
         if media is None:
             media = fallback_media
         if not isinstance(media, dict):
-            detail = (
-                f" ({discord.utils.escape_markdown(error_message)})"
-                if error_message
-                else ""
-            )
             raise commands.BadArgument(
                 f"No {media_type.lower()} found for **{search}**{detail}."
             )
@@ -3278,25 +3103,10 @@ class Anime(AnimeDiscovery):
             {"name": username},
             access_token,
         )
-        error_message = _graphql_error(payload)
-        if response_status == 429:
-            raise commands.BadArgument(
-                "AniList is currently rate limited. Please try again in a minute."
-            )
-        if response_status == 401 and access_token:
-            raise commands.BadArgument(
-                "The AniList connection has expired. Please reconnect AniList "
-                "with `fish accounts`."
-            )
-        if response_status >= 500:
-            raise commands.BadArgument(ANILIST_TEMPORARY_OUTAGE_MESSAGE)
-        if response_status != 200 or error_message:
-            detail = (
-                f" ({discord.utils.escape_markdown(error_message)})"
-                if error_message
-                else ""
-            )
-            raise commands.BadArgument(f"AniList rejected that user lookup{detail}.")
+        _check_anilist_read(
+            response_status, payload, "that user lookup",
+            reconnect=bool(access_token), reject_partial=True,
+        )
 
         data = payload.get("data") if isinstance(payload, dict) else None
         profile = data.get("User") if isinstance(data, dict) else None
@@ -3328,27 +3138,10 @@ class Anime(AnimeDiscovery):
             },
             access_token,
         )
-        error_message = _graphql_error(payload)
-        if response_status == 429:
-            raise commands.BadArgument(
-                "AniList is currently rate limited. Please try again in a minute."
-            )
-        if response_status == 401 and access_token:
-            raise commands.BadArgument(
-                "The AniList connection has expired. Please reconnect AniList "
-                "with `fish accounts`."
-            )
-        if response_status >= 500:
-            raise commands.BadArgument(ANILIST_TEMPORARY_OUTAGE_MESSAGE)
-        if response_status != 200 or error_message:
-            detail = (
-                f" ({discord.utils.escape_markdown(error_message)})"
-                if error_message
-                else ""
-            )
-            raise commands.BadArgument(
-                f"AniList rejected the recent activity request{detail}."
-            )
+        _check_anilist_read(
+            response_status, payload, "the recent activity request",
+            reconnect=bool(access_token), reject_partial=True,
+        )
 
         data = payload.get("data") if isinstance(payload, dict) else None
         page_data = data.get("Page") if isinstance(data, dict) else None
@@ -3386,7 +3179,7 @@ class Anime(AnimeDiscovery):
         activity page fail.
         """
 
-        media_ids: set[int] = set()
+        media_entries: list[tuple[dict[str, Any], int]] = []
         for activity in entries:
             if str(activity.get("__typename") or "").casefold() != "listactivity":
                 continue
@@ -3396,14 +3189,15 @@ class Anime(AnimeDiscovery):
             except (TypeError, ValueError):
                 continue
             if media_id > 0:
-                media_ids.add(media_id)
-        if not media_ids:
+                media_entries.append((activity, media_id))
+        if not media_entries:
             return
 
+        media_ids = sorted({media_id for _, media_id in media_entries})
         try:
             response_status, payload = await self._anilist_request(
                 ANILIST_RECENT_RATINGS_QUERY,
-                {"userId": int(user_id), "mediaIds": sorted(media_ids)},
+                {"userId": int(user_id), "mediaIds": media_ids},
                 access_token,
             )
         except commands.BadArgument as error:
@@ -3445,14 +3239,7 @@ class Anime(AnimeDiscovery):
             score = list_entry.get("score")
             if media_id > 0 and score is not None:
                 scores[media_id] = score
-        for activity in entries:
-            if str(activity.get("__typename") or "").casefold() != "listactivity":
-                continue
-            media = _recent_activity_media(activity)
-            try:
-                media_id = int(media.get("id") or 0)
-            except (TypeError, ValueError):
-                continue
+        for activity, media_id in media_entries:
             if media_id in scores:
                 activity["rating"] = scores[media_id]
                 if score_format:
@@ -3528,25 +3315,10 @@ class Anime(AnimeDiscovery):
                 },
                 access_token,
             )
-        error_message = _graphql_error(payload)
-        if response_status == 429:
-            raise commands.BadArgument(
-                "AniList is currently rate limited. Please try again in a minute."
-            )
-        if response_status == 401 and access_token:
-            raise commands.BadArgument(
-                "The AniList connection has expired. Please reconnect AniList "
-                "with `fish accounts`."
-            )
-        if response_status >= 500:
-            raise commands.BadArgument(ANILIST_TEMPORARY_OUTAGE_MESSAGE)
-        if response_status != 200 or error_message:
-            detail = (
-                f" ({discord.utils.escape_markdown(error_message)})"
-                if error_message
-                else ""
-            )
-            raise commands.BadArgument(f"AniList rejected the list request{detail}.")
+        _check_anilist_read(
+            response_status, payload, "the list request",
+            reconnect=bool(access_token), reject_partial=True,
+        )
 
         data = payload.get("data") if isinstance(payload, dict) else None
         collection = data.get("MediaListCollection") if isinstance(data, dict) else None
@@ -3635,22 +3407,9 @@ class Anime(AnimeDiscovery):
                 ANILIST_CHARACTER_QUERY,
                 {"search": search},
             )
-        error_message = _graphql_error(payload)
-        if response_status == 429:
-            raise commands.BadArgument(
-                "AniList is currently rate limited. Please try again in a minute."
-            )
-        if response_status >= 500:
-            raise commands.BadArgument(ANILIST_TEMPORARY_OUTAGE_MESSAGE)
-        if response_status != 200:
-            detail = (
-                f" ({discord.utils.escape_markdown(error_message)})"
-                if error_message
-                else ""
-            )
-            raise commands.BadArgument(
-                f"AniList rejected the character search{detail}."
-            )
+        _check_anilist_read(
+            response_status, payload, "the character search", reconnect=False
+        )
 
         data = payload.get("data") if isinstance(payload, dict) else None
         page = data.get("Page") if isinstance(data, dict) else None
@@ -3745,61 +3504,19 @@ class Anime(AnimeDiscovery):
         username, access_token = await self._resolve_anilist_target(ctx, user)
 
         async with ctx.typing():
-            headers = (
-                {"Authorization": f"Bearer {access_token}"} if access_token else None
+            status, payload = await self._anilist_request(
+                ANILIST_PROFILE_QUERY, {"name": str(username)}, access_token
             )
-            async with self.bot.session.post(
-                ANILIST_GRAPHQL_URL,
-                json={
-                    "query": ANILIST_PROFILE_QUERY,
-                    "variables": {"name": str(username)},
-                },
-                headers=headers,
-            ) as response:
-                try:
-                    payload = await response.json(content_type=None)
-                except (ValueError, TypeError, aiohttp.ContentTypeError):
-                    payload = None
-
+        detail = _check_anilist_read(
+            status, payload, "the profile request", reconnect=True
+        )
         payload_data = payload.get("data") if isinstance(payload, dict) else None
         profile = payload_data.get("User") if isinstance(payload_data, dict) else None
-        error_message = _graphql_error(payload)
-        if anilist_temporarily_unavailable(response.status, payload):
-            raise commands.BadArgument(ANILIST_TEMPORARY_OUTAGE_MESSAGE)
-        if response.status == 429:
-            raise commands.BadArgument(
-                "AniList is currently rate limited. Please try again in a minute."
-            )
-        if response.status == 401:
-            raise commands.BadArgument(
-                "The AniList connection has expired. Please reconnect AniList "
-                "with `fish accounts`."
-            )
-        if response.status >= 500:
-            raise commands.BadArgument(ANILIST_TEMPORARY_OUTAGE_MESSAGE)
-        if response.status != 200:
-            detail = (
-                f" ({discord.utils.escape_markdown(error_message)})"
-                if error_message
-                else ""
-            )
-            raise commands.BadArgument(f"AniList rejected the profile request{detail}.")
         if not isinstance(profile, dict):
-            detail = (
-                f" ({discord.utils.escape_markdown(error_message)})"
-                if error_message
-                else ""
-            )
             raise commands.BadArgument(
                 f"Could not find the AniList profile for **{username}**{detail}."
             )
-        preference = await self.bot.pool.fetchval(
-            "SELECT anilist_default_media FROM user_settings WHERE user_id = $1",
-            ctx.author.id,
-        )
-        preferred_media = (
-            preference if preference in {"anime", "manga", "characters"} else "anime"
-        )
+        preferred_media = await _anilist_default_media(ctx)
         available_media = {
             media
             for media in ("anime", "manga")
@@ -3833,10 +3550,11 @@ class Anime(AnimeDiscovery):
                 if image_file is not None:
                     image_files[media_type] = image_file
 
-            view = _profile_view(
+            view = AniListProfileView(
                 ctx,
                 profile,
                 preferred_media,
+                available_media,
                 {media: image.filename for media, image in image_files.items()},
             )
             send_kwargs: dict[str, Any] = {
@@ -3851,18 +3569,8 @@ class Anime(AnimeDiscovery):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def anilist_settings(self, ctx: Context):
-        """Choose whether AniList profiles open on anime or manga details."""
-        default_media = await self.bot.pool.fetchval(
-            "SELECT anilist_default_media FROM user_settings WHERE user_id = $1",
-            ctx.author.id,
-        )
-        if default_media not in {"anime", "manga", "characters"}:
-            default_media = "anime"
-        await ctx.send(
-            view=AniListSettingsView(ctx, default_media),
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        """Choose whether AniList profiles open on anime, manga, or characters."""
+        await send_anilist_settings(ctx, ephemeral=True)
 
 
 async def setup(bot: Fishie):

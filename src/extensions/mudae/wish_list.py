@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Iterable
 
 import discord
+
+from .list_view import MudaeListView, _safe_colour
 
 if TYPE_CHECKING:
     from extensions.context import Context
@@ -20,18 +22,11 @@ class SeriesWishEntry:
     exact: bool = False
 
 
-def _safe_colour(ctx: Context) -> discord.Colour | int:
-    value = getattr(ctx, "embedcolor", None)
-    if value is None:
-        bot = getattr(ctx, "bot", None)
-        value = getattr(bot, "embedcolor", discord.Colour.blurple())
-    return value
-
-
-class SeriesWishListView(discord.ui.LayoutView):
+class SeriesWishListView(MudaeListView):
     """Paginate series wishes, showing ten entries on each page."""
 
     PAGE_SIZE = 10
+    disable_single_page = False
 
     def __init__(
         self,
@@ -40,12 +35,8 @@ class SeriesWishListView(discord.ui.LayoutView):
         *,
         timeout: float = 300,
     ) -> None:
-        super().__init__(timeout=timeout)
-        self.ctx = ctx
+        super().__init__(ctx, timeout=timeout)
         self.entries = tuple(entries)
-        self.page = 0
-        self.message: discord.Message | None = None
-        self._buttons: tuple[discord.ui.Button, ...] = ()
         self._render()
 
     @property
@@ -59,8 +50,7 @@ class SeriesWishListView(discord.ui.LayoutView):
         marker = "**" if entry.exact else "***"
         return f"`{id_text}` · {marker}{name}{marker}"
 
-    def _render(self) -> None:
-        self.clear_items()
+    def _render_page(self) -> None:
         self.page %= self.page_count
         start = self.page * self.PAGE_SIZE
         page_entries = self.entries[start : start + self.PAGE_SIZE]
@@ -82,65 +72,6 @@ class SeriesWishListView(discord.ui.LayoutView):
             accent_color=_safe_colour(self.ctx),
         )
         self.add_item(container)
-
-        previous = discord.ui.Button(label="<", style=discord.ButtonStyle.secondary)
-        next_button = discord.ui.Button(label=">", style=discord.ButtonStyle.secondary)
-
-        async def previous_callback(interaction: discord.Interaction) -> None:
-            self.page = (self.page - 1) % self.page_count
-            await self._edit_from_interaction(interaction)
-
-        async def next_callback(interaction: discord.Interaction) -> None:
-            self.page = (self.page + 1) % self.page_count
-            await self._edit_from_interaction(interaction)
-
-        previous.callback = previous_callback
-        next_button.callback = next_callback
-        self._buttons = (previous, next_button)
-        self.add_item(discord.ui.ActionRow(previous, next_button))
-
-    async def _edit_from_interaction(self, interaction: discord.Interaction) -> None:
-        self._render()
-        if interaction.response.is_done():
-            if self.message is not None:
-                await self.message.edit(
-                    view=self,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            return
-        await interaction.response.edit_message(
-            view=self,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
-    async def start(self, *, ephemeral: bool = False) -> None:
-        self.message = await self.ctx.send(
-            view=self,
-            ephemeral=ephemeral,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.ctx.author.id:
-            return True
-        await interaction.response.send_message(
-            "Only the person who opened this list can use its controls.",
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        return False
-
-    async def on_timeout(self) -> None:
-        for button in self._buttons:
-            button.disabled = True
-        if self.message is not None:
-            try:
-                await self.message.edit(
-                    view=self,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            except discord.HTTPException:
-                pass
 
 
 __all__ = ["SeriesWishEntry", "SeriesWishListView"]

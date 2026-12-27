@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import datetime
 import html
 import random
 import re
 from typing import TYPE_CHECKING, cast
-from urllib.parse import unquote, urlencode, urlparse
+from urllib.parse import unquote, urlencode
 
 import aiohttp
 import discord
@@ -19,6 +18,7 @@ from utils.converters import SteamConverter, SteamGroupConverter
 from utils.discovery import Results
 from utils.discovery import label as result_label
 from utils.emojis import steam as steam_emoji
+from utils.formats import display_url as _steam_safe_url
 from utils.formats import plural
 from utils.paginator import LayoutPager, SimplePages
 
@@ -50,10 +50,7 @@ def _steam_badge_estimate(
     starting_level: int, desired_level: int
 ) -> tuple[int, int, float]:
     """Return (XP needed, badges needed, estimated USD cost)."""
-    xp_needed = max(
-        0,
-        _steam_level_xp(desired_level) - _steam_level_xp(starting_level),
-    )
+    xp_needed = _steam_level_xp(desired_level) - _steam_level_xp(starting_level)
     badges = xp_needed // 100
     return xp_needed, badges, round(badges * STEAM_BADGE_AVERAGE_COST_USD, 2)
 
@@ -69,28 +66,6 @@ def _steam_clean_text(value: object, limit: int = 1_500) -> str:
     if len(text) > limit:
         text = text[: limit - 1].rsplit(" ", 1)[0].rstrip() + "…"
     return text
-
-
-def _steam_safe_url(value: object) -> str | None:
-    """Only expose normal HTTP(S) links returned by Steam."""
-    if not isinstance(value, str):
-        return None
-    value = value.strip()
-    parsed = urlparse(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return None
-    return value
-
-
-def _steam_percent(positive: object, total: object) -> str:
-    try:
-        positive_count = int(str(positive or 0))
-        total_count = int(str(total or 0))
-    except (TypeError, ValueError):
-        return "0%"
-    if total_count <= 0:
-        return "0%"
-    return f"{positive_count / total_count * 100:.1f}%"
 
 
 def _steam_playtime_text(minutes: int) -> str:
@@ -141,37 +116,31 @@ def _steam_game_is_free(game: dict) -> bool:
 
 
 def _steam_format_review_summary(reviews: dict) -> str:
+    def count(value: object) -> int:
+        try:
+            return int(str(value or 0))
+        except (TypeError, ValueError):
+            return 0
+
     payload = reviews.get("overall", reviews)
     if not isinstance(payload, dict):
         payload = {}
     summary = payload.get("query_summary") or {}
     if not isinstance(summary, dict):
         summary = {}
+    total = count(summary.get("total_reviews"))
     store_summary = reviews.get("_store_summary")
     if isinstance(store_summary, dict):
-        try:
-            api_total = int(str(summary.get("total_reviews") or 0))
-        except (TypeError, ValueError):
-            api_total = 0
-        try:
-            store_total = int(str(store_summary.get("total_reviews") or 0))
-        except (TypeError, ValueError):
-            store_total = 0
+        store_total = count(store_summary.get("total_reviews"))
         # Steam's appreviews endpoint can return a language-bucket count that
         # is much smaller than the total shown on the public store page.
-        if store_total > api_total:
-            summary = store_summary
-    try:
-        total = int(str(summary.get("total_reviews") or 0))
-    except (TypeError, ValueError):
-        total = 0
-    try:
-        total_positive = int(str(summary.get("total_positive") or 0))
-    except (TypeError, ValueError):
-        total_positive = 0
+        if store_total > total:
+            summary, total = store_summary, store_total
+    total_positive = count(summary.get("total_positive"))
+    percent = f"{total_positive / total * 100:.1f}%" if total > 0 else "0%"
     description = _steam_clean_text(summary.get("review_score_desc"), 80) or "No rating"
     review_text = (
-        f"{description} · {_steam_percent(total_positive, total)} "
+        f"{description} · {percent} "
         f"({total_positive:,} positive / {total:,} total)"
         if total
         else "No reviews"
@@ -784,6 +753,9 @@ class Steam(Cog):
         ),
     ):
         """Look up a Steam game and its store information."""
+        await self._send_steam_game(ctx, query)
+
+    async def _send_steam_game(self, ctx: Context, query: str) -> None:
         async with ctx.typing():
             game, reviews = await self._get_game(query)
             if game is None:
@@ -812,9 +784,6 @@ class Steam(Cog):
             )
         pages = SimplePages(entries=entries, per_page=10, ctx=ctx)
         pages.embed.title = "Steam games free to keep"
-        pages.embed.description = (
-            "Paid games currently discounted to free. Promotions can end at any time."
-        )
         await pages.start(ctx)
 
     @steam.command(name="group")
@@ -947,14 +916,16 @@ class Steam(Cog):
                 footer=f"Random pick · {len(unplayed):,} {plural(len(unplayed), False):game} with 0 recorded minutes",
             ).send(ctx)
 
-    async def _steam_json(self, url: str) -> dict | None:
+    async def _steam_json(
+        self, url: str, *, timeout: int = 12, user_agent: str | None = None
+    ) -> dict | None:
         """Fetch one of Steam's fixed public JSON endpoints safely."""
+        headers = {"Accept": "application/json"}
+        if user_agent:
+            headers["User-Agent"] = user_agent
         try:
-            timeout = aiohttp.ClientTimeout(total=12)
             async with self.bot.session.get(
-                url,
-                timeout=timeout,
-                headers={"Accept": "application/json"},
+                url, timeout=aiohttp.ClientTimeout(total=timeout), headers=headers
             ) as resp:
                 if resp.status != 200:
                     return None
@@ -996,22 +967,7 @@ class Steam(Cog):
                 "l": "english",
             }
             url = "https://store.steampowered.com/search/results/?" + urlencode(params)
-            try:
-                timeout = aiohttp.ClientTimeout(total=15)
-                async with self.bot.session.get(
-                    url,
-                    timeout=timeout,
-                    headers={
-                        "Accept": "application/json",
-                        "User-Agent": "Fishie/1.0",
-                    },
-                ) as resp:
-                    if resp.status != 200:
-                        return None
-                    payload = await resp.json(content_type=None)
-            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-                return None
-            return payload if isinstance(payload, dict) else None
+            return await self._steam_json(url, timeout=15, user_agent="Fishie/1.0")
 
         first_page = await fetch_page(0)
         if first_page is None:
@@ -1441,66 +1397,6 @@ class Steam(Cog):
         async with self.bot.session.get(url) as resp:
             data = await resp.json()
             return data.get("response", {}).get("games", [])
-
-    def _user_embed(self, sid: str, data: dict, friends: int | None) -> discord.Embed:
-        name = data.get("personaname", "Unknown")
-        av = data.get("avatarfull", "")
-        summary = (
-            discord.utils.escape_markdown(data.get("_summary", "")).strip() or None
-        )
-        if summary and data.get("_links"):
-            for key, (text, url) in data["_links"].items():
-                summary = summary.replace(key, f"[{text}]({url})")
-        status_text = {
-            0: "Offline",
-            1: "Online",
-            2: "Busy",
-            3: "Away",
-            4: "Snooze",
-            5: "Looking to trade",
-            6: "Looking to play",
-        }
-        state = data.get("personastate", 0)
-        status_line = status_text.get(state, "Offline")
-        loc = data.get("loccountrycode", "")
-        flag = ""
-        if loc and len(loc) == 2:
-            flag = chr(ord(loc[0]) + 0x1F1A5) + chr(ord(loc[1]) + 0x1F1A5) + " "
-        embed = discord.Embed(
-            color=self.bot.embedcolor,
-            url=f"https://steamcommunity.com/profiles/{sid}/",
-            description=summary,
-        )
-        if av:
-            embed.set_thumbnail(url=av)
-        embed.set_author(
-            name=f"{flag}{name} - {status_line}",
-            icon_url=av,
-            url=f"https://steamcommunity.com/profiles/{sid}/",
-        )
-        if gc := data.get("_game_count"):
-            embed.add_field(name="Games", value=f"{gc:,}", inline=True)
-        if friends is not None:
-            embed.add_field(name="Friends", value=f"{friends:,}", inline=True)
-        if data.get("gameextrainfo"):
-            embed.add_field(name="Playing", value=data["gameextrainfo"], inline=True)
-        if lo := data.get("lastlogoff"):
-            label = "Online since" if state != 0 else "Last Online"
-            embed.add_field(name=label, value=f"<t:{lo}:R>", inline=True)
-        if lvl := data.get("_level"):
-            embed.add_field(name="Level", value=str(lvl), inline=True)
-        if groups := data.get("_groups"):
-            embed.add_field(name="Groups", value=str(groups), inline=True)
-        created = data.get("timecreated")
-        if created:
-            embed.timestamp = datetime.datetime.fromtimestamp(
-                created, tz=datetime.timezone.utc
-            )
-        embed.set_footer(
-            text=f"ID: {sid} | Created at",
-            icon_url=STEAM_ICON,
-        )
-        return embed
 
     async def _get_group(self, ctx: Context, name: str) -> dict | None:
         xml_url = f"https://steamcommunity.com/groups/{name}/memberslistxml/?xml=1"

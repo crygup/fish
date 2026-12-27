@@ -1,16 +1,12 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 import discord
 from discord.ext import commands
 
 from core import Cog, is_operational_guild
-from core.handoff import is_legacy_instance
-
-if TYPE_CHECKING:
-    pass
 
 POKETWO_ID = 716390085896962058
 
@@ -24,7 +20,7 @@ class Pokemon(Cog):
         method: str,
         guild_id: Optional[int] = None,
     ) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if not self.bot.db_cache.guild_tracking_enabled(guild_id):
             return
@@ -73,7 +69,7 @@ class Pokemon(Cog):
 
     @commands.Cog.listener("on_message")
     async def on_pokemon(self, message: discord.Message):
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(message):
             return

@@ -14,16 +14,15 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import Cog, is_operational_guild
-from core.handoff import is_legacy_instance
-from core.privacy import ensure_guild_history_visible
+from core.command_limits import SUPPORTER_BADGE_KEY, is_supporter
+from services.privacy.privacy import ensure_guild_history_visible
+from services.rows import row_value as _row_value
 from utils import mudae_circle
 from utils.paths import FILES_ROOT
 
 from .copy import (
-    InvalidSourceGuild,
-    SameWishCopyGuild,
+    MIN_WISHKAKERA,
     parse_copy_mode,
-    parse_source_guild_id,
     prepare_wish_copy,
     validate_copy_scope,
 )
@@ -53,8 +52,6 @@ from .series_scraper import (
     parse_mudae_bundle_message,
     scrape_series_from_context,
 )
-
-# from .reminders import MudaeReminders
 from .sphere import MudaeID, SphereCog
 from .wish_list import SeriesWishEntry, SeriesWishListView
 from .wishes import (
@@ -69,8 +66,6 @@ if TYPE_CHECKING:
     from extensions.context import Context
 
 
-MIN_WISHKAKERA = 67
-SUPPORTER_BADGE_KEY = "earned:fishie_supporter"
 SUPPORTER_BADGE_EMOJI_NAME = "booster_star"
 SUPPORTER_BADGE_EMOJI_ID = 1544375074289885236
 SUPPORTER_BADGE_TEXT = "Fishie Supporter"
@@ -115,6 +110,13 @@ class _MudaeWishes:
     series_kakera: dict[str, set[int]] = field(default_factory=dict)
 
 
+@dataclass(slots=True)
+class _SeriesSave:
+    saved: int = 0
+    failed: int = 0
+    tracking_disabled: bool = False
+
+
 class Mudae(SphereCog):
     """Mudae tools"""
 
@@ -142,15 +144,6 @@ class Mudae(SphereCog):
         # update can be compared with its previous state.  The cache is
         # bounded because a busy server can produce many rolls over time.
         self._recent_claim_snapshots: dict[int, dict[str, Any]] = {}
-
-    @staticmethod
-    def _supporter_month(now: datetime | None = None) -> str:
-        """Return the UTC calendar month used for supporter rewards."""
-
-        value = now or datetime.now(timezone.utc)
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc).strftime("%Y-%m")
 
     def _cache_supporter_badge(self, user_id: int, *, active: bool) -> None:
         """Mirror the supporter badge in the in-memory badge cache."""
@@ -237,13 +230,6 @@ class Mudae(SphereCog):
                     int(user_id),
                     SUPPORTER_BADGE_KEY,
                 )
-        except asyncpg.PostgresError:
-            self.bot.logger.exception(
-                "Failed to %s Fishie Supporter badge for user %s",
-                "activate" if active else "deactivate",
-                user_id,
-            )
-            return False
         except Exception:
             self.bot.logger.exception(
                 "Failed to %s Fishie Supporter badge for user %s",
@@ -265,7 +251,8 @@ class Mudae(SphereCog):
                 user_id,
             )
             return False
-        reference = f"fishie_supporter:{int(user_id)}:{self._supporter_month()}"
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        reference = f"fishie_supporter:{int(user_id)}:{month}"
         try:
             await cast(Any, credit)(
                 int(user_id),
@@ -287,7 +274,7 @@ class Mudae(SphereCog):
             "Awarded Fishie Supporter Coins user=%s amount=%s month=%s",
             user_id,
             SUPPORTER_MONTHLY_COINS,
-            self._supporter_month(),
+            month,
         )
         return True
 
@@ -350,9 +337,6 @@ class Mudae(SphereCog):
         if guild is None:
             return None
 
-        # ``premium_subscribers`` is Discord.py's purpose-built view of
-        # members currently boosting.  Prefer it when available; it avoids
-        # scanning every member on the daily reconciliation pass.
         subscribers = getattr(guild, "premium_subscribers", None)
         result: set[int] = set()
         for member in subscribers or ():
@@ -398,7 +382,7 @@ class Mudae(SphereCog):
         # Only the replacement bot owns supporter rewards.  The legacy
         # instance shares this cog/database during handoff; letting it run the
         # reconciliation would duplicate monthly credits and race badge state.
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         current = await self._support_booster_ids()
         if current is None:
@@ -416,11 +400,6 @@ class Mudae(SphereCog):
                 """,
                 SUPPORTER_BADGE_KEY,
             )
-        except asyncpg.PostgresError:
-            self.bot.logger.debug(
-                "Could not reconcile Fishie Supporter badges", exc_info=True
-            )
-            return
         except Exception:
             self.bot.logger.debug(
                 "Could not reconcile Fishie Supporter badges", exc_info=True
@@ -454,8 +433,6 @@ class Mudae(SphereCog):
 
         try:
             await self._reconcile_support_boosters()
-        except asyncio.CancelledError:
-            raise
         except Exception:
             self.bot.logger.exception("Fishie Supporter reconciliation failed")
 
@@ -553,7 +530,7 @@ class Mudae(SphereCog):
         # the database and only the replacement bot should grant rewards.
         wait_until_ready = getattr(self.bot, "wait_until_ready", None)
         if (
-            not is_legacy_instance(self.bot)
+            not self.bot.is_legacy_bot
             and callable(wait_until_ready)
             and not self.support_booster_reconcile_task.is_running()
         ):
@@ -573,14 +550,7 @@ class Mudae(SphereCog):
         if task.is_running():
             task.cancel()
 
-    @staticmethod
-    def _row_value(row: object, key: str, default: Any = None) -> Any:
-        if isinstance(row, dict):
-            return row.get(key, default)
-        try:
-            return row[key]  # type: ignore[index]
-        except (KeyError, IndexError, TypeError):
-            return getattr(row, key, default)
+    _row_value = staticmethod(_row_value)
 
     def _debug(self, message: str, *args: object) -> None:
         logger = getattr(self.bot, "logger", None)
@@ -639,9 +609,7 @@ class Mudae(SphereCog):
                 data["author"] = {"id": getattr(author, "id", None)}
             embeds = getattr(source, "embeds", None)
             if embeds is not None:
-                data["embeds"] = [
-                    cls._recent_claim_embed_data(embed) for embed in embeds
-                ]
+                data["embeds"] = list(embeds)
             reactions = getattr(source, "reactions", None)
             if reactions is not None:
                 raw_reactions: list[dict[str, Any]] = []
@@ -668,9 +636,7 @@ class Mudae(SphereCog):
             return None
         data["embeds"] = [cls._recent_claim_embed_data(embed) for embed in embeds]
         reactions = data.get("reactions")
-        if reactions is None:
-            data["reactions"] = []
-        elif not isinstance(reactions, (list, tuple)):
+        if not isinstance(reactions, (list, tuple)):
             data["reactions"] = []
         return data
 
@@ -731,8 +697,7 @@ class Mudae(SphereCog):
         snapshot = self._recent_claim_snapshot(message)
         if snapshot is None:
             return
-        embeds = snapshot.get("embeds") or ()
-        if not embeds or not parse_mudae_spawn(embeds[0], allow_claimed=True):
+        if not parse_mudae_spawn(snapshot["embeds"][0], allow_claimed=True):
             return
         self._recent_claim_snapshots[int(message_id)] = snapshot
         # Keep the cache bounded without introducing a second dependency.
@@ -747,8 +712,7 @@ class Mudae(SphereCog):
     ) -> tuple[int, str]:
         """Resolve Mudae's visible claimant username to a guild member."""
 
-        snapshot_embed = next(iter(snapshot.get("embeds") or ()), None)
-        visible_name = claiming_username(snapshot_embed) if snapshot_embed else None
+        visible_name = claiming_username(snapshot["embeds"][0])
         normalized_name = (visible_name or "").casefold().strip()
         if normalized_name:
             for member in getattr(guild, "members", ()):
@@ -778,8 +742,8 @@ class Mudae(SphereCog):
 
     async def _record_recent_claim_edit(
         self,
-        before: object,
-        after: object,
+        before_snapshot: dict[str, Any],
+        after_snapshot: dict[str, Any],
         *,
         guild: discord.Guild,
         message: discord.Message | None = None,
@@ -788,11 +752,8 @@ class Mudae(SphereCog):
 
         if not self._recent_claims_enabled_for(guild.id):
             return
-        transition = claim_transition(before, after)
+        transition = claim_transition(before_snapshot, after_snapshot)
         if transition is None:
-            return
-        after_snapshot = self._recent_claim_snapshot(after)
-        if after_snapshot is None:
             return
         message_id = after_snapshot.get("id") or getattr(message, "id", None)
         channel_id = after_snapshot.get("channel_id")
@@ -804,9 +765,6 @@ class Mudae(SphereCog):
             message_id = int(message_id)
             channel_id = int(channel_id)
         except (TypeError, ValueError):
-            return
-        embeds = after_snapshot.get("embeds") or ()
-        if not embeds:
             return
         claimant_id, claimant_name = await self._resolve_recent_claimant(
             guild, after_snapshot, message
@@ -863,15 +821,22 @@ class Mudae(SphereCog):
                 "Recent Mudae claims can only be viewed in a server."
             )
         ensure_guild_history_visible(ctx, ctx.guild)
+        self._require_mudae_tracking(ctx.guild.id)
+        if ctx.interaction is None and not self.bot.db_cache.guild_history_is_public(
+            ctx.guild.id
+        ):
+            await ctx.send("Use `/mudae recent-claimed` for a private reply.")
+            return
         rows = await self.bot.pool.fetch(
             """
             SELECT id, channel_id, character_name, claiming_username,
                    claiming_user_id, claimed_at
             FROM mudae_recent_claims
-            WHERE guild_id = $1
+            WHERE guild_id = $1 AND ($2::bigint IS NULL OR channel_id = $2)
             ORDER BY claimed_at DESC, id DESC
             """,
             ctx.guild.id,
+            ctx.channel.id if ctx.interaction is None else None,
         )
         claims: list[RecentClaim] = []
         for row in rows:
@@ -894,12 +859,7 @@ class Mudae(SphereCog):
                 )
             except (TypeError, ValueError):
                 continue
-        view = RecentClaimsView(ctx, claims)
-        view.message = await ctx.send(
-            view=view,
-            ephemeral=getattr(ctx, "interaction", None) is not None,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await RecentClaimsView(ctx, claims).start()
 
     @classmethod
     def _cache_series_id(
@@ -925,7 +885,6 @@ class Mudae(SphereCog):
         kind: str,
         value: str | int,
         kakera_threshold: int | None = None,
-        source_metadata: dict[str, Any] | None = None,
         send_response: bool = True,
     ) -> None:
         if ctx.guild is None:
@@ -992,69 +951,48 @@ class Mudae(SphereCog):
         # keeps notifications consistent if the database is temporarily
         # unavailable.  Keep the historical four-argument query for ordinary
         # wishes; a number of integrations rely on that stable shape.
+        key = (ctx.guild.id, ctx.author.id, kind, stored_value)
+        wish_id: int | None = None
         if kind == "series_kakera":
-            metadata = source_metadata or {}
-            await self.bot.pool.execute(
+            wish_id = await self.bot.pool.fetchval(
                 """
                 INSERT INTO mudae_wishes (
                     guild_id, user_id, wish_type, wish_value, kakera_threshold,
-                    bundle_id, bundle_key, bundle_name, bundle_created_at,
-                    source_guild_id, source_channel_id, source_message_id,
-                    source_page, source_entry, updated_at
+                    source_guild_id, updated_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, now())
+                VALUES ($1, $2, $3, $4, $5, $1, now())
                 ON CONFLICT (guild_id, user_id, wish_type, wish_value)
                 DO UPDATE SET kakera_threshold = EXCLUDED.kakera_threshold,
                               updated_at = now()
+                RETURNING id
                 """,
-                ctx.guild.id,
-                ctx.author.id,
-                kind,
-                stored_value,
+                *key,
                 kakera_threshold,
-                metadata.get("bundle_id"),
-                metadata.get("bundle_key"),
-                metadata.get("bundle_name"),
-                metadata.get("bundle_created_at"),
-                metadata.get("source_guild_id", ctx.guild.id),
-                metadata.get("source_channel_id"),
-                metadata.get("source_message_id"),
-                metadata.get("source_page"),
-                metadata.get("source_entry"),
             )
         else:
-            await self.bot.pool.execute(
-                """
+            insert = """
                 INSERT INTO mudae_wishes (guild_id, user_id, wish_type, wish_value)
                 VALUES ($1, $2, $3, $4)
                 ON CONFLICT (guild_id, user_id, wish_type, wish_value) DO NOTHING
-                """,
-                ctx.guild.id,
-                ctx.author.id,
-                kind,
-                stored_value,
+            """
+            if kind == "series":
+                wish_id = await self.bot.pool.fetchval(insert + " RETURNING id", *key)
+                if wish_id is None:
+                    # DO NOTHING returns no row for an existing wish.
+                    wish_id = await self.bot.pool.fetchval(
+                        """
+                        SELECT id FROM mudae_wishes
+                        WHERE guild_id = $1 AND user_id = $2
+                          AND wish_type = $3 AND wish_value = $4
+                        """,
+                        *key,
+                    )
+            else:
+                await self.bot.pool.execute(insert, *key)
+        if kind in {"series", "series_kakera"} and wish_id is None:
+            raise commands.BadArgument(
+                "I could not confirm the saved series wish. Please retry."
             )
-
-        # Fetch the generated ID so users can remove a series by its stable ID.
-        wish_id: int | None = None
-        fetchval = getattr(self.bot.pool, "fetchval", None)
-        if callable(fetchval) and kind in {"series", "series_kakera"}:
-            try:
-                wish_id = await cast(Any, fetchval)(
-                    """
-                    SELECT id FROM mudae_wishes
-                    WHERE guild_id = $1 AND user_id = $2
-                      AND wish_type = $3 AND wish_value = $4
-                    """,
-                    ctx.guild.id,
-                    ctx.author.id,
-                    kind,
-                    stored_value,
-                )
-                if wish_id is not None:
-                    wish_id = int(wish_id)
-            except Exception:
-                wish_id = None
 
         wishes = self._mudae_wishes.setdefault(
             (ctx.guild.id, ctx.author.id), _MudaeWishes()
@@ -1063,19 +1001,16 @@ class Mudae(SphereCog):
             wishes.characters.add(stored_value)
         elif kind == "series":
             wishes.series.add(stored_value)
-            if wish_id is not None:
-                wishes.series_ids[wish_id] = stored_value
-                wishes.series_id_types[wish_id] = kind
         elif kind == "series_kakera":
             # The database key is one row per (guild, user, type, series), so
             # changing a threshold replaces the prior value rather than
             # leaving stale in-memory thresholds that would still notify.
             wishes.series_kakera[stored_value] = {int(kakera_threshold or 0)}
-            if wish_id is not None:
-                wishes.series_ids[wish_id] = stored_value
-                wishes.series_id_types[wish_id] = kind
         else:
             wishes.kakera.add(int(stored_value))
+        if wish_id is not None:
+            wishes.series_ids[wish_id] = stored_value
+            wishes.series_id_types[wish_id] = kind
 
         if kind in {"series", "series_kakera"}:
             detail = (
@@ -1102,14 +1037,13 @@ class Mudae(SphereCog):
     async def _register_series_wishes(
         self,
         ctx: Context,
-        value: str,
+        values: Collection[str],
         *,
         kind: str = "series",
         kakera_threshold: int | None = None,
     ) -> None:
-        """Register one or more ``$``-separated series wishes atomically-ish."""
+        """Register prepared series names without splitting catalogue titles again."""
 
-        values = split_series_values(value)
         if not values:
             raise commands.BadArgument("Provide at least one series name to wish for.")
         for series in values:
@@ -1157,6 +1091,17 @@ class Mudae(SphereCog):
                 names.setdefault(key, value)
         return names
 
+    @staticmethod
+    async def _confirm_series(ctx: Context, prompt: str) -> bool:
+        confirmed = await ctx.prompt(
+            prompt,
+            confirm_label="Yes",
+            cancel_label="No",
+            allowed_mentions=discord.AllowedMentions.none(),
+            ephemeral=getattr(ctx, "interaction", None) is not None,
+        )
+        return confirmed is not None
+
     async def _register_series_wishes_with_suggestions(
         self, ctx: Context, value: str
     ) -> None:
@@ -1194,30 +1139,11 @@ class Mudae(SphereCog):
                 f"Did you mean **{discord.utils.escape_markdown(suggestion)}** "
                 "for your series wish?"
             )
-            prompt_kwargs: dict[str, Any] = {
-                "confirm_label": "Yes",
-                "cancel_label": "No",
-                "allowed_mentions": discord.AllowedMentions.none(),
-            }
-            if getattr(ctx, "interaction", None) is not None:
-                prompt_kwargs["ephemeral"] = True
-            confirmed = await ctx.prompt(prompt, **prompt_kwargs)
-            if confirmed is None:
+            if not await self._confirm_series(ctx, prompt):
                 return
             prepared.append(suggestion)
 
-        for series in prepared:
-            await self._register_mudae_wish(
-                ctx,
-                kind="series",
-                value=series,
-                send_response=len(prepared) == 1,
-            )
-        if len(prepared) > 1:
-            await ctx.send(
-                f"I will notify you when Mudae shows {len(prepared)} wished series.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+        await self._register_series_wishes(ctx, prepared)
 
     async def _wish_bundle_command(self, ctx: Context, bundle_name: str | None) -> None:
         """Offer to add every saved series in a scraped bundle to the user."""
@@ -1270,15 +1196,7 @@ class Mudae(SphereCog):
             f"Add **{len(bundle.entries):,}** series from "
             f"**{discord.utils.escape_markdown(bundle.name)}** to your wishlist?"
         )
-        prompt_kwargs: dict[str, Any] = {
-            "confirm_label": "Yes",
-            "cancel_label": "No",
-            "allowed_mentions": discord.AllowedMentions.none(),
-        }
-        if getattr(ctx, "interaction", None) is not None:
-            prompt_kwargs["ephemeral"] = True
-        confirmed = await ctx.prompt(prompt, **prompt_kwargs)
-        if confirmed is None:
+        if not await self._confirm_series(ctx, prompt):
             return
 
         wishes = self._wishes_for(ctx)
@@ -1309,72 +1227,12 @@ class Mudae(SphereCog):
         return self._mudae_wishes.get((ctx.guild.id, ctx.author.id), _MudaeWishes())
 
     @staticmethod
-    def _wish_list_text(wishes: _MudaeWishes, kind: str) -> str:
-        if kind == "character":
-            values = sorted(wishes.characters)
-            heading = "Character wishes"
-        elif kind == "series":
-            values = sorted(wishes.series)
-            heading = "Series wishes"
-            # Keep IDs type-aware: a user may have both an ordinary series
-            # wish and a threshold wish for the same normalized name.  Using
-            # one name-to-ID map would otherwise display the threshold row's
-            # ID beside the ordinary wish (and make the list misleading).
-            ids_by_type: dict[str, dict[str, int]] = {
-                "series": {},
-                "series_kakera": {},
-            }
-            for wish_id, value in wishes.series_ids.items():
-                wish_type = wishes.series_id_types.get(wish_id, "series")
-                if wish_type in ids_by_type:
-                    ids_by_type[wish_type].setdefault(value, wish_id)
-            values = [
-                (
-                    f"`{ids_by_type['series'][value]}` · {value}"
-                    if value in ids_by_type["series"]
-                    else value
-                )
-                for value in values
-            ]
-            values.extend(
-                (
-                    f"`{ids_by_type['series_kakera'][series]}` · {series} · at least "
-                    f"{threshold:,} kakera"
-                    if series in ids_by_type["series_kakera"]
-                    else f"{series} · at least {threshold:,} kakera"
-                )
-                for series, thresholds in sorted(wishes.series_kakera.items())
-                for threshold in sorted(thresholds)
-            )
-        elif kind == "series_kakera":
-            values = [
-                (
-                    f"`{wish_id}` · {series} · {threshold:,} kakera"
-                    if (
-                        wish_id := next(
-                            (
-                                wish_id
-                                for wish_id, wish_value in wishes.series_ids.items()
-                                if wish_value == series
-                                and wishes.series_id_types.get(wish_id)
-                                == "series_kakera"
-                            ),
-                            None,
-                        )
-                    )
-                    is not None
-                    else f"{series} · {threshold:,} kakera"
-                )
-                for series, thresholds in sorted(wishes.series_kakera.items())
-                for threshold in sorted(thresholds)
-            ]
-            heading = "Series kakera wishes"
-        else:
-            values = [f"{value:,} kakera" for value in sorted(wishes.kakera)]
-            heading = "Kakera wishes"
-        if not values:
-            return f"**{heading}:** None"
-        return f"**{heading}:**\n" + "\n".join(f"- {value}" for value in values)
+    def _wish_list_text(wishes: _MudaeWishes) -> str:
+        if not wishes.characters:
+            return "**Character wishes:** None"
+        return "**Character wishes:**\n" + "\n".join(
+            f"- {name}" for name in sorted(wishes.characters)
+        )
 
     async def _send_wish_example(self, ctx: Context, kind: str) -> None:
         """Explain character/series wishes with the supplied Mudae example."""
@@ -1532,13 +1390,12 @@ class Mudae(SphereCog):
             await view.start(ephemeral=getattr(ctx, "interaction", None) is not None)
             return
 
-        label = "Wish list" if kind == "character" else "Wishseries list"
         view = discord.ui.LayoutView(timeout=300)
         view.add_item(
             discord.ui.Container(
-                discord.ui.TextDisplay(f"## {ctx.author.name}'s {label}"),
+                discord.ui.TextDisplay(f"## {ctx.author.name}'s Wish list"),
                 discord.ui.Separator(),
-                discord.ui.TextDisplay(self._wish_list_text(wishes, kind)),
+                discord.ui.TextDisplay(self._wish_list_text(wishes)),
                 accent_color=getattr(self.bot, "embedcolor", discord.Colour.blurple()),
             )
         )
@@ -1615,39 +1472,18 @@ class Mudae(SphereCog):
             elif kind == "series":
                 if value is None:
                     wishes.series.clear()
-                else:
-                    wishes.series.discard(value)
-                if value is None:
                     wishes.series_kakera.clear()
                     wishes.series_ids.clear()
                     wishes.series_id_types.clear()
                 else:
+                    wishes.series.discard(value)
                     wishes.series_kakera.pop(value, None)
                     for wish_id, wish_value in tuple(wishes.series_ids.items()):
                         if wish_value == value:
                             wishes.series_ids.pop(wish_id, None)
                             wishes.series_id_types.pop(wish_id, None)
-            elif kind == "series_kakera":
-                if value is None:
-                    wishes.series_kakera.clear()
-                    for wish_id in tuple(wishes.series_id_types):
-                        if wishes.series_id_types.get(wish_id) == "series_kakera":
-                            wishes.series_ids.pop(wish_id, None)
-                            wishes.series_id_types.pop(wish_id, None)
-                else:
-                    wishes.series_kakera.pop(value, None)
-                    for wish_id, wish_value in tuple(wishes.series_ids.items()):
-                        if (
-                            wish_value == value
-                            and wishes.series_id_types.get(wish_id) == "series_kakera"
-                        ):
-                            wishes.series_ids.pop(wish_id, None)
-                            wishes.series_id_types.pop(wish_id, None)
             elif kind == "kakera":
-                if value is None:
-                    wishes.kakera.clear()
-                else:
-                    wishes.kakera.discard(int(value))
+                wishes.kakera.clear()
             if (
                 not wishes.characters
                 and not wishes.series
@@ -1661,8 +1497,8 @@ class Mudae(SphereCog):
     @staticmethod
     def _parse_series_kakera_arguments(
         arguments: str | None,
-    ) -> tuple[str, int]:
-        """Extract a threshold from a flexible series-kakera invocation."""
+    ) -> tuple[tuple[str, ...], int]:
+        """Extract series names and the threshold in either argument order."""
 
         import re
 
@@ -1688,13 +1524,14 @@ class Mudae(SphereCog):
         series = (
             text[: threshold_match.start()] + " " + text[threshold_match.end() :]
         ).strip(" $")
-        if not split_series_values(series):
+        names = split_series_values(series)
+        if not names:
             raise commands.BadArgument("Provide at least one series name to wish for.")
-        return series, threshold
+        return names, threshold
 
     async def _save_series_bundle(
         self, bundle: MudaeSeriesBundle, *, guild_id: int | None = None
-    ) -> int:
+    ) -> _SeriesSave:
         """Persist a scraped bundle and its series entries.
 
         The bundle row is shared across all users in a guild, while each
@@ -1707,135 +1544,55 @@ class Mudae(SphereCog):
         if destination_guild is None or not self.bot.db_cache.guild_tracking_enabled(
             destination_guild, "mudae"
         ):
-            return 0
-        pool = self.bot.pool
-        bundle_row: Any = None
-        fetchrow = getattr(pool, "fetchrow", None)
-        if callable(fetchrow):
-            try:
-                bundle_row = await cast(Any, fetchrow)(
-                    """
-                    INSERT INTO mudae_series_bundles (
-                        guild_id, source_guild_id, source_channel_id,
-                        source_message_id, bundle_name, bundle_key,
-                        latest_page, latest_total_pages, latest_message_id,
-                        updated_at
-                    )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
-                    ON CONFLICT (guild_id, bundle_key) DO UPDATE SET
-                        source_guild_id = COALESCE(EXCLUDED.source_guild_id,
-                                                   mudae_series_bundles.source_guild_id),
-                        source_channel_id = COALESCE(EXCLUDED.source_channel_id,
-                                                    mudae_series_bundles.source_channel_id),
-                        source_message_id = COALESCE(EXCLUDED.source_message_id,
-                                                    mudae_series_bundles.source_message_id),
-                        latest_page = EXCLUDED.latest_page,
-                        latest_total_pages = EXCLUDED.latest_total_pages,
-                        latest_message_id = EXCLUDED.latest_message_id,
-                        updated_at = now()
-                    RETURNING id
-                    """,
-                    destination_guild,
-                    bundle.guild_id,
-                    bundle.channel_id,
-                    bundle.message_id,
-                    bundle.name,
-                    bundle.bundle_key,
-                    bundle.page,
-                    bundle.pages,
-                    bundle.message_id,
-                )
-            except Exception as exc:
-                self._debug("Could not persist Mudae series bundle: %s", exc)
-        if bundle_row is None:
-            try:
-                await pool.execute(
-                    """
-                    INSERT INTO mudae_series_bundles (
-                        guild_id, source_guild_id, source_channel_id,
-                        source_message_id, bundle_name, bundle_key,
-                        latest_page, latest_total_pages, latest_message_id
-                    )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                    ON CONFLICT (guild_id, bundle_key) DO UPDATE SET
-                        latest_page = EXCLUDED.latest_page,
-                        latest_total_pages = EXCLUDED.latest_total_pages,
-                        latest_message_id = EXCLUDED.latest_message_id,
-                        updated_at = now()
-                    """,
-                    destination_guild,
-                    bundle.guild_id,
-                    bundle.channel_id,
-                    bundle.message_id,
-                    bundle.name,
-                    bundle.bundle_key,
-                    bundle.page,
-                    bundle.pages,
-                    bundle.message_id,
-                )
-                fetchval = getattr(pool, "fetchval", None)
-                if callable(fetchval):
-                    bundle_row = await cast(Any, fetchval)(
-                        """
-                        SELECT id FROM mudae_series_bundles
-                        WHERE guild_id = $1 AND bundle_key = $2
-                        """,
-                        destination_guild,
-                        bundle.bundle_key,
-                    )
-            except Exception as exc:
-                self._debug("Could not persist Mudae series bundle: %s", exc)
-        bundle_id = (
-            self._row_value(bundle_row, "id") if bundle_row is not None else None
-        )
-        if bundle_id is None and isinstance(bundle_row, (int, str)):
-            bundle_id = bundle_row
-        try:
-            bundle_id = int(bundle_id) if bundle_id is not None else None
-        except (TypeError, ValueError):
-            bundle_id = None
-        if bundle_id is None:
-            # The insert may still have succeeded with a lightweight pool
-            # double that cannot return rows.  Report entries as persisted
-            # only when their parent ID is known.
-            return 0
+            return _SeriesSave(tracking_disabled=True)
+        if not bundle.entries:
+            return _SeriesSave()
 
-        saved = 0
+        pool = self.bot.pool
+        try:
+            bundle_id = await pool.fetchval(
+                """
+                INSERT INTO mudae_series_bundles (
+                    guild_id, source_guild_id, source_channel_id,
+                    source_message_id, bundle_name, bundle_key,
+                    latest_page, latest_total_pages, latest_message_id,
+                    updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+                ON CONFLICT (guild_id, bundle_key) DO UPDATE SET
+                    source_guild_id = COALESCE(EXCLUDED.source_guild_id,
+                                               mudae_series_bundles.source_guild_id),
+                    source_channel_id = COALESCE(EXCLUDED.source_channel_id,
+                                                mudae_series_bundles.source_channel_id),
+                    source_message_id = COALESCE(EXCLUDED.source_message_id,
+                                                mudae_series_bundles.source_message_id),
+                    latest_page = EXCLUDED.latest_page,
+                    latest_total_pages = EXCLUDED.latest_total_pages,
+                    latest_message_id = EXCLUDED.latest_message_id,
+                    updated_at = now()
+                RETURNING id
+                """,
+                destination_guild,
+                bundle.guild_id,
+                bundle.channel_id,
+                bundle.message_id,
+                bundle.name,
+                bundle.bundle_key,
+                bundle.page,
+                bundle.pages,
+                bundle.message_id,
+            )
+            if bundle_id is None:
+                raise RuntimeError("The bundle upsert returned no ID.")
+        except Exception as exc:
+            self._debug("Could not persist Mudae series bundle: %s", exc)
+            return _SeriesSave(failed=len(bundle.entries))
+
+        result = _SeriesSave()
         for position, entry in enumerate(bundle.entries, 1):
             try:
-                # A scrape is append-only: an edited or repeated page must
-                # not replace an existing series or inflate the "saved"
-                # count.  ``RETURNING`` gives us an atomic inserted/not
-                # inserted result even when two gateway events arrive close
-                # together.
-                fetchval = getattr(pool, "fetchval", None)
-                if callable(fetchval):
-                    inserted_id = await cast(Any, fetchval)(
-                        """
-                        INSERT INTO mudae_series (
-                            bundle_id, series_name, normalized_name, character_count,
-                            source_guild_id, source_channel_id, source_message_id,
-                            source_page, source_entry, updated_at
-                        )
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
-                        ON CONFLICT (bundle_id, normalized_name) DO NOTHING
-                        RETURNING id
-                        """,
-                        bundle_id,
-                        entry.name,
-                        entry.normalized_name,
-                        entry.character_count,
-                        bundle.guild_id,
-                        bundle.channel_id,
-                        bundle.message_id,
-                        getattr(entry, "page", None) or bundle.page,
-                        getattr(entry, "position", None) or position,
-                    )
-                    if inserted_id is not None:
-                        saved += 1
-                    continue
-
-                status = await pool.execute(
+                # A conflict is a previously saved entry, not a failed write.
+                inserted_id = await pool.fetchval(
                     """
                     INSERT INTO mudae_series (
                         bundle_id, series_name, normalized_name, character_count,
@@ -1844,6 +1601,7 @@ class Mudae(SphereCog):
                     )
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
                     ON CONFLICT (bundle_id, normalized_name) DO NOTHING
+                    RETURNING id
                     """,
                     bundle_id,
                     entry.name,
@@ -1855,28 +1613,36 @@ class Mudae(SphereCog):
                     getattr(entry, "page", None) or bundle.page,
                     getattr(entry, "position", None) or position,
                 )
-                # asyncpg returns ``INSERT 0 1`` for a new row and
-                # ``INSERT 0 0`` for a conflict.  Lightweight test doubles
-                # may return None; treating that as inserted preserves their
-                # historical behaviour while production remains atomic.
-                if status is None or str(status).rsplit(" ", 1)[-1] == "1":
-                    saved += 1
+                if inserted_id is not None:
+                    result.saved += 1
             except Exception as exc:
+                result.failed += 1
                 self._debug("Could not persist Mudae series %r: %s", entry.name, exc)
-        return saved
+        return result
 
     @staticmethod
-    def _series_scrape_status(bundle: MudaeSeriesBundle, saved: int) -> str:
+    def _series_scrape_status(bundle: MudaeSeriesBundle, result: _SeriesSave) -> str:
         """Build the acknowledgement for a manual bundle scrape."""
 
+        if result.tracking_disabled:
+            return (
+                "Mudae tracking is disabled or unavailable here. No series were saved."
+            )
+        if not bundle.entries:
+            return "I could not find any series on that bundle page."
         bundle_name = discord.utils.escape_markdown(bundle.name)
         page = (
             f" (page {bundle.page}/{bundle.pages})"
             if bundle.page and bundle.pages
             else ""
         )
-        if saved:
-            return f"Saved **{saved}** series from **{bundle_name}**{page}."
+        if result.failed:
+            return (
+                f"Saved **{result.saved}** series from **{bundle_name}**{page}. "
+                f"Failed to save **{result.failed}**. Please try again."
+            )
+        if result.saved:
+            return f"Saved **{result.saved}** series from **{bundle_name}**{page}."
         return f"Everything on that page has already been saved from **{bundle_name}**{page}."
 
     async def _fetch_scraped_series_catalog(
@@ -2024,6 +1790,16 @@ class Mudae(SphereCog):
             await self._fetch_scraped_series_catalog()
         )
 
+        def create_view() -> SeriesListView:
+            return SeriesListView(
+                ctx,
+                bundles,
+                total_series=total_series,
+                total_bundles=total_bundles,
+                highest_guilds=highest_guilds,
+                initial_page=initial_page,
+            )
+
         initial_page = 0
         if query and query.strip():
             match = await asyncio.to_thread(self._catalog_match, query, bundles)
@@ -2038,17 +1814,6 @@ class Mudae(SphereCog):
             initial_page, name, fuzzy = match
             if fuzzy:
                 prompt = f"Did you mean **{discord.utils.escape_markdown(name)}**?"
-
-                def create_view() -> SeriesListView:
-                    return SeriesListView(
-                        ctx,
-                        bundles,
-                        total_series=total_series,
-                        total_bundles=total_bundles,
-                        highest_guilds=highest_guilds,
-                        initial_page=initial_page,
-                    )
-
                 confirmation = SeriesListConfirmationView(ctx, prompt, create_view)
                 confirmation.message = await ctx.send(
                     view=confirmation,
@@ -2057,14 +1822,7 @@ class Mudae(SphereCog):
                 )
                 return
 
-        view = SeriesListView(
-            ctx,
-            bundles,
-            total_series=total_series,
-            total_bundles=total_bundles,
-            highest_guilds=highest_guilds,
-            initial_page=initial_page,
-        )
+        view = create_view()
         await view.start(ephemeral=getattr(ctx, "interaction", None) is not None)
 
     async def _scrape_series_command(self, ctx: Context) -> None:
@@ -2084,16 +1842,20 @@ class Mudae(SphereCog):
             raise commands.BadArgument(
                 "I could not find a Mudae `$imab` bundle in your reply or the last 10 messages."
             )
-        saved = await self._save_series_bundle(bundle)
+        result = await self._save_series_bundle(bundle)
         response = await ctx.send(
-            self._series_scrape_status(bundle, saved),
+            self._series_scrape_status(bundle, result),
             allowed_mentions=discord.AllowedMentions.none(),
         )
-        if bundle.message_id is not None and response is not None:
+        if (
+            not result.tracking_disabled
+            and bundle.message_id is not None
+            and response is not None
+        ):
             self._series_scrape_responses[int(bundle.message_id)] = response
 
     async def _update_series_scrape_response(
-        self, bundle: MudaeSeriesBundle, saved: int
+        self, bundle: MudaeSeriesBundle, result: _SeriesSave
     ) -> None:
         """Refresh a manual scrape acknowledgement after a bundle edit."""
 
@@ -2104,7 +1866,7 @@ class Mudae(SphereCog):
             return
         try:
             await response.edit(
-                content=self._series_scrape_status(bundle, saved),
+                content=self._series_scrape_status(bundle, result),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
@@ -2193,14 +1955,13 @@ class Mudae(SphereCog):
             else None
         )
         try:
-            source_id = parse_source_guild_id(source_value)
-            validate_copy_scope(
-                source_id,
+            source_id, destination_id = validate_copy_scope(
+                source_value,
                 destination_id,
                 available_guild_ids=visible_ids,
             )
             canonical = parse_copy_mode(mode)
-        except (InvalidSourceGuild, SameWishCopyGuild, ValueError) as exc:
+        except ValueError as exc:
             raise commands.BadArgument(str(exc)) from exc
 
         rows = await self.bot.pool.fetch(
@@ -2222,13 +1983,12 @@ class Mudae(SphereCog):
         destination_wishes = self._mudae_wishes.setdefault(
             (destination_id, ctx.author.id), _MudaeWishes()
         )
-        fetchval = getattr(self.bot.pool, "fetchval", None)
         for row in prepared:
             values = row.insert_values(
                 destination_guild_id=destination_id,
                 user_id=ctx.author.id,
             )
-            await self.bot.pool.execute(
+            copied_id = await self.bot.pool.fetchval(
                 """
                 INSERT INTO mudae_wishes (
                     guild_id, user_id, wish_type, wish_value, kakera_threshold,
@@ -2239,6 +1999,7 @@ class Mudae(SphereCog):
                 ON CONFLICT (guild_id, user_id, wish_type, wish_value)
                 DO UPDATE SET kakera_threshold = EXCLUDED.kakera_threshold,
                               updated_at = now()
+                RETURNING id
                 """,
                 values["guild_id"],
                 values["user_id"],
@@ -2248,40 +2009,23 @@ class Mudae(SphereCog):
                 row.source_guild_id,
                 row.source_created_at,
             )
-            if row.wish_type in {"series", "series_kakera"} and callable(fetchval):
-                try:
-                    copied_id = await cast(Any, fetchval)(
-                        """
-                        SELECT id FROM mudae_wishes
-                        WHERE guild_id = $1 AND user_id = $2
-                          AND wish_type = $3 AND wish_value = $4
-                        """,
-                        destination_id,
-                        ctx.author.id,
-                        row.wish_type,
-                        row.wish_value,
+            if row.wish_type in {"series", "series_kakera"}:
+                if copied_id is None:
+                    raise commands.BadArgument(
+                        "I could not confirm the copied series wish. Please retry."
                     )
-                    if copied_id is not None:
-                        destination_wishes.series_ids[int(copied_id)] = row.wish_value
-                        destination_wishes.series_id_types[int(copied_id)] = (
-                            row.wish_type
-                        )
-                except Exception:
-                    pass
-        # Avoid a full reload for a copy: add the prepared rows to the same
-        # cache the listener reads from.
-        wishes = destination_wishes
-        for row in prepared:
+                destination_wishes.series_ids[copied_id] = row.wish_value
+                destination_wishes.series_id_types[copied_id] = row.wish_type
             if row.wish_type == "character":
-                wishes.characters.add(row.wish_value)
+                destination_wishes.characters.add(row.wish_value)
             elif row.wish_type == "series":
-                wishes.series.add(row.wish_value)
+                destination_wishes.series.add(row.wish_value)
             elif row.wish_type == "series_kakera":
-                wishes.series_kakera[row.wish_value] = {
+                destination_wishes.series_kakera[row.wish_value] = {
                     int(row.kakera_threshold or MIN_WISHKAKERA)
                 }
             elif row.wish_type == "kakera":
-                wishes.kakera.add(int(row.wish_value))
+                destination_wishes.kakera.add(int(row.wish_value))
         await ctx.send(
             f"Copied **{len(prepared)}** Mudae wish(es) from server `{source_id}`.",
             allowed_mentions=discord.AllowedMentions.none(),
@@ -2402,21 +2146,25 @@ class Mudae(SphereCog):
         text = series.strip()
         if not text:
             raise commands.BadArgument("Provide a series name to unwish.")
-        if text.isdecimal():
+        if text.isdecimal() and len(text) <= 19 and int(text) < 2**63:
             wish_id = int(text)
-            wishes = self._wishes_for(ctx)
-            normalized = wishes.series_ids.get(wish_id)
-            if normalized is not None:
-                wish_type = wishes.series_id_types.get(wish_id, "series")
-                await self.bot.pool.execute(
-                    """
-                    DELETE FROM mudae_wishes
-                    WHERE guild_id = $1 AND user_id = $2 AND id = $3
-                    """,
-                    ctx.guild.id,
-                    ctx.author.id,
-                    wish_id,
-                )
+            # A database-backed list may show a wish not present in this process's
+            # cache. Scope the delete to series, then fall back to a numeric title.
+            row = await self.bot.pool.fetchrow(
+                """
+                DELETE FROM mudae_wishes
+                WHERE guild_id = $1 AND user_id = $2 AND id = $3
+                  AND wish_type IN ('series', 'series_kakera')
+                RETURNING wish_type, wish_value
+                """,
+                ctx.guild.id,
+                ctx.author.id,
+                wish_id,
+            )
+            if row is not None:
+                wishes = self._wishes_for(ctx)
+                normalized = normalize_wish(row["wish_value"])
+                wish_type = row["wish_type"]
                 if wish_type == "series_kakera":
                     wishes.series_kakera.pop(normalized, None)
                 else:
@@ -2796,13 +2544,6 @@ class Mudae(SphereCog):
     async def mudae_copy_all(self, ctx: Context, serverid: str) -> None:
         await self._copy_wishes(ctx, "all", serverid)
 
-    @staticmethod
-    def _parse_mudae_roll(embed: discord.Embed) -> tuple[str, str, int | None] | None:
-        parsed = parse_mudae_embed(embed)
-        if parsed is None:
-            return None
-        return parsed.character, parsed.series or "", parsed.kakera
-
     async def _award_mudae_kakera_exchange(
         self, message: discord.Message, gift: MudaeKakeraGift
     ) -> bool:
@@ -2913,7 +2654,7 @@ class Mudae(SphereCog):
         messages that happen to contain ``kakera`` from minting Coins.
         """
 
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         guild = getattr(message, "guild", None)
         if guild is None or getattr(guild, "id", None) != SUPPORT_GUILD_ID:
@@ -2933,7 +2674,7 @@ class Mudae(SphereCog):
     ) -> None:
         """Keep the supporter badge/reward in sync with boost changes."""
 
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         guild = getattr(after, "guild", None) or getattr(before, "guild", None)
         if guild is None or getattr(guild, "id", None) != SUPPORT_GUILD_ID:
@@ -2947,9 +2688,18 @@ class Mudae(SphereCog):
             return
         await self._sync_supporter_member(after)
 
+    @commands.Cog.listener("on_raw_member_remove")
+    async def _support_booster_left(self, event: discord.RawMemberRemoveEvent) -> None:
+        if (
+            event.guild_id == SUPPORT_GUILD_ID
+            and not self.bot.is_legacy_bot
+            and is_supporter(self.bot, event.user.id)
+        ):
+            await self._set_supporter_badge(event.user.id, active=False)
+
     @commands.Cog.listener("on_message")
     async def _mudae_wish_listener(self, message: discord.Message) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(message):
             return
@@ -2959,9 +2709,6 @@ class Mudae(SphereCog):
             return
         if message.author.id == MudaeID:
             self._cache_recent_claim_message(message)
-        # ``$imab`` is opt-in per server.  Handle it before ordinary character
-        # spawn parsing; the bundle parser has a strict ``(Bundle)`` guard so
-        # information/profile embeds cannot be scraped accidentally.
         scraper = getattr(self, "_mudae_series_scraper", None)
         if scraper is not None and scraper.is_enabled(message.guild.id):
             bundle = scraper.handle_message(message)
@@ -3050,7 +2797,7 @@ class Mudae(SphereCog):
     ) -> None:
         """Record an unclaimed Mudae card when a member claims it."""
 
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         guild = getattr(after, "guild", None) or getattr(before, "guild", None)
         if guild is None or is_operational_guild(guild):
@@ -3079,7 +2826,7 @@ class Mudae(SphereCog):
     ) -> None:
         """Handle claim edits even when Discord did not cache the message."""
 
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         guild_id = getattr(payload, "guild_id", None)
         if guild_id is None or is_operational_guild(guild_id):
@@ -3135,8 +2882,7 @@ class Mudae(SphereCog):
         # A raw payload does not expose reaction users.  Fetch the updated
         # message only after the local transition check has found a likely
         # claim, so ordinary Mudae edits do not add an API request.
-        after_embed = next(iter(after_snapshot.get("embeds") or ()), None)
-        if after_embed is not None and claiming_username(after_embed) is None:
+        if claiming_username(after_snapshot["embeds"][0]) is None:
             channel_id = after_snapshot.get("channel_id")
             channel = self.bot.get_channel(channel_id) if channel_id else None
             fetch_message = getattr(channel, "fetch_message", None)
@@ -3159,7 +2905,7 @@ class Mudae(SphereCog):
     ) -> None:
         """Persist a newly visible page when Mudae edits an ``$imab`` message."""
 
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         guild_id = getattr(payload, "guild_id", None)
         if guild_id is None or is_operational_guild(guild_id):
@@ -3185,7 +2931,7 @@ class Mudae(SphereCog):
         # Only Mudae messages are eligible.  Raw MESSAGE_UPDATE payloads from
         # older Discord gateway versions may omit the author, so verify the
         # message through the cached channel (or one fetch) before using the
-        # synthetic identity required by the strict parser below.
+        # synthetic identity passed to the bundle parser below.
         verified_mudae = False
         updated_message = getattr(payload, "message", None) or getattr(
             payload, "cached_message", None
@@ -3226,9 +2972,6 @@ class Mudae(SphereCog):
             source_author = getattr(source_message, "author", None)
             if getattr(source_author, "id", None) != MudaeID:
                 return
-        # Provide Mudae's verified application id for the strict parser.  The
-        # parser still requires a bundle author title and valid series entries
-        # before anything is persisted.
         message_data = {
             "id": message_id,
             "guild_id": guild_id,
@@ -3246,8 +2989,8 @@ class Mudae(SphereCog):
             # that message still add new entries and refresh the acknowledgement.
             bundle = parse_mudae_bundle_message(message_data)
         if bundle is not None:
-            saved = await self._save_series_bundle(bundle, guild_id=int(guild_id))
-            await self._update_series_scrape_response(bundle, saved)
+            result = await self._save_series_bundle(bundle, guild_id=int(guild_id))
+            await self._update_series_scrape_response(bundle, result)
 
 
 async def setup(bot: Fishie):

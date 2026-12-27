@@ -14,15 +14,12 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 import discord
+from discord.ext import commands
 
-from .wishes import (
-    FOOTER_KAKERA_RE,
-    KAKERA_RE,
-    NON_SPAWN_MARKERS_RE,
-    PAGINATION_FOOTER_RE,
-    _extract_series,
-    parse_mudae_embed,
-)
+from utils.channel_permissions import require_channel_access
+
+from .list_view import MudaeListView, _safe_colour
+from .wishes import _parse_mudae_parts, parse_mudae_embed
 
 if TYPE_CHECKING:
     from extensions.context import Context
@@ -86,31 +83,14 @@ def parse_mudae_spawn(
     footer.  It never treats profile/list/ranking embeds as spawns.
     """
 
-    if not allow_claimed:
-        parsed = parse_mudae_embed(embed)
-        if parsed is None or parsed.kakera is None:
-            return None
-        return MudaeSpawn(parsed.character, parsed.series, int(parsed.kakera))
-
-    character, description, footer = _embed_parts(embed)
-    if character is None:
+    parsed = (
+        _parse_mudae_parts(*_embed_parts(embed), allow_claimed=True)
+        if allow_claimed
+        else parse_mudae_embed(embed)
+    )
+    if parsed is None or parsed.kakera is None:
         return None
-    if NON_SPAWN_MARKERS_RE.search(description):
-        return None
-    if footer and PAGINATION_FOOTER_RE.fullmatch(footer):
-        return None
-
-    match = KAKERA_RE.search(description)
-    if match:
-        kakera_text = match.group(1) or match.group(2)
-        kakera = int(kakera_text.replace(",", ""))
-    else:
-        footer_match = FOOTER_KAKERA_RE.search(footer)
-        kakera = int(footer_match.group(1).replace(",", "")) if footer_match else None
-    if kakera is None:
-        return None
-
-    return MudaeSpawn(character, _extract_series(description, footer), kakera)
+    return MudaeSpawn(parsed.character, parsed.series, parsed.kakera)
 
 
 def claiming_username(embed: object) -> str | None:
@@ -177,18 +157,15 @@ def claim_transition(
     if new is None or new.character.casefold() != old.character.casefold():
         return None
 
-    # A cached before message can still include a reaction object with a zero
-    # count.  Compare both total counts and emoji/count signatures so a claim
-    # is detected when Mudae's gateway payload only includes the changed one.
+    # Include the emoji identity as well as counts: even zero-count entries
+    # can change when Mudae edits a card.
     old_reactions = tuple(
         _reaction_key(r) for r in (_value(before, "reactions", ()) or ())
     )
     new_reactions = tuple(
         _reaction_key(r) for r in (_value(after, "reactions", ()) or ())
     )
-    reaction_added = (
-        reaction_count(after) > reaction_count(before) or old_reactions != new_reactions
-    )
+    reaction_added = old_reactions != new_reactions
     footer_claim = claiming_username(after_embed) is not None
     if not reaction_added and not footer_claim:
         return None
@@ -200,15 +177,7 @@ def claim_transition(
     return old, new
 
 
-def _safe_colour(ctx: Context) -> discord.Colour | int:
-    value = getattr(ctx, "embedcolor", None)
-    if value is None:
-        bot = getattr(ctx, "bot", None)
-        value = getattr(bot, "embedcolor", discord.Colour.blurple())
-    return value
-
-
-class RecentClaimsView(discord.ui.LayoutView):
+class RecentClaimsView(MudaeListView):
     """Paginate recent claims, ten entries per page."""
 
     PAGE_SIZE = 10
@@ -220,12 +189,10 @@ class RecentClaimsView(discord.ui.LayoutView):
         *,
         timeout: float = 300,
     ) -> None:
-        super().__init__(timeout=timeout)
-        self.ctx = ctx
+        super().__init__(ctx, timeout=timeout)
+        self._edit_options = {}
+        self.ephemeral = ctx.interaction is not None
         self.claims = tuple(claims)
-        self.page = 0
-        self.message: discord.Message | None = None
-        self._buttons: list[discord.ui.Button] = []
         self._render()
 
     @property
@@ -238,8 +205,44 @@ class RecentClaimsView(discord.ui.LayoutView):
             value = value.replace(tzinfo=timezone.utc)
         return discord.utils.format_dt(value, "R")
 
-    def _render(self) -> None:
-        self.clear_items()
+    def _visible_claims(self) -> tuple[RecentClaim, ...]:
+        ctx = self.ctx
+        guild = ctx.guild
+        cache = ctx.bot.db_cache
+        if not guild or not cache.guild_tracking_enabled(guild.id, "mudae"):
+            return ()
+        viewer = guild.get_member(ctx.author.id)
+        if not viewer or not (
+            cache.guild_history_is_public(guild.id)
+            or (self.ephemeral and cache.guild_history_visible_to(guild, viewer.id))
+        ):
+            return ()
+        readable = set()
+        for channel_id in {claim.channel_id for claim in self.claims}:
+            if not self.ephemeral and channel_id != ctx.channel.id:
+                continue
+            try:
+                require_channel_access(
+                    viewer,
+                    guild.get_channel_or_thread(channel_id),
+                    "read_message_history",
+                )
+            except commands.CommandError:
+                continue
+            readable.add(channel_id)
+        return tuple(
+            claim
+            for claim in self.claims
+            if claim.channel_id in readable
+            and not cache.user_tracking_opted_out(claim.claiming_user_id, "mudae")
+            and (
+                cache.user_history_is_public(claim.claiming_user_id)
+                or (self.ephemeral and viewer.id == claim.claiming_user_id)
+            )
+        )
+
+    def _render_page(self) -> None:
+        self.claims = self._visible_claims()
         self.page %= self.page_count
         start = self.page * self.PAGE_SIZE
         page_claims = self.claims[start : start + self.PAGE_SIZE]
@@ -259,7 +262,11 @@ class RecentClaimsView(discord.ui.LayoutView):
                     f"{self._timestamp(claim.claimed_at)} · <#{claim.channel_id}>"
                 )
         else:
-            lines.append("No recent claims recorded.")
+            lines.append("No recent claims to show.")
+        if not self.ephemeral:
+            lines.append(
+                "-# This channel only. Use `/mudae recent-claimed` for a private list."
+            )
         lines.extend(("", f"-# Page {self.page + 1}/{self.page_count}"))
         self.add_item(
             discord.ui.Container(
@@ -268,40 +275,8 @@ class RecentClaimsView(discord.ui.LayoutView):
             )
         )
 
-        previous = discord.ui.Button(
-            label="<",
-            style=discord.ButtonStyle.secondary,
-            disabled=self.page_count <= 1,
-        )
-        next_button = discord.ui.Button(
-            label=">",
-            style=discord.ButtonStyle.secondary,
-            disabled=self.page_count <= 1,
-        )
-
-        async def previous_callback(interaction: discord.Interaction) -> None:
-            self.page = (self.page - 1) % self.page_count
-            await self._edit_from_interaction(interaction)
-
-        async def next_callback(interaction: discord.Interaction) -> None:
-            self.page = (self.page + 1) % self.page_count
-            await self._edit_from_interaction(interaction)
-
-        previous.callback = previous_callback
-        next_button.callback = next_callback
-        self._buttons = [previous, next_button]
-        self.add_item(discord.ui.ActionRow(previous, next_button))
-
-    async def _edit_from_interaction(self, interaction: discord.Interaction) -> None:
-        self._render()
-        if interaction.response.is_done():
-            if self.message is not None:
-                await self.message.edit(view=self)
-            return
-        await interaction.response.edit_message(view=self)
-
-    async def start(self, *, ephemeral: bool = False) -> None:
-        self.message = await self.ctx.send(view=self, ephemeral=ephemeral)
+    async def start(self) -> None:
+        await super().start(ephemeral=self.ephemeral)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.ctx.author.id:
@@ -312,13 +287,8 @@ class RecentClaimsView(discord.ui.LayoutView):
         return False
 
     async def on_timeout(self) -> None:
-        for button in self._buttons:
-            button.disabled = True
-        if self.message is not None:
-            try:
-                await self.message.edit(view=self)
-            except discord.HTTPException:
-                pass
+        self._render()
+        await super().on_timeout()
 
 
 __all__ = [

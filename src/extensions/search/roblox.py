@@ -6,7 +6,7 @@ import json
 import re
 import shlex
 from io import BytesIO
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from urllib.parse import urljoin
 
 import aiohttp
@@ -14,7 +14,6 @@ import discord
 from defusedxml import ElementTree as ET
 from discord import app_commands
 from discord.ext import commands
-from discord.utils import escape_markdown
 
 from core import Cog
 from extensions.context import Context
@@ -22,10 +21,12 @@ from utils import (
     ROBLOX_ASSET_RE,
     LayoutPager,
     LayoutPageSource,
+    delete_panel,
     read_bounded_response,
     validate_connected_peer,
     validate_public_url,
 )
+from utils.formats import component_text as _roblox_text
 from utils.paths import FILES_ROOT
 
 if TYPE_CHECKING:
@@ -130,14 +131,6 @@ def _parse_roblox_item_query(argument: str) -> tuple[str, dict[str, Any]]:
     if not item_query:
         raise commands.BadArgument("Give me a Roblox item name, ID, or URL.")
     return item_query, filters
-
-
-def _roblox_text(value: object, limit: int = 1_200) -> str:
-    """Escape Roblox text before putting it into a Components V2 view."""
-    text = discord.utils.escape_mentions(escape_markdown(str(value or ""))).strip()
-    if len(text) > limit:
-        text = text[: limit - 1].rsplit(" ", 1)[0].rstrip() + "…"
-    return text
 
 
 def _roblox_friend_text(value: object, limit: int = 1_200) -> str:
@@ -301,7 +294,80 @@ class RobloxPageModal(discord.ui.Modal, title="Jump to page"):
             )
 
 
-class RobloxOutfitPaginator(discord.ui.LayoutView):
+class _RobloxPaginator(discord.ui.LayoutView):
+    """Author-only wrapping controls shared by Roblox profile pages."""
+
+    def __init__(
+        self,
+        ctx: Context,
+        cog: Roblox,
+        profile: dict[str, Any],
+        *,
+        container: discord.ui.Container,
+        profile_button: discord.ui.Button,
+        denial: str,
+        timeout: int,
+    ) -> None:
+        super().__init__(timeout=timeout)
+        self.ctx = ctx
+        self.cog = cog
+        self.profile = profile
+        self.page = 0
+        self.message: discord.Message | None = None
+        self.container = container
+        self.profile_button = profile_button
+        self.denial = denial
+        self.previous = discord.ui.Button(label="<", style=discord.ButtonStyle.secondary)
+        self.next = discord.ui.Button(label=">", style=discord.ButtonStyle.secondary)
+        self.page_button = discord.ui.Button(label="#", style=discord.ButtonStyle.secondary)
+        self.delete_button = discord.ui.Button(
+            label="\U0001f5d1\ufe0f", style=discord.ButtonStyle.secondary
+        )
+        self.previous.callback = self._previous
+        self.next.callback = self._next
+        self.page_button.callback = self._jump_page
+        self.delete_button.callback = self._delete
+        self.controls = (self.previous, self.next, self.page_button, self.delete_button)
+        self.add_item(container)
+        self.add_item(discord.ui.ActionRow(*self.controls, self.profile_button))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self.ctx.author.id:
+            return True
+        await interaction.response.send_message(
+            self.denial, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+        return False
+
+    async def on_timeout(self) -> None:
+        # Page loads never re-enable these controls, even if they finish late.
+        for button in self.controls:
+            button.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(
+                    view=self, allowed_mentions=discord.AllowedMentions.none()
+                )
+            except discord.HTTPException:
+                pass
+
+    async def _change_page(self, interaction: discord.Interaction, change: int) -> None:
+        raise NotImplementedError
+
+    async def _previous(self, interaction: discord.Interaction) -> None:
+        await self._change_page(interaction, -1)
+
+    async def _next(self, interaction: discord.Interaction) -> None:
+        await self._change_page(interaction, 1)
+
+    async def _jump_page(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(RobloxPageModal(self))
+
+    async def _delete(self, interaction: discord.Interaction) -> None:
+        await delete_panel(self, interaction)
+
+
+class RobloxOutfitPaginator(_RobloxPaginator):
     """Components V2 paginator showing one saved Roblox outfit at a time."""
 
     def __init__(
@@ -311,60 +377,26 @@ class RobloxOutfitPaginator(discord.ui.LayoutView):
         profile: dict[str, Any],
         outfits: list[dict[str, Any]],
     ) -> None:
-        super().__init__(timeout=300)
-        self.ctx = ctx
-        self.cog = cog
-        self.profile = profile
         self.outfits = outfits
         self.index = 0
-        self.page = 0
-        self.message: discord.Message | None = None
         self.cache: dict[int, tuple[dict[str, Any] | None, str | None]] = {}
         self.details_display = discord.ui.TextDisplay("")
         self.media: discord.ui.MediaGallery | None = None
         self.footer = discord.ui.TextDisplay("")
         self.footer_added = False
-        self.container = discord.ui.Container(
-            self.details_display, accent_color=self.ctx.bot.embedcolor
+        super().__init__(
+            ctx, cog, profile,
+            container=discord.ui.Container(
+                self.details_display, accent_color=ctx.bot.embedcolor
+            ),
+            profile_button=discord.ui.Button(
+                label="Open profile",
+                style=discord.ButtonStyle.link,
+                url=f"https://www.roblox.com/users/{int(profile['id'])}/profile",
+            ),
+            denial="Only the person who requested these outfits can use the controls.",
+            timeout=300,
         )
-        self.previous = discord.ui.Button(
-            label="<", style=discord.ButtonStyle.secondary
-        )
-        self.next = discord.ui.Button(label=">", style=discord.ButtonStyle.secondary)
-        self.page_button = discord.ui.Button(
-            label="#", style=discord.ButtonStyle.secondary
-        )
-        self.delete_button = discord.ui.Button(
-            label="\U0001f5d1\ufe0f", style=discord.ButtonStyle.secondary
-        )
-        self.profile_button = discord.ui.Button(
-            label="Open profile",
-            style=discord.ButtonStyle.link,
-            url=f"https://www.roblox.com/users/{int(profile['id'])}/profile",
-        )
-        self.previous.callback = self._previous
-        self.next.callback = self._next
-        self.page_button.callback = self._jump_page
-        self.delete_button.callback = self._delete
-        self.add_item(self.container)
-        self.add_item(
-            discord.ui.ActionRow(
-                self.previous,
-                self.next,
-                self.page_button,
-                self.delete_button,
-                self.profile_button,
-            )
-        )
-        self._render_navigation()
-
-    def _render_navigation(self) -> None:
-        # Previous/next navigation wraps around.  Only an empty result set
-        # should leave these controls unavailable, while normal edge pages
-        # remain clickable so the user can cycle back to the other end.
-        has_outfits = bool(self.outfits)
-        self.previous.disabled = not has_outfits
-        self.next.disabled = not has_outfits
 
     @property
     def page_count(self) -> int:
@@ -444,7 +476,7 @@ class RobloxOutfitPaginator(discord.ui.LayoutView):
                 self.cog._roblox_json(
                     "GET", f"https://avatar.roblox.com/v3/outfits/{outfit_id}/details"
                 ),
-                self.cog._roblox_outfit_thumbnail(outfit_id),
+                self.cog._roblox_thumbnail(outfit_id, path="outfits", id_key="userOutfitIds"),
             )
             cached = (
                 details if isinstance(details, dict) else None,
@@ -467,47 +499,12 @@ class RobloxOutfitPaginator(discord.ui.LayoutView):
         if not self.footer_added:
             self.container.add_item(self.footer)
             self.footer_added = True
-        self._render_navigation()
 
     async def load_page(self) -> None:
         self.index = self.page
         await self.load_current()
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.ctx.author.id:
-            return True
-        await interaction.response.send_message(
-            "Only the person who requested these outfits can use the controls.",
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        return False
-
-    async def on_timeout(self) -> None:
-        for button in (
-            self.previous,
-            self.next,
-            self.page_button,
-            self.delete_button,
-        ):
-            button.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(
-                    view=self,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            except discord.HTTPException:
-                pass
-
     async def _change_page(self, interaction: discord.Interaction, change: int) -> None:
-        if not self.outfits:
-            await interaction.response.send_message(
-                "No outfits are available to browse.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
         self.index = (self.index + change) % len(self.outfits)
         self.page = self.index
         await interaction.response.defer()
@@ -518,25 +515,8 @@ class RobloxOutfitPaginator(discord.ui.LayoutView):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
 
-    async def _jump_page(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(RobloxPageModal(self))
 
-    async def _delete(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        if self.message:
-            await self.message.delete()
-        else:
-            await interaction.delete_original_response()
-        self.stop()
-
-    async def _previous(self, interaction: discord.Interaction) -> None:
-        await self._change_page(interaction, -1)
-
-    async def _next(self, interaction: discord.Interaction) -> None:
-        await self._change_page(interaction, 1)
-
-
-class RobloxInventoryPaginator(discord.ui.LayoutView):
+class RobloxInventoryPaginator(_RobloxPaginator):
     """Components V2 paginator for a user's public Roblox inventory."""
 
     PAGE_SIZE = 10
@@ -548,61 +528,28 @@ class RobloxInventoryPaginator(discord.ui.LayoutView):
         profile: dict[str, Any],
         items: list[dict[str, Any]],
     ) -> None:
-        super().__init__(timeout=300)
-        self.ctx = ctx
-        self.cog = cog
-        self.profile = profile
         self.items = items
-        self.page = 0
-        self.message: discord.Message | None = None
         self.details_cache: dict[int, dict[str, Any] | None] = {}
         self.catalog_cache: dict[int, dict[str, Any] | None] = {}
         self.details_display = discord.ui.TextDisplay("")
         self.footer = discord.ui.TextDisplay("")
-        self.container = discord.ui.Container(
-            self.details_display, self.footer, accent_color=self.ctx.bot.embedcolor
+        super().__init__(
+            ctx, cog, profile,
+            container=discord.ui.Container(
+                self.details_display, self.footer, accent_color=ctx.bot.embedcolor
+            ),
+            profile_button=discord.ui.Button(
+                label="Open inventory",
+                style=discord.ButtonStyle.link,
+                url=f"https://www.roblox.com/users/{int(profile['id'])}/profile#!/creations",
+            ),
+            denial="Only the person who requested this inventory can use the controls.",
+            timeout=300,
         )
-        self.previous = discord.ui.Button(
-            label="<", style=discord.ButtonStyle.secondary
-        )
-        self.next = discord.ui.Button(label=">", style=discord.ButtonStyle.secondary)
-        self.page_button = discord.ui.Button(
-            label="#", style=discord.ButtonStyle.secondary
-        )
-        self.delete_button = discord.ui.Button(
-            label="\U0001f5d1\ufe0f", style=discord.ButtonStyle.secondary
-        )
-        profile_url = (
-            f"https://www.roblox.com/users/{int(profile['id'])}/profile#!/creations"
-        )
-        self.profile_button = discord.ui.Button(
-            label="Open inventory", style=discord.ButtonStyle.link, url=profile_url
-        )
-        self.previous.callback = self._previous
-        self.next.callback = self._next
-        self.page_button.callback = self._jump_page
-        self.delete_button.callback = self._delete
-        self.add_item(self.container)
-        self.add_item(
-            discord.ui.ActionRow(
-                self.previous,
-                self.next,
-                self.page_button,
-                self.delete_button,
-                self.profile_button,
-            )
-        )
-        self._render_navigation()
 
     @property
     def page_count(self) -> int:
         return max(1, (len(self.items) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
-
-    def _render_navigation(self) -> None:
-        # Keep both arrows active at the ends so navigation loops from the
-        # final page to the first and vice versa.
-        self.previous.disabled = False
-        self.next.disabled = False
 
     @staticmethod
     def _asset_id(item: dict[str, Any]) -> int | None:
@@ -614,12 +561,9 @@ class RobloxInventoryPaginator(discord.ui.LayoutView):
 
     async def _asset_details(self, asset_id: int) -> dict[str, Any] | None:
         if asset_id not in self.details_cache:
-            try:
-                data = await self.cog._roblox_json(
-                    "GET", f"https://economy.roblox.com/v2/assets/{asset_id}/details"
-                )
-            except commands.CommandError:
-                data = None
+            data = await self.cog._roblox_optional_json(
+                "GET", f"https://economy.roblox.com/v2/assets/{asset_id}/details"
+            )
             self.details_cache[asset_id] = data if isinstance(data, dict) else None
         return self.details_cache[asset_id]
 
@@ -636,19 +580,16 @@ class RobloxInventoryPaginator(discord.ui.LayoutView):
             asset_id for asset_id in asset_ids if asset_id not in self.catalog_cache
         ]
         if missing:
-            try:
-                data = await self.cog._roblox_optional_json(
-                    "POST",
-                    "https://catalog.roblox.com/v1/catalog/items/details",
-                    payload={
-                        "items": [
-                            {"itemType": "Asset", "id": asset_id}
-                            for asset_id in missing
-                        ]
-                    },
-                )
-            except commands.CommandError:
-                data = None
+            data = await self.cog._roblox_optional_json(
+                "POST",
+                "https://catalog.roblox.com/v1/catalog/items/details",
+                payload={
+                    "items": [
+                        {"itemType": "Asset", "id": asset_id}
+                        for asset_id in missing
+                    ]
+                },
+            )
 
             entries = data.get("data", []) if isinstance(data, dict) else []
             by_id: dict[int, dict[str, Any]] = {}
@@ -753,34 +694,6 @@ class RobloxInventoryPaginator(discord.ui.LayoutView):
             + "\n".join(lines)
         )[:4_000]
         self.footer.content = "-# Showing up to 10 items per page · Data from Roblox"
-        self._render_navigation()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.ctx.author.id:
-            return True
-        await interaction.response.send_message(
-            "Only the person who requested this inventory can use the controls.",
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        return False
-
-    async def on_timeout(self) -> None:
-        for button in (
-            self.previous,
-            self.next,
-            self.page_button,
-            self.delete_button,
-        ):
-            button.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(
-                    view=self,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            except discord.HTTPException:
-                pass
 
     async def _change_page(self, interaction: discord.Interaction, change: int) -> None:
         self.page = (self.page + change) % self.page_count
@@ -792,25 +705,8 @@ class RobloxInventoryPaginator(discord.ui.LayoutView):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
 
-    async def _previous(self, interaction: discord.Interaction) -> None:
-        await self._change_page(interaction, -1)
 
-    async def _next(self, interaction: discord.Interaction) -> None:
-        await self._change_page(interaction, 1)
-
-    async def _jump_page(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(RobloxPageModal(self))
-
-    async def _delete(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        if self.message:
-            await self.message.delete()
-        else:
-            await interaction.delete_original_response()
-        self.stop()
-
-
-class RobloxListPaginator(discord.ui.LayoutView):
+class RobloxListPaginator(_RobloxPaginator):
     """Lazy Components V2 paginator for Roblox friends, names, groups, and badges."""
 
     PAGE_SIZE = 10
@@ -831,53 +727,28 @@ class RobloxListPaginator(discord.ui.LayoutView):
         pages: list[list[dict[str, Any]]] | None = None,
         exhausted: bool = False,
     ) -> None:
-        super().__init__(timeout=600)
-        self.ctx = ctx
-        self.cog = cog
-        self.profile = profile
         self.user_id = int(profile["id"])
         self.kind = kind
-        self.page = 0
         self.pages = pages or []
         self.next_cursors: list[str | None] = [None] * len(self.pages)
         self.exhausted = exhausted
         self.primary_group_id: int | None = None
         self._seen_cursors: set[str] = set()
-        self.message: discord.Message | None = None
         self.details = discord.ui.TextDisplay("")
         self.footer = discord.ui.TextDisplay("")
-        self.container = discord.ui.Container(
-            self.details, self.footer, accent_color=self.ctx.bot.embedcolor
+        super().__init__(
+            ctx, cog, profile,
+            container=discord.ui.Container(
+                self.details, self.footer, accent_color=ctx.bot.embedcolor
+            ),
+            profile_button=discord.ui.Button(
+                label="Open profile",
+                style=discord.ButtonStyle.link,
+                url=f"https://www.roblox.com/users/{int(profile['id'])}/profile",
+            ),
+            denial="Only the person who requested this Roblox list can use the controls.",
+            timeout=600,
         )
-        self.previous = discord.ui.Button(
-            label="<", style=discord.ButtonStyle.secondary
-        )
-        self.next = discord.ui.Button(label=">", style=discord.ButtonStyle.secondary)
-        self.page_button = discord.ui.Button(
-            label="#", style=discord.ButtonStyle.secondary
-        )
-        self.delete_button = discord.ui.Button(
-            label="\U0001f5d1\ufe0f", style=discord.ButtonStyle.secondary
-        )
-        profile_url = f"https://www.roblox.com/users/{self.user_id}/profile"
-        self.profile_button = discord.ui.Button(
-            label="Open profile", style=discord.ButtonStyle.link, url=profile_url
-        )
-        self.previous.callback = self._previous
-        self.next.callback = self._next
-        self.page_button.callback = self._jump_page
-        self.delete_button.callback = self._delete
-        self.add_item(self.container)
-        self.add_item(
-            discord.ui.ActionRow(
-                self.previous,
-                self.next,
-                self.page_button,
-                self.delete_button,
-                self.profile_button,
-            )
-        )
-        self._render_navigation()
 
     @property
     def page_count(self) -> int:
@@ -919,12 +790,6 @@ class RobloxListPaginator(discord.ui.LayoutView):
                     break
         self._render()
 
-    def _render_navigation(self) -> None:
-        # Cursor-backed pages can be extended on demand.  Once the end is
-        # known, both arrows still remain available and wrap around.
-        self.previous.disabled = False
-        self.next.disabled = False
-
     @staticmethod
     def _linked(text: str, url: str) -> str:
         return f"[{text}]({url.replace(')', '%29')})"
@@ -960,22 +825,18 @@ class RobloxListPaginator(discord.ui.LayoutView):
             return f"**{index}.** {identity}{status}"
 
         if self.kind == "names":
-            if isinstance(item, str):
-                name = _roblox_text(item, 160)
-                created = None
-            else:
-                name = _roblox_text(
-                    item.get("name") or item.get("username") or "Unknown", 160
-                )
-                created = _roblox_date(item.get("created"))
+            name = _roblox_text(
+                item.get("name") or item.get("username") or "Unknown", 160
+            )
+            created = _roblox_date(item.get("created"))
             suffix = f" · Changed: {created}" if created else ""
             return f"**{index}.** {name}{suffix}"
 
         if self.kind == "groups":
-            group = item.get("group") if isinstance(item.get("group"), dict) else item
-            role = item.get("role") if isinstance(item.get("role"), dict) else {}
+            group = item.get("group")
             if not isinstance(group, dict):
-                group = {}
+                group = item
+            role = item.get("role")
             group_id = group.get("id")
             group_name = _roblox_text(group.get("name") or "Unknown group", 150)
             try:
@@ -995,9 +856,7 @@ class RobloxListPaginator(discord.ui.LayoutView):
             details = [f"{member_count:,} members"]
             if isinstance(role, dict) and role.get("name"):
                 details.append(_roblox_text(role["name"], 100))
-            if group_id_value and group_id_value == getattr(
-                self, "primary_group_id", None
-            ):
+            if group_id_value and group_id_value == self.primary_group_id:
                 details.append("Primary")
             return f"**{index}.** {group_text} · {' · '.join(details)}"
 
@@ -1039,33 +898,10 @@ class RobloxListPaginator(discord.ui.LayoutView):
         self.details.content = "\n".join(lines)[:4_000]
         total = str(self.page_count) if self.exhausted else "?"
         self.footer.content = f"-# Page {self.page + 1}/{total} · Showing up to {self.PAGE_SIZE} per page · Data from Roblox"
-        self._render_navigation()
 
     async def load_page(self) -> None:
         if await self.ensure_page_number(self.page):
             self._render()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.ctx.author.id:
-            return True
-        await interaction.response.send_message(
-            "Only the person who requested this Roblox list can use the controls.",
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        return False
-
-    async def on_timeout(self) -> None:
-        for button in (self.previous, self.next, self.page_button, self.delete_button):
-            button.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(
-                    view=self,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            except discord.HTTPException:
-                pass
 
     async def _change_page(self, interaction: discord.Interaction, change: int) -> None:
         await interaction.response.defer()
@@ -1100,23 +936,6 @@ class RobloxListPaginator(discord.ui.LayoutView):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
 
-    async def _previous(self, interaction: discord.Interaction) -> None:
-        await self._change_page(interaction, -1)
-
-    async def _next(self, interaction: discord.Interaction) -> None:
-        await self._change_page(interaction, 1)
-
-    async def _jump_page(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(RobloxPageModal(self))
-
-    async def _delete(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        if self.message:
-            await self.message.delete()
-        else:
-            await interaction.delete_original_response()
-        self.stop()
-
 
 class RobloxLeaksPageSource(LayoutPageSource):
     """Render Roblox's recently surfaced, not-for-sale catalog entries.
@@ -1144,13 +963,7 @@ class RobloxLeaksPageSource(LayoutPageSource):
         if not page:
             lines.append("No recently surfaced items were returned.")
         for item in page:
-            try:
-                raw_item_id = item.get("id")
-                if raw_item_id is None:
-                    continue
-                item_id = int(str(raw_item_id))
-            except (TypeError, ValueError):
-                continue
+            item_id = int(str(item["id"]))
             name = _roblox_text(item.get("name") or "Unnamed item", 160)
             name = name.replace("[", "\\[").replace("]", "\\]")
             created = _roblox_date(item.get("itemCreatedUtc"))
@@ -1238,8 +1051,6 @@ class Roblox(Cog):
                         "Roblox could not be reached right now. Try again later."
                     )
                 raw = await read_bounded_response(response, max_bytes)
-        except commands.CommandError:
-            raise
         except (aiohttp.ClientError, asyncio.TimeoutError) as error:
             raise commands.CommandError(
                 "Roblox could not be reached right now. Try again later."
@@ -1314,12 +1125,14 @@ class Roblox(Cog):
             raise commands.BadArgument(f"Could not find the Roblox user `{query}`.")
         return profile
 
-    async def _roblox_thumbnail(self, user_id: int) -> str | None:
+    async def _roblox_thumbnail(
+        self, user_id: int, *, path: str = "avatar-headshot", id_key: str = "userIds"
+    ) -> str | None:
         data = await self._roblox_json(
             "GET",
-            "https://thumbnails.roblox.com/v1/users/avatar-headshot",
+            f"https://thumbnails.roblox.com/v1/users/{path}",
             params={
-                "userIds": user_id,
+                id_key: user_id,
                 "size": "420x420",
                 "format": "Png",
                 "isCircular": "false",
@@ -1345,6 +1158,25 @@ class Roblox(Cog):
             )
         except commands.CommandError:
             return None
+
+    @staticmethod
+    def _universe_id(row: dict[str, Any], *keys: str) -> int | None:
+        for key in keys:
+            if row.get(key):
+                try:
+                    return int(row[key])
+                except (TypeError, ValueError):
+                    continue
+        return None
+
+    async def _place_universe_id(self, place_id: int) -> int | None:
+        converted = await self._roblox_optional_json(
+            "GET",
+            f"https://apis.roblox.com/universes/v1/places/{place_id}/universe",
+        )
+        if isinstance(converted, dict):
+            return self._universe_id(converted, "universeId", "universeID", "id")
+        return None
 
     async def _roblox_game_universe_id(self, value: str) -> int:
         """Resolve a Roblox game name, place ID, universe ID, or URL."""
@@ -1372,18 +1204,7 @@ class Roblox(Cog):
                 place_id = candidate
 
         if universe_id is None and place_id is not None:
-            converted = await self._roblox_optional_json(
-                "GET",
-                f"https://apis.roblox.com/universes/v1/places/{place_id}/universe",
-            )
-            if isinstance(converted, dict):
-                for key in ("universeId", "universeID", "id"):
-                    if converted.get(key):
-                        try:
-                            universe_id = int(converted[key])
-                            break
-                        except (TypeError, ValueError):
-                            pass
+            universe_id = await self._place_universe_id(place_id)
             if universe_id is None:
                 place_details = await self._roblox_optional_json(
                     "GET",
@@ -1399,13 +1220,7 @@ class Roblox(Cog):
                     for row in rows:
                         if not isinstance(row, dict):
                             continue
-                        for key in ("universeId", "universeID"):
-                            if row.get(key):
-                                try:
-                                    universe_id = int(row[key])
-                                    break
-                                except (TypeError, ValueError):
-                                    pass
+                        universe_id = self._universe_id(row, "universeId", "universeID")
                         if universe_id is not None:
                             break
 
@@ -1466,31 +1281,16 @@ class Roblox(Cog):
                     candidates[0] if candidates else None,
                 )
                 if isinstance(selected, dict):
-                    for key in ("universeId", "universeID", "id"):
-                        if selected.get(key):
-                            try:
-                                universe_id = int(selected[key])
-                                break
-                            except (TypeError, ValueError):
-                                pass
+                    universe_id = self._universe_id(
+                        selected, "universeId", "universeID", "id"
+                    )
                     if universe_id is None and selected.get("placeId"):
                         try:
                             place_id = int(selected["placeId"])
                         except (TypeError, ValueError):
                             place_id = None
                         if place_id is not None:
-                            converted = await self._roblox_optional_json(
-                                "GET",
-                                f"https://apis.roblox.com/universes/v1/places/{place_id}/universe",
-                            )
-                            if isinstance(converted, dict):
-                                for key in ("universeId", "universeID", "id"):
-                                    if converted.get(key):
-                                        try:
-                                            universe_id = int(converted[key])
-                                            break
-                                        except (TypeError, ValueError):
-                                            pass
+                            universe_id = await self._place_universe_id(place_id)
 
         if universe_id is None:
             raise commands.BadArgument(f"Could not find the Roblox game `{query}`.")
@@ -1878,17 +1678,7 @@ class Roblox(Cog):
                 headers=headers,
             ),
         )
-        labels = (
-            self._roblox_membership_label(validate),
-            self._roblox_membership_label(subscriptions),
-        )
-        if "Plus" in labels:
-            return "Plus"
-        if "Premium" in labels:
-            return "Premium"
-        if "None" in labels:
-            return "None"
-        return None
+        return self._roblox_membership_label((validate, subscriptions))
 
     async def _roblox_admin_status(self, user_id: int) -> str | None:
         """Use Roblox's official badge list to identify administrator accounts."""
@@ -1950,18 +1740,6 @@ class Roblox(Cog):
                     pass
             return None
 
-        visits_text: str | None = visits if isinstance(visits, str) else None
-        visits_value: Any = None
-        if isinstance(visits, dict):
-            visits_value = visits.get("ProfileVisits")
-            if visits_value is None:
-                visits_value = visits.get("profileVisits", visits.get("visits"))
-        if visits_text is None and visits_value is not None:
-            try:
-                visits_text = f"{int(visits_value):,}"
-            except (TypeError, ValueError):
-                visits_text = _roblox_text(visits_value, 80)
-
         primary_group_text: str | None = None
         if isinstance(primary, dict):
             group = primary.get("group")
@@ -1982,10 +1760,10 @@ class Roblox(Cog):
             ("friends", count(friends)),
             ("followers", count(followers)),
             ("following", count(following)),
-            ("visits", visits_text),
-            ("premium", membership if isinstance(membership, str) else None),
+            ("visits", visits),
+            ("premium", membership),
             ("primary_group", primary_group_text),
-            ("admin", admin if isinstance(admin, str) else None),
+            ("admin", admin),
         ):
             if value is not None:
                 stats[key] = value
@@ -1996,7 +1774,6 @@ class Roblox(Cog):
         *,
         title: str,
         url: str,
-        title_suffix: str | None = None,
         description: str | None = None,
         sections: list[str] | None = None,
         media_url: str | None = None,
@@ -2018,10 +1795,7 @@ class Roblox(Cog):
         if not title_link_text:
             title_link_text = "Roblox game"
         safe_title_url = str(url).replace("\\", "%5C").replace(")", "%29")
-        suffix = _roblox_text(title_suffix, 120) if title_suffix else ""
-        title_display = discord.ui.TextDisplay(
-            f"## [{title_link_text}]({safe_title_url}){suffix}"
-        )
+        title_display = discord.ui.TextDisplay(f"## [{title_link_text}]({safe_title_url})")
         children: list[discord.ui.Item] = []
         if media_url and thumbnail:
             section_children: list[discord.ui.Item] = [title_display]
@@ -2074,30 +1848,10 @@ class Roblox(Cog):
             view.add_item(discord.ui.ActionRow(*buttons[:5]))
         return view
 
-    async def _roblox_outfit_thumbnail(self, outfit_id: int) -> str | None:
-        data = await self._roblox_json(
-            "GET",
-            "https://thumbnails.roblox.com/v1/users/outfits",
-            params={
-                "userOutfitIds": outfit_id,
-                "size": "420x420",
-                "format": "Png",
-                "isCircular": "false",
-            },
-        )
-        entries = data.get("data", []) if isinstance(data, dict) else []
-        image = entries[0].get("imageUrl") if entries else None
-        return str(image) if image else None
-
     async def _roblox_list_page(
         self, kind: str, user_id: int, cursor: str | None = None
     ) -> tuple[list[dict[str, Any]], str | None]:
-        """Fetch one page for a Roblox user list.
-
-        Roblox uses the same cursor response shape for friends, username history,
-        and badges. Keeping the request in one helper lets the paginator lazily
-        fetch only the pages the user actually opens.
-        """
+        """Fetch one list page and the cursor for the next page, if any."""
         if kind == "friends":
             # The old /friends endpoint is capped and no longer includes names.
             # /friends/find is the supported cursor-paginated endpoint and
@@ -2142,7 +1896,7 @@ class Roblox(Cog):
                 enriched: list[dict[str, Any]] = []
                 for row in rows:
                     profile = by_id.get(str(row.get("id")), {})
-                    merged = dict(profile) if isinstance(profile, dict) else {}
+                    merged = dict(profile)
                     merged.update(row)
                     enriched.append(merged)
                 rows = enriched
@@ -2466,45 +2220,39 @@ class Roblox(Cog):
         # available here, so never include a creator unless that badge check
         # succeeds. Keep this bounded and cache the result to avoid a request
         # per catalog row on every invocation.
-        admin_check = getattr(self, "_roblox_admin_status", None)
         allowed_admins: set[int] = set()
-        if callable(admin_check):
-            admin_check_fn = cast(Any, admin_check)
-            now = datetime.datetime.now(datetime.timezone.utc)
-            admin_cache = getattr(self, "_roblox_catalog_admin_cache", {})
-            if not isinstance(admin_cache, dict):
-                admin_cache = {}
-            pending: list[int] = []
-            for creator_id in sorted(creator_ids):
-                cached = admin_cache.get(creator_id)
-                if (
-                    isinstance(cached, tuple)
-                    and len(cached) == 2
-                    and isinstance(cached[0], datetime.datetime)
-                    and (now - cached[0]).total_seconds() < 86_400
-                ):
-                    if cached[1] is True:
-                        allowed_admins.add(creator_id)
-                elif len(pending) < 25:
-                    pending.append(creator_id)
-            if pending:
-                results = await asyncio.gather(
-                    *(admin_check_fn(creator_id) for creator_id in pending),
-                    return_exceptions=True,
-                )
-                for creator_id, result in zip(pending, results):
-                    is_admin = result == "Yes"
-                    admin_cache[creator_id] = (now, is_admin)
-                    if is_admin:
-                        allowed_admins.add(creator_id)
-            self._roblox_catalog_admin_cache = admin_cache
+        now = datetime.datetime.now(datetime.timezone.utc)
+        admin_cache = getattr(self, "_roblox_catalog_admin_cache", {})
+        if not isinstance(admin_cache, dict):
+            admin_cache = {}
+        pending: list[int] = []
+        for creator_id in sorted(creator_ids):
+            cached = admin_cache.get(creator_id)
+            if (
+                isinstance(cached, tuple)
+                and len(cached) == 2
+                and isinstance(cached[0], datetime.datetime)
+                and (now - cached[0]).total_seconds() < 86_400
+            ):
+                if cached[1] is True:
+                    allowed_admins.add(creator_id)
+            elif len(pending) < 25:
+                pending.append(creator_id)
+        if pending:
+            results = await asyncio.gather(
+                *(self._roblox_admin_status(creator_id) for creator_id in pending),
+                return_exceptions=True,
+            )
+            for creator_id, result in zip(pending, results):
+                is_admin = result == "Yes"
+                admin_cache[creator_id] = (now, is_admin)
+                if is_admin:
+                    allowed_admins.add(creator_id)
+        self._roblox_catalog_admin_cache = admin_cache
 
         filtered_entries: dict[int, dict[str, Any]] = {}
         for item_id, item in entries.items():
-            try:
-                creator_id = int(str(item.get("creatorTargetId")))
-            except (TypeError, ValueError):
-                continue
+            creator_id = int(str(item["creatorTargetId"]))
             if creator_id == 1 or creator_id in allowed_admins:
                 filtered_entries[item_id] = item
         entries = filtered_entries
@@ -2663,7 +2411,7 @@ class Roblox(Cog):
             asset_type = details.get("AssetTypeId")
             if asset_type not in (2, 11, 12):
                 raise commands.CommandError(
-                    f"Asset {aid} is type {asset_type}, not a classic t-shirt (2), shirt (11), or pants (12)."
+                    "Choose a classic Roblox T-shirt, shirt or pants."
                 )
 
             creator = details.get("Creator", {})
@@ -2701,7 +2449,7 @@ class Roblox(Cog):
                         validate_connected_peer(redirected_response)
                         if redirected_response.status != 200:
                             raise commands.CommandError(
-                                "Failed to fetch asset XML. Try again later."
+                                "Couldn't load that clothing template. Try again later."
                             )
                         stdout = await read_bounded_response(
                             redirected_response, 5_000_000
@@ -2710,11 +2458,11 @@ class Roblox(Cog):
                     stdout = await read_bounded_response(response, 5_000_000)
                 else:
                     raise commands.CommandError(
-                        "Failed to fetch asset XML. Try again later."
+                        "Couldn't load that clothing template. Try again later."
                     )
             if stdout.startswith(b"{"):
                 await ctx.send(
-                    "Something went wrong while trying to get the asset, please try again later, we may be rate limited."
+                    "Couldn't load that clothing template. Try again later."
                 )
                 return
 
@@ -2722,19 +2470,19 @@ class Roblox(Cog):
                 root = ET.fromstring(stdout)
             except ET.ParseError:
                 raise commands.CommandError(
-                    "Roblox returned invalid XML. The asset may not be a classic t-shirt, shirt, or pants."
+                    "Couldn't load that clothing template. Try again later."
                 )
 
             url_elem = root.find(".//Item/Properties/Content/url")
             if url_elem is None or not url_elem.text:
                 raise commands.CommandError(
-                    "No texture reference found in the asset XML."
+                    "No clothing template found for this item."
                 )
 
             texture_match = re.search(r"id=(\d+)", url_elem.text)
             if not texture_match:
                 raise commands.CommandError(
-                    "Could not parse the texture ID from the asset XML."
+                    "No clothing template found for this item."
                 )
 
             texture_id = texture_match.group(1)
@@ -2747,7 +2495,7 @@ class Roblox(Cog):
                 validate_connected_peer(response)
                 if response.status != 200:
                     raise commands.CommandError(
-                        "Failed to fetch template thumbnail. Try again later."
+                        "Couldn't load that clothing template. Try again later."
                     )
                 thumb_data = json.loads(
                     await read_bounded_response(response, 1_000_000)
@@ -3018,13 +2766,6 @@ class Roblox(Cog):
         resale = await self._roblox_optional_json("GET", url)
         return resale if isinstance(resale, dict) else {}
 
-    async def _roblox_item_reseller_count(
-        self, catalog: dict[str, Any], *, max_pages: int = 20
-    ) -> int | None:
-        """Count current official reseller listings for a collectible item."""
-        count, _ = await self._roblox_item_resellers(catalog, max_pages=max_pages)
-        return count
-
     async def _roblox_item_resellers(
         self, catalog: dict[str, Any], *, max_pages: int = 20
     ) -> tuple[int | None, int | None]:
@@ -3071,6 +2812,17 @@ class Roblox(Cog):
         return None, lowest_price
 
     @staticmethod
+    def _is_limited_item(catalog: dict[str, Any], economy: dict[str, Any]) -> bool:
+        return bool(
+            economy.get("IsLimited")
+            or economy.get("IsLimitedUnique")
+            or any(
+                str(value).casefold() in {"limited", "limitedunique", "collectible"}
+                for value in (catalog.get("itemRestrictions") or [])
+            )
+        )
+
+    @staticmethod
     def _roblox_item_sale_fields(
         catalog: dict[str, Any],
         economy: dict[str, Any],
@@ -3078,17 +2830,7 @@ class Roblox(Cog):
         reseller_count: int | None = None,
         reseller_lowest_price: int | None = None,
     ) -> tuple[list[str], bool]:
-        restrictions = [
-            str(value).casefold() for value in (catalog.get("itemRestrictions") or [])
-        ]
-        limited = bool(
-            economy.get("IsLimited")
-            or economy.get("IsLimitedUnique")
-            or any(
-                value in {"limited", "limitedunique", "collectible"}
-                for value in restrictions
-            )
-        )
+        limited = Roblox._is_limited_item(catalog, economy)
         status = (
             str(catalog.get("priceStatus") or "")
             .replace("_", "")
@@ -3314,15 +3056,7 @@ class Roblox(Cog):
                 )
             )
         ]
-        limited = bool(
-            data.get("IsLimited")
-            or data.get("IsLimitedUnique")
-            or any(
-                str(value).casefold() in {"limited", "limitedunique", "collectible"}
-                for value in (catalog.get("itemRestrictions") or [])
-            )
-        )
-        if limited:
+        if self._is_limited_item(catalog, data):
             resale, reseller_data = await asyncio.gather(
                 self._roblox_item_resale_data(item_id, catalog, data),
                 self._roblox_item_resellers(catalog),

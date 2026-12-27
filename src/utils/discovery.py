@@ -17,6 +17,10 @@ if TYPE_CHECKING:
     from extensions.context import Context
 
 
+class LookupUnavailable(commands.BadArgument):
+    """A temporary service failure, distinct from a rate limit or a missing item."""
+
+
 def label(value: object, limit: int = 120) -> str:
     text = " ".join(str(value or "").split())
     if len(text) > limit:
@@ -52,6 +56,8 @@ async def lookup(
                 )
             if response.status == 404:
                 raise commands.BadArgument(f"No public result found on {service}.")
+            if 500 <= response.status < 600:
+                raise LookupUnavailable(f"{service} is unavailable right now. Please try again later.")
             if response.status != 200:
                 raise ValueError
             body = await read_bounded_response(response, 8 * 1024 * 1024)
@@ -63,7 +69,11 @@ async def lookup(
             ):
                 raise ValueError
             return data
-    except (aiohttp.ClientError, TimeoutError, ValueError):
+    except (aiohttp.ClientError, TimeoutError):
+        raise LookupUnavailable(
+            f"{service} is unavailable right now. Please try again later."
+        ) from None
+    except ValueError:
         raise commands.BadArgument(
             f"{service} is unavailable right now. Please try again later."
         ) from None

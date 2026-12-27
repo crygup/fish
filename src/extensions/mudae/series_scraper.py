@@ -199,8 +199,6 @@ def _parse_entries(description: str) -> tuple[MudaeSeriesEntry, ...]:
         if bullet:
             flush()
             current = line[bullet.end() :].strip()
-            # A complete item can be flushed now, but retaining it until the
-            # next bullet also handles a harmless continuation line robustly.
             if _ENTRY_COUNT_RE.search(current):
                 flush()
             continue
@@ -357,16 +355,8 @@ async def find_mudae_bundle_message(
     if referenced is not None and parse_mudae_bundle_message(referenced) is not None:
         return referenced  # type: ignore[return-value]
 
-    history = getattr(channel, "history", None)
-    if not callable(history):
-        return None
-    try:
-        messages = cast(Any, history)(limit=min(limit, 10))
-        async for candidate in messages:
-            if parse_mudae_bundle_message(candidate) is not None:
-                return candidate
-    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-        return None
+    async for message, _ in iter_recent_mudae_bundles(channel, limit=limit):
+        return message
     return None
 
 
