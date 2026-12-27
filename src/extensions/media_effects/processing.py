@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import io
-import json
 import math
 import os
 import random
@@ -11,7 +9,7 @@ import zipfile
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Callable, Literal, Sequence, cast
+from typing import Any, Callable, Literal, Sequence, cast, get_args
 
 import cv2
 import numpy as np
@@ -22,14 +20,12 @@ from PIL import (
     ImageDraw,
     ImageEnhance,
     ImageFilter,
-    ImageFont,
     ImageOps,
     UnidentifiedImageError,
 )
 
 from utils.rich_text import (
     draw_inline_tokens,
-    impact_font_path,
     inline_animation_duration,
     measure_inline_tokens,
     meme_font,
@@ -50,16 +46,18 @@ MAX_FRAME_PIXELS = 25_000_000
 MAX_TOTAL_PIXELS = 150_000_000
 MAX_ANIMATION_FRAMES = 300
 MAX_MEDIA_DURATION = 10 * 60.0
+STILL_SOUND_SECONDS = 8.0
 MAX_MEDIA_DURATION_MINUTES = int(MAX_MEDIA_DURATION // 60)
 MAX_MEDIA_DIMENSION = 4096
 GIF_TARGET_BYTES = 8 * 1024**2
+MediaOutputFormat = Literal[
+    "mp4", "mov", "webm", "gif", "png", "jpg", "webp", "mp3", "wav", "ogg", "opus"
+]
+MEDIA_OUTPUT_FORMATS = frozenset((*get_args(MediaOutputFormat), "jpeg"))
 FFMPEG_TIMEOUT = 60
 INVALID_H264_COLOR_VALUES = frozenset({"reserved", "unknown", "unspecified"})
 MAGIK_WORKING_SIZE = 320
-MAGIK_GIF_WORKING_SIZE = 320
-MAGIK_MAX_GIF_FRAMES = 40
 SWIRL_WORKING_SIZE = 512
-HEAVY_EFFECT_MAX_GIF_FRAMES = 40
 VIDEO_DISTORTION_SIZE = 480
 VIDEO_DISTORTION_FPS = 12
 VIDEO_SWIRL_SIZE = 360
@@ -443,9 +441,7 @@ def _save_frames(
                 manifest = ["ffconcat version 1.0"]
                 for index, (frame, frame_duration) in enumerate(zip(frames, durations)):
                     frame_name = f"{index:04d}.png"
-                    frame_to_save = frame.convert(
-                        "RGBA" if preserve_transparency else "RGB"
-                    )
+                    frame_to_save = frame.convert(mode)
                     frame_to_save.save(temp_path / frame_name, "PNG", compress_level=1)
                     manifest.extend(
                         (
@@ -478,35 +474,17 @@ def _save_frames(
                     if per_frame_palette
                     else "alpha_threshold=128:dither=none"
                 )
-            else:
-                # A transparency slot on an otherwise opaque GIF can be
-                # interpreted inconsistently by Discord's animated renderer.
-                # Do not reserve one when the source never had transparency.
-                palette_options = "stats_mode=single" if per_frame_palette else ""
-                paletteuse_options = (
-                    "dither=sierra2_4a:new=1" if per_frame_palette else "dither=none"
-                )
-            palettegen = (
-                f"palettegen={palette_options}" if palette_options else "palettegen"
-            )
-            paletteuse = f"paletteuse={paletteuse_options}"
-            input_filter = (
-                "[0:v]format=rgb24,split[palette_input][video_input];"
-                if not preserve_transparency
-                else "[0:v]split[palette_input][video_input];"
-            )
-            render_options = (
-                [
+                render_options = [
                     "-filter_complex",
                     (
-                        f"{input_filter}"
-                        f"[palette_input]{palettegen}[palette];"
-                        f"[video_input][palette]{paletteuse}"
+                        "[0:v]split[palette_input][video_input];"
+                        f"[palette_input]palettegen={palette_options}[palette];"
+                        f"[video_input][palette]paletteuse={paletteuse_options}"
                     ),
                 ]
-                if preserve_transparency
-                else ["-vf", "format=rgb24"]
-            )
+            else:
+                # A spare transparency slot can confuse Discord's GIF renderer.
+                render_options = ["-vf", "format=rgb24"]
             _run(
                 [
                     "ffmpeg",
@@ -571,12 +549,10 @@ def repair_gif_sync(data: bytes) -> EffectResult:
         raise ValueError("Embedfix needs an animated GIF with at least two frames.")
 
     preserve_transparency = "transparency" in opened.info
-    frames, durations, animated = _load_image_frames(
+    frames, durations, _ = _load_image_frames(
         data,
         preserve_transparency=preserve_transparency,
     )
-    if not animated:
-        raise ValueError("Embedfix needs an animated GIF with at least two frames.")
     return _save_frames(
         frames,
         durations,
@@ -735,15 +711,8 @@ def _crop_shape(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
             ((size // 2, 0), (size - 1, size - 1), (0, size - 1)),
             fill=255,
         )
-    cropped.putalpha(ImageChops_multiply(cropped.getchannel("A"), mask))
+    cropped.putalpha(ImageChops.multiply(cropped.getchannel("A"), mask))
     return cropped
-
-
-def ImageChops_multiply(first: Image.Image, second: Image.Image) -> Image.Image:
-    # Local import keeps the main Pillow import list readable.
-    from PIL import ImageChops
-
-    return ImageChops.multiply(first, second)
 
 
 def _deepfry(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
@@ -940,6 +909,19 @@ def _vignette(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
     return Image.fromarray(np.clip(array, 0, 255).astype(np.uint8), "RGBA")
 
 
+def _aspect_ratio(ratio: str) -> float:
+    separator = ":" if ":" in ratio else "/"
+    try:
+        ratio_width, ratio_height = (
+            float(part) for part in ratio.split(separator, 1)
+        )
+    except (TypeError, ValueError) as error:
+        raise ValueError("Ratio must look like 16:9 or 1:1.") from error
+    if ratio_width <= 0 or ratio_height <= 0:
+        raise ValueError("Ratio values must be positive.")
+    return ratio_width / ratio_height
+
+
 def _resize(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
     scale = float(options.get("scale", 1))
     if not 0.1 <= scale <= 4:
@@ -950,21 +932,12 @@ def _resize(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
     if exact_size is not None:
         target = frame.resize(exact_size, Image.Resampling.LANCZOS)
     elif ratio:
-        separator = ":" if ":" in ratio else "/"
-        try:
-            ratio_width, ratio_height = (
-                float(part) for part in ratio.split(separator, 1)
-            )
-        except (TypeError, ValueError) as error:
-            raise ValueError("Ratio must look like 16:9 or 1:1.") from error
-        if ratio_width <= 0 or ratio_height <= 0:
-            raise ValueError("Ratio values must be positive.")
         # Crop to the requested aspect ratio while retaining the largest
         # possible dimension from the source.  Computing a same-area target
         # (the old behavior) made extreme ratios such as 1:4 unexpectedly
         # enlarge the image before cropping it, producing an enormous output
         # and needlessly discarding detail.
-        target_ratio = ratio_width / ratio_height
+        target_ratio = _aspect_ratio(ratio)
         source_ratio = frame.width / max(1, frame.height)
         if source_ratio > target_ratio:
             target_width = max(1, round(frame.height * target_ratio))
@@ -999,8 +972,6 @@ def _resize_dimensions(value: str) -> tuple[int, int] | None:
         raise ValueError(
             f"Resize dimensions must be between 1 and {MAX_MEDIA_DIMENSION} pixels."
         )
-    if width * height > MAX_FRAME_PIXELS:
-        raise ValueError("The requested resize dimensions are too large.")
     return width, height
 
 
@@ -1368,39 +1339,6 @@ def _liquid_rescale(
     return result.resize(original_size, Image.Resampling.LANCZOS)
 
 
-def _liquid_rescale_frames(
-    frames: list[Image.Image],
-    strength: float,
-    *,
-    working_size: int,
-) -> list[Image.Image]:
-    """Apply one stable seam map to every frame of an animated image."""
-    if not frames:
-        return []
-
-    ratio = _magik_ratio(strength)
-    prepared = [_magik_working_frame(frame, working_size) for frame in frames]
-    reference = np.asarray(prepared[0][0])
-    target_width = max(2, round(reference.shape[1] * ratio))
-    target_height = max(2, round(reference.shape[0] * ratio))
-    indices = _carve_coordinate_map(
-        reference,
-        target_width,
-        target_height,
-    )
-
-    output: list[Image.Image] = []
-    for working, original_size in prepared:
-        array = np.asarray(working)
-        carved = array.reshape(-1, 4)[indices]
-        rendered = Image.fromarray(carved, "RGBA").resize(
-            working.size,
-            Image.Resampling.LANCZOS,
-        )
-        output.append(rendered.resize(original_size, Image.Resampling.LANCZOS))
-    return output
-
-
 def _liquid_rescale_sequence(
     frame: Image.Image,
     strength: float,
@@ -1452,26 +1390,6 @@ def _swirl_frame(frame: Image.Image, strength: float) -> Image.Image:
     return result
 
 
-def _sample_heavy_animation(
-    frames: list[Image.Image],
-    durations: list[int],
-    *,
-    max_frames: int = HEAVY_EFFECT_MAX_GIF_FRAMES,
-) -> tuple[list[Image.Image], list[int]]:
-    """Bound expensive per-frame effects while preserving total GIF timing."""
-    if len(frames) <= max_frames:
-        return frames, durations
-
-    edges = [round(index * len(frames) / max_frames) for index in range(max_frames + 1)]
-    sampled_frames: list[Image.Image] = []
-    sampled_durations: list[int] = []
-    for start, end in zip(edges, edges[1:]):
-        end = max(start + 1, end)
-        sampled_frames.append(frames[start])
-        sampled_durations.append(sum(durations[start:end]))
-    return sampled_frames, sampled_durations
-
-
 OVERLAY_SIZE_RE = re.compile(r"^(?P<width>\d{1,4})[xX×](?P<height>\d{1,4})$")
 
 
@@ -1516,6 +1434,31 @@ def _overlay_dimensions(
     )
 
 
+_ANCHORS = {
+    "center": (50, 50),
+    "top-left": (0, 0),
+    "top": (50, 0),
+    "top-right": (100, 0),
+    "left": (0, 50),
+    "right": (100, 50),
+    "bottom-left": (0, 100),
+    "bottom": (50, 100),
+    "bottom-right": (100, 100),
+}
+
+
+def _overlay_anchor(position: object) -> tuple[int, int]:
+    """Percentages of the available space, keeping the whole overlay in frame."""
+    name = str(position).casefold().replace("_", "-")
+    if name in _ANCHORS:
+        return _ANCHORS[name]
+    if match := re.fullmatch(r"(100|\d{1,2})%,(100|\d{1,2})%", name):
+        return int(match[1]), int(match[2])
+    raise ValueError(
+        "Use center, an edge, a corner like top-left, or a position like 40%,50%."
+    )
+
+
 def _overlay(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
     overlay_data = options.get("overlay_data")
     if not isinstance(overlay_data, bytes):
@@ -1542,30 +1485,9 @@ def _overlay(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
     )
     second.putalpha(alpha)
     result = frame.copy()
-    position = str(options.get("position", "center")).casefold().replace("_", "-")
-    positions = {
-        "center": (
-            (frame.width - second.width) // 2,
-            (frame.height - second.height) // 2,
-        ),
-        "top-left": (0, 0),
-        "top": ((frame.width - second.width) // 2, 0),
-        "top-right": (frame.width - second.width, 0),
-        "left": (0, (frame.height - second.height) // 2),
-        "right": (frame.width - second.width, (frame.height - second.height) // 2),
-        "bottom-left": (0, frame.height - second.height),
-        "bottom": ((frame.width - second.width) // 2, frame.height - second.height),
-        "bottom-right": (
-            frame.width - second.width,
-            frame.height - second.height,
-        ),
-    }
-    if position not in positions:
-        raise ValueError(
-            "Overlay position must be center, top, bottom, left, right, "
-            "or a corner such as top-left."
-        )
-    base_x, base_y = positions[position]
+    x, y = _overlay_anchor(options.get("position", "center"))
+    base_x = (frame.width - second.width) * x // 100
+    base_y = (frame.height - second.height) * y // 100
     base_x += int(options.get("x", 0))
     base_y += int(options.get("y", 0))
     result.alpha_composite(
@@ -1920,8 +1842,6 @@ def _animated_visual_frames(
             rotated = Image.fromarray(cycled, "RGB").convert("RGBA")
             rotated.putalpha(source.getchannel("A"))
             output.append(rotated)
-        else:
-            output.append(source.copy())
     if preserve_source_timing:
         return output, [max(20, round(duration / speed)) for duration in durations]
     frame_duration = max(20, round(REFERENCE_EFFECT_DURATION / speed))
@@ -2048,15 +1968,12 @@ def _oilpaint(frame: Image.Image) -> Image.Image:
 def _split_meme_text(
     text: str,
     *,
-    max_chars: int | None = None,
     allow_auto_split: bool = True,
 ) -> tuple[str, str]:
     """Return balanced top/bottom meme lines without splitting words.
 
     ``|`` is an explicit separator.  Otherwise an unquoted caption containing
-    multiple words is split near its midpoint.  ``max_chars`` is retained for
-    callers that want to opt out for short captions; the meme command leaves
-    it unset so even a two-word caption (``hello world``) is split evenly.
+    multiple words is split near its midpoint.
     Quoted captions can opt out through ``allow_auto_split=False``.
     """
 
@@ -2069,7 +1986,7 @@ def _split_meme_text(
         top = text[: separator.start()]
         bottom = text[separator.end() :]
         return top.strip(), bottom.strip()
-    if not allow_auto_split or (max_chars is not None and len(text) <= max_chars):
+    if not allow_auto_split:
         return text, ""
     words = text.split()
     if len(words) < 2:
@@ -2132,7 +2049,7 @@ def _meme(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
     else:
         region_height = max(1, image.height - margin * 2)
 
-    def requested_size(value: str, scale: float) -> int:
+    def requested_size(scale: float) -> int:
         # Five remains the default scale.  The size is subsequently reduced
         # only when wrapping would exceed the available vertical region.
         return max(4, min(160, round(image.width / 6.8 * (scale / 5))))
@@ -2145,7 +2062,7 @@ def _meme(frame: Image.Image, options: dict[str, Any]) -> Image.Image:
     ) -> tuple[Image.Image, int] | None:
         if not value:
             return None
-        size = size_override or requested_size(value, scale)
+        size = size_override or requested_size(scale)
         while True:
             font = meme_font(value, size)
             stroke = max(2, round(size * 0.045))
@@ -2448,6 +2365,26 @@ def _fade_frames(
     return output, durations
 
 
+def _lag_methods(
+    amount: int, method: str, multi: bool, rng: random.Random
+) -> list[str]:
+    if not 2 <= amount <= 12:
+        raise ValueError("Lag amount must be between 2 and 12.")
+    methods = ("freeze", "stutter", "drop", "jitter")
+    normalized = method.casefold().replace("_", "-")
+    if normalized not in {*methods, "random"}:
+        raise ValueError("Lag method must be random, freeze, stutter, drop, or jitter.")
+    selected: list[str] = (
+        [normalized]
+        if normalized != "random"
+        else rng.sample(methods, rng.randint(2, 4) if multi else 1)
+    )
+    if multi and normalized != "random":
+        extras = [candidate for candidate in methods if candidate != normalized]
+        selected.extend(rng.sample(extras, rng.randint(1, min(2, len(extras)))))
+    return selected
+
+
 def _lag_frames(
     source_frames: list[Image.Image],
     durations: list[int],
@@ -2458,21 +2395,8 @@ def _lag_frames(
 ) -> tuple[list[Image.Image], list[int]]:
     if len(source_frames) <= 1:
         raise ValueError("Lag requires a GIF or video, not a still image.")
-    if not 2 <= amount <= 12:
-        raise ValueError("Lag amount must be between 2 and 12.")
-    methods = ("freeze", "stutter", "drop", "jitter")
-    normalized = method.casefold().replace("_", "-")
-    if normalized not in {*methods, "random"}:
-        raise ValueError("Lag method must be random, freeze, stutter, drop, or jitter.")
     rng = random.SystemRandom()
-    selected: list[str] = (
-        [normalized]
-        if normalized != "random"
-        else rng.sample(methods, rng.randint(2, 4) if multi else 1)
-    )
-    if multi and normalized != "random":
-        extras = [candidate for candidate in methods if candidate != normalized]
-        selected.extend(rng.sample(extras, rng.randint(1, min(2, len(extras)))))
+    selected = _lag_methods(amount, method, multi, rng)
 
     output = [frame.convert("RGBA").copy() for frame in source_frames]
     frame_count = len(output)
@@ -2503,9 +2427,7 @@ def _lag_frames(
                 distance = max(1, amount // 2)
                 x = rng.randint(-distance, distance)
                 y = rng.randint(-distance, distance)
-                canvas = Image.new("RGBA", frame.size, (0, 0, 0, 0))
-                canvas.alpha_composite(frame, (x, y))
-                changed.append(canvas)
+                changed.append(_offset_frame(frame, x, y))
         output = changed
     return output, durations
 
@@ -2536,12 +2458,10 @@ def _bounce_frames(
     output: list[Image.Image] = []
     for index in range(count):
         source = source_frames[index % len(source_frames)]
-        canvas = Image.new("RGBA", source.size, (0, 0, 0, 0))
         distance = round(
             math.sin(2 * math.pi * index / count) * min(amount, source.height / 3)
         )
-        canvas.alpha_composite(source, (0, distance))
-        output.append(canvas)
+        output.append(_offset_frame(source, 0, distance))
     generated_durations = (
         [max(20, round(frame_duration / speed)) for frame_duration in durations]
         if len(source_frames) > 1
@@ -2589,9 +2509,7 @@ def _slide_frames(
             position = (0, round((1 - progress) * source.height))
         else:
             position = (0, round((progress - 1) * source.height))
-        canvas = Image.new("RGBA", source.size, (0, 0, 0, 0))
-        canvas.alpha_composite(source, position)
-        output.append(canvas)
+        output.append(_offset_frame(source, *position))
         elapsed_ms += generated_durations[index]
     return output, generated_durations
 
@@ -2714,14 +2632,6 @@ def _render_textured_polyhedron(
             pitch_degrees=-10,
             scale=78,
         )
-        face_data = [
-            (
-                sum(rotated[index][2] for index in face) / 4,
-                [projected[index] for index in face],
-                [rotated[index] for index in face],
-            )
-            for face in faces
-        ]
     else:
         vertices = [
             (0, 1.3, 0),
@@ -2739,16 +2649,14 @@ def _render_textured_polyhedron(
             pitch_degrees=-7,
             scale=88,
         )
-        face_data = []
-        for face in faces:
-            destination = [projected[index] for index in face]
-            face_data.append(
-                (
-                    sum(rotated[index][2] for index in face) / 3,
-                    destination,
-                    [rotated[index] for index in face],
-                )
-            )
+    face_data = [
+        (
+            sum(rotated[index][2] for index in face) / len(face),
+            [projected[index] for index in face],
+            [rotated[index] for index in face],
+        )
+        for face in faces
+    ]
 
     canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     for _, destination, points_3d in sorted(face_data, key=lambda item: item[0]):
@@ -2848,22 +2756,12 @@ def _video_magik_filter(strength: float, speed: float | None) -> str:
 
 def _video_lag_filter(options: dict[str, Any]) -> str:
     amount = int(options.get("amount", 4))
-    if not 2 <= amount <= 12:
-        raise ValueError("Lag amount must be between 2 and 12.")
-    methods = ("freeze", "stutter", "drop", "jitter")
-    method = str(options.get("method", "random")).casefold().replace("_", "-")
-    if method not in {*methods, "random"}:
-        raise ValueError("Lag method must be random, freeze, stutter, drop, or jitter.")
-    multi = bool(options.get("multi"))
-    rng = random.SystemRandom()
-    selected: list[str] = (
-        [method]
-        if method != "random"
-        else rng.sample(methods, rng.randint(2, 4) if multi else 1)
+    selected = _lag_methods(
+        amount,
+        str(options.get("method", "random")),
+        bool(options.get("multi")),
+        random.SystemRandom(),
     )
-    if multi and method != "random":
-        extras = [candidate for candidate in methods if candidate != method]
-        selected.extend(rng.sample(extras, rng.randint(1, min(2, len(extras)))))
 
     filters: list[str] = []
     for selected_method in selected:
@@ -2887,6 +2785,13 @@ def _video_lag_filter(options: dict[str, Any]) -> str:
                 f"scale=iw+{distance * 2}:ih+{distance * 2}"
             )
     return ",".join(filters)
+
+
+def _mp4_output_args(preset: str) -> list[str]:
+    return [
+        "-c:v", "libx264", "-preset", preset, "-crf", "22", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+    ]
 
 
 def _video_filter(
@@ -2920,17 +2825,7 @@ def _video_filter(
                 ),
                 "blur.mp4",
             )
-        if blur_type in {"gaussian", "gauss"}:
-            return f"gblur=sigma={radius:g}", "blur.mp4"
-        if blur_type in {"pixel", "pixelate"}:
-            block = max(2, round(radius * 2))
-            return f"pixelize=w={block}:h={block}", "blur.mp4"
-        if blur_type in {"box", "square"}:
-            return f"boxblur=luma_radius={radius:g}", "blur.mp4"
-        if blur_type in {"motion", "horizontal"}:
-            size = max(1, min(51, round(radius) * 2 + 1))
-            return f"avgblur=sizeX={size}:sizeY=1", "blur.mp4"
-        raise ValueError("Blur type must be gaussian, box, motion or pixel.")
+        return _video_blur_filter(radius, blur_type), "blur.mp4"
     if effect == "deepfry":
         intensity = float(options.get("intensity", 1.0))
         if not 0.25 <= intensity <= 3:
@@ -2995,7 +2890,6 @@ def _video_filter(
             raise ValueError("Strength must be between 0 and 1.")
         sign = -1 if effect == "implode" else 1
         if effect == "fisheye":
-            sign = 1
             strength = max(strength, 0.1) * 0.75
         return (
             f"lenscorrection=k1={sign * strength:g}:k2={sign * strength * 0.25:g}",
@@ -3080,18 +2974,11 @@ def _video_filter(
             # needs this one-pixel normalization; still images keep exact size.
             width = max(2, width - width % 2)
             height = max(2, height - height % 2)
-            filters.append(f"scale={width}:{height}")
+            # An exact resize changes the displayed aspect ratio too. FFmpeg's
+            # scale otherwise preserves a previous stretch via non-square pixels.
+            filters.append(f"scale={width}:{height},setsar=1")
         elif ratio:
-            separator = ":" if ":" in ratio else "/"
-            try:
-                ratio_width, ratio_height = (
-                    float(part) for part in ratio.split(separator, 1)
-                )
-            except (TypeError, ValueError) as error:
-                raise ValueError("Ratio must look like 16:9 or 1:1.") from error
-            if ratio_width <= 0 or ratio_height <= 0:
-                raise ValueError("Ratio values must be positive.")
-            ratio_value = ratio_width / ratio_height
+            ratio_value = _aspect_ratio(ratio)
             filters.append(
                 "crop="
                 f"'if(gt(a,{ratio_value:g}),ih*{ratio_value:g},iw)':"
@@ -3133,17 +3020,12 @@ def _video_filter(
         amount = float(options.get("amount", 1))
         if not 0 <= amount <= 4:
             raise ValueError(f"{effect.title()} must be between 0 and 4.")
-        option = {
-            "brightness": "brightness",
-            "contrast": "contrast",
-            "saturation": "saturation",
-        }[effect]
         value = (
             (amount - 1 if amount <= 1 else (amount - 1) / 3)
             if effect == "brightness"
             else amount
         )
-        return f"eq={option}={value:g}", f"{effect}.mp4"
+        return f"eq={effect}={value:g}", f"{effect}.mp4"
     if effect == "exposure":
         stops = float(options.get("stops", 0))
         if not -5 <= stops <= 5:
@@ -3189,10 +3071,6 @@ def _video_filter(
             "scale=iw:ih,geq=r='r(X+8*sin(2*PI*T),Y)':g='g(X,Y)':b='b(X-8*sin(2*PI*T),Y)'",
             "squishy.mp4",
         )
-    if effect == "removebars":
-        return "crop=iw:ih*0.8:0:ih*0.1", "remove-bars.mp4"
-    if effect == "removecaption":
-        return "crop=iw:ih*0.8:0:ih*0.1", "remove-caption.mp4"
     if effect == "enlarge":
         amount = float(options.get("amount", 2))
         if not 1 <= amount <= 4:
@@ -3210,41 +3088,6 @@ def _video_filter(
             "convolution='0 0 0 0 1 0 0 0 0',eq=contrast=1.2:saturation=1.3",
             "oilpaint.mp4",
         )
-    if effect == "meme":
-        text = str(options.get("text", "")).strip()
-        if not text:
-            raise ValueError("Meme requires text.")
-        top_text, bottom_text = _split_meme_text(
-            text,
-            allow_auto_split=not bool(options.get("meme_no_split")),
-        )
-        top_scale, bottom_scale = _meme_scale_pair(options)
-
-        def quote_drawtext(value: str) -> str:
-            return value.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-
-        font_path = impact_font_path() or Path(
-            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
-        )
-        fontfile = (
-            str(font_path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-        )
-        filters: list[str] = []
-        if top_text:
-            filters.append(
-                f"drawtext=fontfile={fontfile}:"
-                f"text='{quote_drawtext(top_text)}':x=(w-text_w)/2:y=8:"
-                f"fontsize=min(w/6.8*{top_scale / 5:g}\\,160):"
-                "fontcolor=white:borderw=3:bordercolor=black"
-            )
-        if bottom_text:
-            filters.append(
-                f"drawtext=fontfile={fontfile}:"
-                f"text='{quote_drawtext(bottom_text)}':x=(w-text_w)/2:y=h-text_h-12:"
-                f"fontsize=min(w/6.8*{bottom_scale / 5:g}\\,160):"
-                "fontcolor=white:borderw=3:bordercolor=black"
-            )
-        return ",".join(filters), "meme.mp4"
     if effect == "random":
         return _video_filter(
             random.choice(("glitch", "parallax", "huerotate")),
@@ -3306,6 +3149,20 @@ def _video_filter(
     raise ValueError("That effect currently supports images and GIFs, not video.")
 
 
+def _video_blur_filter(radius: float, blur_type: str) -> str:
+    if blur_type in {"gaussian", "gauss"}:
+        return f"gblur=sigma={radius:g}"
+    if blur_type in {"pixel", "pixelate"}:
+        block = max(2, round(radius * 2))
+        return f"pixelize=w={block}:h={block}"
+    if blur_type in {"box", "square"}:
+        return f"boxblur=luma_radius={radius:g}"
+    if blur_type in {"motion", "horizontal"}:
+        size = max(1, min(51, round(radius) * 2 + 1))
+        return f"avgblur=sizeX={size}:sizeY=1"
+    raise ValueError("Blur type must be gaussian, box, motion or pixel.")
+
+
 def _video_positioned_blur_filter(
     radius: float,
     *,
@@ -3317,17 +3174,7 @@ def _video_positioned_blur_filter(
     shape = shape.casefold().strip()
     if shape not in {"square", "rectangle", "circle", "triangle"}:
         raise ValueError("Blur shape must be square, circle, or triangle.")
-    if blur_type in {"gaussian", "gauss"}:
-        blur = f"gblur=sigma={radius:g}"
-    elif blur_type in {"pixel", "pixelate"}:
-        block = max(2, round(radius * 2))
-        blur = f"pixelize=w={block}:h={block}"
-    elif blur_type in {"box", "square"}:
-        blur = f"boxblur=luma_radius={radius:g}"
-    elif blur_type in {"motion", "horizontal"}:
-        blur = f"avgblur=sizeX={max(1, min(51, round(radius) * 2 + 1))}:sizeY=1"
-    else:
-        raise ValueError("Blur type must be gaussian, box, motion or pixel.")
+    blur = _video_blur_filter(radius, blur_type)
 
     x, y, region_width, region_height = region
 
@@ -3364,11 +3211,8 @@ def _visual_effect_window(
     end: float | None = stop or None
     if end is not None and end <= start:
         raise ValueError("Effect stop must be after its start time.")
-    if total_duration > 0:
-        if start >= total_duration:
-            raise ValueError("Effect start must be before the end of the media.")
-        if end is not None:
-            end = min(end, total_duration)
+    if total_duration > 0 and start >= total_duration:
+        raise ValueError("Effect start must be before the end of the media.")
     return start, end
 
 
@@ -3432,9 +3276,10 @@ def _render_video_overlay_sync(
         else:
             base_is_image = True
         try:
-            _load_image_frames(second_data)
+            _, _, second_animated = _load_image_frames(second_data)
         except NotPillowMedia:
             second_is_image = False
+            second_animated = False
         else:
             second_is_image = True
 
@@ -3481,26 +3326,9 @@ def _render_video_overlay_sync(
             overlay_width=second_probe.width,
             overlay_height=second_probe.height,
         )
-        position = str(options.get("position", "center")).casefold().replace("_", "-")
-        position_map = {
-            "center": ("(W-w)/2", "(H-h)/2"),
-            "top-left": ("0", "0"),
-            "top": ("(W-w)/2", "0"),
-            "top-right": ("W-w", "0"),
-            "left": ("0", "(H-h)/2"),
-            "right": ("W-w", "(H-h)/2"),
-            "bottom-left": ("0", "H-h"),
-            "bottom": ("(W-w)/2", "H-h"),
-            "bottom-right": ("W-w", "H-h"),
-        }
-        if position not in position_map:
-            raise ValueError(
-                "Overlay position must be center, top, bottom, left, right, "
-                "or a corner such as top-left."
-            )
-        x_expression, y_expression = position_map[position]
-        x_expression = f"({x_expression})+{int(options.get('x', 0))}"
-        y_expression = f"({y_expression})+{int(options.get('y', 0))}"
+        x, y = _overlay_anchor(options.get("position", "center"))
+        x_expression = f"(W-w)*{x}/100+{int(options.get('x', 0))}"
+        y_expression = f"(H-h)*{y}/100+{int(options.get('y', 0))}"
 
         command = ["ffmpeg", "-y"]
         if base_is_image:
@@ -3511,7 +3339,11 @@ def _render_video_overlay_sync(
             command.extend(["-stream_loop", "-1"])
         command.extend(["-i", input_path])
 
-        second_needs_loop = second_is_image or second_probe.duration < target_duration
+        # A still is held by eof_action=repeat. Looping it at the image
+        # demuxer's frame rate can append frames after the base video's end.
+        second_needs_loop = second_animated or (
+            not second_is_image and second_probe.duration < target_duration
+        )
         if second_needs_loop:
             command.extend(["-stream_loop", "-1"])
         command.extend(["-i", second_path])
@@ -3526,7 +3358,7 @@ def _render_video_overlay_sync(
         )
         if start > 0 or end is not None:
             enable = (
-                f"between(t,{start:g},{end:g})"
+                f"gte(t,{start:g})*lt(t,{end:g})"
                 if end is not None
                 else f"gte(t,{start:g})"
             )
@@ -3768,25 +3600,7 @@ def _render_video_visual(
                     f"st={start:g}:d={fade_duration:g}",
                 ]
             )
-        command.extend(
-            [
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "22",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-                "-movflags",
-                "+faststart",
-                output_path,
-            ]
-        )
+        command.extend([*_mp4_output_args("veryfast"), output_path])
         _run(command)
         return EffectResult(Path(output_path).read_bytes(), filename)
 
@@ -3826,14 +3640,7 @@ def render_image_effect_sync(
             raise ValueError(
                 "No caption or bars could be confidently detected. Use a manual crop instead."
             )
-        transformed = [
-            (
-                frame.convert("RGBA").crop(crop_box)
-                if crop_box is not None
-                else frame.convert("RGBA")
-            )
-            for frame in frames
-        ]
+        transformed = [frame.crop(crop_box) for frame in frames]
         return _save_frames(transformed, durations, filename=effect)
 
     if effect == "averagecolors":
@@ -3884,33 +3691,12 @@ def render_image_effect_sync(
         )
     if effect == "magik":
         strength = float(options.get("strength", 20))
-        effect_frames, effect_durations = _sample_heavy_animation(
-            frames,
-            durations,
-            max_frames=MAGIK_MAX_GIF_FRAMES,
-        )
-        working_size = MAGIK_GIF_WORKING_SIZE if animated else MAGIK_WORKING_SIZE
-        if animated:
-            transformed = _liquid_rescale_frames(
-                effect_frames,
-                strength,
-                working_size=working_size,
-            )
-        else:
-            transformed = [
-                _liquid_rescale(
-                    frame,
-                    strength,
-                    working_size=working_size,
-                )
-                for frame in effect_frames
-            ]
-        return _save_frames(transformed, effect_durations, filename="magik")
+        transformed = [_liquid_rescale(frame, strength) for frame in frames]
+        return _save_frames(transformed, durations, filename="magik")
     if effect == "swirl":
         strength = float(options.get("strength", 180))
-        effect_frames, effect_durations = _sample_heavy_animation(frames, durations)
-        transformed = [_swirl_frame(frame, strength) for frame in effect_frames]
-        return _save_frames(transformed, effect_durations, filename="swirl")
+        transformed = [_swirl_frame(frame, strength) for frame in frames]
+        return _save_frames(transformed, durations, filename="swirl")
     if effect in {"fadein", "fadeout"}:
         generated, generated_durations = _fade_frames(
             frames,
@@ -4114,7 +3900,6 @@ def _video_command_output(
     output_duration: float | None = None,
     video_crf: int = 22,
     video_bitrate: int | None = None,
-    video_preset: str = "fast",
     audio_bitrate: str = "128k",
     copy_video: bool = False,
     media_probe: MediaProbe | None = None,
@@ -4156,7 +3941,7 @@ def _video_command_output(
                         )
                     command.extend(["-c:v", "copy"])
                 else:
-                    command.extend(["-c:v", "libx264", "-preset", video_preset])
+                    command.extend(["-c:v", "libx264", "-preset", "fast"])
                     if video_bitrate is not None:
                         command.extend(
                             [
@@ -4184,10 +3969,6 @@ def _video_command_output(
                 command.extend(["-c:a", "libopus", "-b:a", "96k"])
         elif output_extension == "mp3":
             command.extend(["-vn", "-c:a", "libmp3lame", "-q:a", "2"])
-        elif output_extension == "wav":
-            command.extend(["-vn", "-c:a", "pcm_s16le"])
-        elif output_extension == "ogg":
-            command.extend(["-vn", "-c:a", "libvorbis", "-q:a", "5"])
         elif output_extension == "gif":
             command.extend(["-an"])
 
@@ -4254,7 +4035,6 @@ def compress_media_to_size_sync(
         return 360
 
     original = EffectResult(data, filename, displayable=True)
-    current = original
     smallest = original
     for attempt in range(2):
         max_dimension = dimension_for_bitrate(video_bitrate)
@@ -4274,7 +4054,6 @@ def compress_media_to_size_sync(
                 video_filter=video_filter,
                 output_extension=output_extension,
                 video_bitrate=video_bitrate,
-                video_preset="fast",
                 audio_bitrate=f"{max(24, audio_bitrate // 1_000)}k",
                 media_probe=probe,
             )
@@ -4345,26 +4124,14 @@ def _text_overlay(
     box_height = min(frame.height, content_height + padding * 2)
 
     position = str(options.get("position", "center")).casefold().replace("_", "-")
-    positions: dict[str, tuple[int, int]] = {
-        "top-left": (0, 0),
-        "top": ((frame.width - box_width) // 2, 0),
-        "top-right": (frame.width - box_width, 0),
-        "left": (0, (frame.height - box_height) // 2),
-        "center": (
-            (frame.width - box_width) // 2,
-            (frame.height - box_height) // 2,
-        ),
-        "right": (frame.width - box_width, (frame.height - box_height) // 2),
-        "bottom-left": (0, frame.height - box_height),
-        "bottom": ((frame.width - box_width) // 2, frame.height - box_height),
-        "bottom-right": (frame.width - box_width, frame.height - box_height),
-    }
-    if position not in positions:
+    if position not in _ANCHORS:
         raise ValueError(
             "Text position must be top-left, top, top-right, left, center, "
             "right, bottom-left, bottom, or bottom-right."
         )
-    box_x, box_y = positions[position]
+    anchor_x, anchor_y = _ANCHORS[position]
+    box_x = (frame.width - box_width) * anchor_x // 100
+    box_y = (frame.height - box_height) * anchor_y // 100
     custom_x = int(options.get("x", -1))
     custom_y = int(options.get("y", -1))
     if custom_x >= 0:
@@ -4516,7 +4283,6 @@ def render_text_effect_sync(data: bytes, **options: Any) -> EffectResult:
         source = frames[0]
         durations = [frame_duration] * max(1, animation_duration // frame_duration)
         frames = [source] * len(durations)
-        animated = True
     elapsed = 0
     transformed: list[Image.Image] = []
     for frame, duration in zip(frames, durations):
@@ -4539,8 +4305,8 @@ def _combine_mode(value: object) -> str:
         "fill": "stretch",
     }
     mode = aliases.get(mode, mode)
-    if mode not in {"resize", "stretch", "original"}:
-        raise ValueError("Combine mode must be resize, stretch, or original.")
+    if mode not in {"resize", "stretch", "original", "split"}:
+        raise ValueError("Combine mode must be resize, stretch, original, or split.")
     return mode
 
 
@@ -4594,6 +4360,24 @@ def _combine_pillow_frames(
     mode: str,
 ) -> Image.Image:
     first = first.convert("RGBA")
+    if mode == "split":
+        # Keep corresponding halves, without squeezing two full frames into one.
+        w, h = first.size
+        if max(w, h) > MAX_MEDIA_DIMENSION or w * h > MAX_FRAME_PIXELS:
+            raise ValueError("The combined canvas is too large.")
+        if (w if position in {"left", "right"} else h) < 2:
+            raise ValueError("This image is too small to split.")
+        box = {
+            "left": (0, 0, w // 2, h),
+            "right": (w // 2, 0, w, h),
+            "top": (0, 0, w, h // 2),
+            "bottom": (0, h // 2, w, h),
+        }[position]
+        fitted = ImageOps.fit(
+            second.convert("RGBA"), first.size, method=Image.Resampling.LANCZOS
+        )
+        first.paste(fitted.crop(box), box)
+        return first
     second = _combine_resize_second(
         first,
         second.convert("RGBA"),
@@ -4606,8 +4390,6 @@ def _combine_pillow_frames(
         size = (max(first.width, second.width), first.height + second.height)
     if size[0] > MAX_MEDIA_DIMENSION or size[1] > MAX_MEDIA_DIMENSION:
         raise ValueError("The combined canvas cannot exceed 4096 pixels per side.")
-    if size[0] * size[1] > MAX_FRAME_PIXELS:
-        raise ValueError("The combined canvas is too large.")
     canvas = Image.new("RGBA", size, (0, 0, 0, 0))
     first_xy = (0, 0)
     second_xy = (0, 0)
@@ -4712,11 +4494,7 @@ def _video_combine_dimensions(
         if position in {"left", "right"}
         else first_height + second_height
     )
-    if (
-        canvas_width > MAX_MEDIA_DIMENSION
-        or canvas_height > MAX_MEDIA_DIMENSION
-        or canvas_width * canvas_height > MAX_FRAME_PIXELS
-    ):
+    if canvas_width > MAX_MEDIA_DIMENSION or canvas_height > MAX_MEDIA_DIMENSION:
         raise ValueError("The combined canvas is too large.")
     return second_width, second_height, canvas_width, canvas_height
 
@@ -4786,18 +4564,8 @@ def _render_video_combine(
             )
             + "[v1]",
         ]
-        if position == "left":
-            layout = "0_0|w0_0"
-            inputs = "[v1][v0]"
-        elif position == "right":
-            layout = "0_0|w0_0"
-            inputs = "[v0][v1]"
-        elif position == "top":
-            layout = "0_0|0_h0"
-            inputs = "[v1][v0]"
-        else:
-            layout = "0_0|0_h0"
-            inputs = "[v0][v1]"
+        layout = "0_0|w0_0" if position in {"left", "right"} else "0_0|0_h0"
+        inputs = "[v1][v0]" if position in {"left", "top"} else "[v0][v1]"
         filters.append(
             f"{inputs}xstack=inputs=2:layout={layout}:fill=black,"
             "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[v]"
@@ -4822,20 +4590,7 @@ def _render_video_combine(
                 *map_arguments,
                 "-t",
                 f"{duration:g}",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "fast",
-                "-crf",
-                "22",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-                "-movflags",
-                "+faststart",
+                *_mp4_output_args("fast"),
                 str(output_path),
             ]
         )
@@ -4878,6 +4633,8 @@ def render_combine_effect_sync(
             for timestamp in timestamps
         ]
         return _save_frames(frames, durations, filename="combine")
+    if mode == "split":
+        raise ValueError("Split mode needs two images or GIFs.")
     return _render_video_combine(
         first_data,
         second_data,
@@ -4919,10 +4676,8 @@ def _audio_effect_window(
     end: float | None = start + duration if duration > 0 else stop or None
     if end is not None and end <= start:
         raise ValueError("Audio effect stop must be after its start time.")
-    if total_duration > 0:
-        start = min(start, total_duration)
-        if end is not None:
-            end = min(end, total_duration)
+    if total_duration > 0 and end is not None:
+        end = min(end, total_duration)
     return start, end
 
 
@@ -4989,19 +4744,16 @@ def _atempo_chain(speed: float) -> str:
     return ",".join(f"atempo={factor:.6f}" for factor in factors)
 
 
-def _audio_overlay_output(
-    input_data: bytes,
-    second_data: bytes,
-    probe: MediaProbe,
+def _prepare_audio_overlay(
+    base_duration: float,
+    clip_duration: float,
     options: dict[str, Any],
-) -> EffectResult:
-    with tempfile.TemporaryDirectory(prefix="fishie-audio-overlay-probe-") as directory:
-        second_path = os.path.join(directory, "second.media")
-        Path(second_path).write_bytes(second_data)
-        second_probe = _probe_path(second_path)
-    if not second_probe.has_audio:
-        raise ValueError("The overlay file does not contain audio.")
-
+    *,
+    index: int,
+    label: str,
+    rng: random.Random,
+    preserve_base_duration: bool,
+) -> tuple[str, bool, float]:
     at = float(options.get("at", 0) or 0)
     source_start = float(options.get("source_start", 0) or 0)
     source_stop = float(options.get("source_stop", 0) or 0)
@@ -5012,10 +4764,9 @@ def _audio_overlay_output(
     loop = bool(options.get("loop"))
     fade_in = float(options.get("fade_in", 0) or 0)
     fade_out = float(options.get("fade_out", 0) or 0)
-    preserve_base_duration = bool(options.get("_preserve_base_duration"))
-    if bool(options.get("random_time")):
-        available = max(0.0, probe.duration - min(second_probe.duration, 10))
-        at = random.SystemRandom().uniform(0, available) if available else 0
+    if options.get("random_time"):
+        available = max(0.0, base_duration - min(clip_duration, 10))
+        at = rng.uniform(0, available) if available else 0
     if not 0 <= at <= MAX_MEDIA_DURATION:
         raise ValueError(
             f"Overlay time must be between 0 and {MAX_MEDIA_DURATION:g} seconds."
@@ -5047,7 +4798,7 @@ def _audio_overlay_output(
     trim = f"atrim=start={source_start:g}"
     if source_end is not None:
         trim += f":end={source_end:g}"
-    overlay_chain = f"[1:a]{trim},asetpts=PTS-STARTPTS"
+    overlay_chain = f"[{index}:a]{trim},asetpts=PTS-STARTPTS"
     if pitch:
         ratio = 2 ** (pitch / 12)
         overlay_chain += (
@@ -5055,21 +4806,21 @@ def _audio_overlay_output(
         )
     if speed != 1:
         overlay_chain += f",{_atempo_chain(speed)}"
-    source_duration = max(0.0, second_probe.duration - source_start)
+    source_duration = max(0.0, clip_duration - source_start)
     if source_end is not None:
         source_duration = min(source_duration, source_end - source_start)
-    remaining_duration = max(0.0, probe.duration - at)
+    remaining_duration = max(0.0, (base_duration or STILL_SOUND_SECONDS) - at)
+    if loop and not remaining_duration:
+        raise ValueError("Start the loop before the end of the clip.")
     overlay_duration = remaining_duration if loop else source_duration / speed
     target_duration = (
-        probe.duration
-        if preserve_base_duration and probe.duration > 0
-        else max(probe.duration, at + overlay_duration)
+        base_duration
+        if preserve_base_duration and base_duration > 0
+        else max(base_duration, at + overlay_duration)
     )
     target_duration = min(MAX_MEDIA_DURATION, target_duration)
     effective_duration = max(0.0, min(overlay_duration, target_duration - at))
-    if loop and effective_duration:
-        overlay_chain += f",atrim=duration={effective_duration:g}"
-    elif effective_duration and effective_duration < overlay_duration:
+    if effective_duration and (loop or effective_duration < overlay_duration):
         overlay_chain += f",atrim=duration={effective_duration:g}"
     if fade_in and effective_duration:
         fade_duration = min(fade_in, effective_duration)
@@ -5078,7 +4829,28 @@ def _audio_overlay_output(
         fade_duration = min(fade_out, effective_duration)
         fade_start = max(0.0, effective_duration - fade_duration)
         overlay_chain += f",afade=t=out:st={fade_start:g}:d={fade_duration:g}"
-    overlay_chain += f",volume={volume:g},adelay={round(at * 1000)}:all=1[overlay]"
+    overlay_chain += f",volume={volume:g},adelay={round(at * 1000)}:all=1[{label}]"
+    return overlay_chain, loop, target_duration
+
+
+def _audio_overlay_output(
+    input_data: bytes,
+    second_data: bytes,
+    probe: MediaProbe,
+    options: dict[str, Any],
+) -> EffectResult:
+    second_probe = probe_media_sync(second_data)
+    if not second_probe.has_audio:
+        raise ValueError("The overlay file does not contain audio.")
+    overlay_chain, loop, target_duration = _prepare_audio_overlay(
+        probe.duration,
+        second_probe.duration,
+        options,
+        index=1,
+        label="overlay",
+        rng=random.SystemRandom(),
+        preserve_base_duration=bool(options.get("_preserve_base_duration")),
+    )
 
     if probe.has_audio:
         if target_duration > 0:
@@ -5102,14 +4874,29 @@ def _audio_overlay_output(
             else "anull"
         )
         audio_graph = f"{overlay_chain};[overlay]{duration_chain}[a]"
+    return _mixed_audio_output(
+        input_data, probe, target_duration, audio_graph, [(second_data, loop)]
+    )
+
+
+def _mixed_audio_output(
+    input_data: bytes,
+    probe: MediaProbe,
+    target_duration: float,
+    audio_graph: str,
+    inputs: Sequence[tuple[bytes, bool]],
+) -> EffectResult:
+    """Keep the original video or hold a still for the length of the mix."""
     map_arguments: list[str] = []
-    extension = 0.0
+    filters: list[str] = []
     if probe.has_video:
+        if probe.width % 2 or probe.height % 2:
+            filters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
         extension = max(0.0, target_duration - probe.duration)
         if extension > 0.001:
-            audio_graph += (
-                f";[0:v]tpad=stop_mode=clone:stop_duration={extension:g}[video]"
-            )
+            filters.append(f"tpad=stop_mode=clone:stop_duration={extension:g}")
+        if filters:
+            audio_graph += f";[0:v]{','.join(filters)}[video]"
             map_arguments.extend(["-map", "[video]"])
         else:
             map_arguments.extend(["-map", "0:v:0"])
@@ -5117,16 +4904,11 @@ def _audio_overlay_output(
     return _video_command_output(
         input_data,
         filename="audio-overlay",
-        second_data=second_data,
-        second_loop=loop,
+        additional_inputs=inputs,
         filter_complex=audio_graph,
         map_arguments=map_arguments,
         output_extension="mp4" if probe.has_video else "mp3",
-        copy_video=(
-            probe.has_video
-            and extension <= 0.001
-            and probe.can_copy_video_to_discord_mp4
-        ),
+        copy_video=not filters and probe.can_copy_video_to_discord_mp4,
         media_probe=probe,
     )
 
@@ -5153,89 +4935,17 @@ def render_sound_effect_batch_sync(
     target_duration = probe.duration
     generator = random.SystemRandom()
 
-    for index, (effect_data, catalog_duration, raw_options) in enumerate(
-        sound_effects,
-        start=1,
-    ):
-        options = raw_options.copy()
-        at = float(options.get("at", 0) or 0)
-        source_start = float(options.get("source_start", 0) or 0)
-        source_stop = float(options.get("source_stop", 0) or 0)
-        duration = float(options.get("duration", 0) or 0)
-        volume = float(options.get("volume", 1) or 0)
-        pitch = float(options.get("pitch", 0) or 0)
-        speed = float(options.get("speed", 1) or 0)
-        loop = bool(options.get("loop"))
-        fade_in = float(options.get("fade_in", 0) or 0)
-        fade_out = float(options.get("fade_out", 0) or 0)
-        if bool(options.get("random_time")):
-            available = max(0.0, probe.duration - min(catalog_duration, 10))
-            at = generator.uniform(0, available) if available else 0
-        if not 0 <= at <= MAX_MEDIA_DURATION:
-            raise ValueError(
-                f"Overlay time must be between 0 and {MAX_MEDIA_DURATION:g} seconds."
-            )
-        if not 0 <= source_start <= MAX_MEDIA_DURATION:
-            raise ValueError(
-                "Audio source start must be between 0 and "
-                f"{MAX_MEDIA_DURATION:g} seconds."
-            )
-        if not 0 <= source_stop <= MAX_MEDIA_DURATION:
-            raise ValueError(
-                "Audio source stop must be between 0 and "
-                f"{MAX_MEDIA_DURATION:g} seconds."
-            )
-        if not 0 <= duration <= MAX_MEDIA_DURATION:
-            raise ValueError(
-                f"Audio duration must be between 0 and {MAX_MEDIA_DURATION:g} seconds."
-            )
-        if not 0 <= volume <= 5:
-            raise ValueError("Audio overlay volume must be between 0 and 5.")
-        if not -12 <= pitch <= 12:
-            raise ValueError("Audio overlay pitch must be between -12 and 12.")
-        if not 0.25 <= speed <= 4:
-            raise ValueError("Audio overlay speed must be between 0.25 and 4.")
-        if not 0 <= fade_in <= 30 or not 0 <= fade_out <= 30:
-            raise ValueError("Sound-effect fades must be between 0 and 30 seconds.")
-
-        source_end = source_start + duration if duration > 0 else source_stop or None
-        if source_end is not None and source_end <= source_start:
-            raise ValueError("Audio source stop must be after its start time.")
-        source_duration = max(0.0, catalog_duration - source_start)
-        if source_end is not None:
-            source_duration = min(source_duration, source_end - source_start)
-        remaining_duration = max(0.0, probe.duration - at)
-        overlay_duration = remaining_duration if loop else source_duration / speed
-        item_target = (
-            probe.duration
-            if probe.duration > 0
-            else min(MAX_MEDIA_DURATION, at + overlay_duration)
+    for index, (effect_data, catalog_duration, options) in enumerate(sound_effects, 1):
+        chain, loop, item_target = _prepare_audio_overlay(
+            probe.duration,
+            catalog_duration,
+            options,
+            index=index,
+            label=f"overlay{index}",
+            rng=generator,
+            preserve_base_duration=True,
         )
         target_duration = max(target_duration, item_target)
-        effective_duration = max(0.0, min(overlay_duration, max(0.0, item_target - at)))
-
-        trim = f"atrim=start={source_start:g}"
-        if source_end is not None:
-            trim += f":end={source_end:g}"
-        chain = f"[{index}:a]{trim},asetpts=PTS-STARTPTS"
-        if pitch:
-            ratio = 2 ** (pitch / 12)
-            chain += (
-                f",asetrate=44100*{ratio:g},aresample=44100," f"atempo={1 / ratio:g}"
-            )
-        if speed != 1:
-            chain += f",{_atempo_chain(speed)}"
-        if effective_duration and (loop or effective_duration < overlay_duration):
-            chain += f",atrim=duration={effective_duration:g}"
-        if fade_in and effective_duration:
-            chain += f",afade=t=in:st=0:d={min(fade_in, effective_duration):g}"
-        if fade_out and effective_duration:
-            fade_duration = min(fade_out, effective_duration)
-            chain += (
-                f",afade=t=out:st={max(0.0, effective_duration - fade_duration):g}:"
-                f"d={fade_duration:g}"
-            )
-        chain += f",volume={volume:g},adelay={round(at * 1000)}:all=1[overlay{index}]"
         prepared.append((effect_data, loop, chain))
 
     target_duration = min(MAX_MEDIA_DURATION, target_duration)
@@ -5263,31 +4973,12 @@ def render_sound_effect_batch_sync(
             f"atrim=duration={target_duration:g}[a]"
         )
 
-    map_arguments: list[str] = []
-    extension = 0.0
-    if probe.has_video:
-        extension = max(0.0, target_duration - probe.duration)
-        if extension > 0.001:
-            graph.append(
-                f"[0:v]tpad=stop_mode=clone:stop_duration={extension:g}[video]"
-            )
-            map_arguments.extend(["-map", "[video]"])
-        else:
-            map_arguments.extend(["-map", "0:v:0"])
-    map_arguments.extend(["-map", "[a]"])
-    return _video_command_output(
+    return _mixed_audio_output(
         input_data,
-        filename="audio-overlay",
-        additional_inputs=[(data, loop) for data, loop, _ in prepared],
-        filter_complex=";".join(graph),
-        map_arguments=map_arguments,
-        output_extension="mp4" if probe.has_video else "mp3",
-        copy_video=(
-            probe.has_video
-            and extension <= 0.001
-            and probe.can_copy_video_to_discord_mp4
-        ),
-        media_probe=probe,
+        probe,
+        target_duration,
+        ";".join(graph),
+        [(data, loop) for data, loop, _ in prepared],
     )
 
 
@@ -5295,6 +4986,32 @@ render_sound_effect_batch = to_thread(render_sound_effect_batch_sync)
 
 
 AdhdMode = Literal["fast", "slow", "normal", "lowered", "nightcore"]
+SPEED_VARIATIONS = {"gentle": (0.08, 0.2), "normal": (0.2, 0.5), "strong": (0.5, 1.0)}
+
+
+def _variable_speed_segments(
+    duration: float, variation: str, rng: random.Random | random.SystemRandom
+) -> list[tuple[float, float, float, AdhdMode]]:
+    """Alternate faster and slower passages without changing the voice."""
+    if variation not in SPEED_VARIATIONS:
+        raise ValueError("Choose gentle, normal or strong speed variation.")
+    if duration < 0.4:
+        raise ValueError("Use a longer clip to vary the speed.")
+    # Jitter interior boundaries only, keeping each section at least half a slot.
+    count = min(36, max(2, round(duration / 2.5)))
+    low, high = SPEED_VARIATIONS[variation]
+    segments: list[tuple[float, float, float, AdhdMode]] = []
+    start = 0.0
+    for i in range(1, count + 1):
+        end = (
+            duration
+            if i == count
+            else duration * (i + rng.uniform(-0.25, 0.25)) / count
+        )
+        rate = 1 + rng.uniform(low, high)
+        segments.append((start, end, rate if i % 2 else 1 / rate, "normal"))
+        start = end
+    return segments
 
 
 def _adhd_segments(
@@ -5335,13 +5052,20 @@ def _adhd_segments(
     return segments
 
 
-def _adhd_output(input_data: bytes, probe: MediaProbe) -> EffectResult:
+def _adhd_output(
+    input_data: bytes, probe: MediaProbe, variation: str = ""
+) -> EffectResult:
     if not probe.has_video and not probe.has_audio:
         raise ValueError("ADHD requires a video or audio file.")
     if probe.duration <= 0:
         raise ValueError("Could not determine the media duration.")
 
-    segments = _adhd_segments(probe.duration, random.SystemRandom())
+    rng = random.SystemRandom()
+    segments = (
+        _variable_speed_segments(probe.duration, variation, rng)
+        if variation
+        else _adhd_segments(probe.duration, rng)
+    )
 
     filters: list[str] = []
     map_arguments: list[str] = []
@@ -5353,12 +5077,13 @@ def _adhd_output(input_data: bytes, probe: MediaProbe) -> EffectResult:
             label = f"v{index}"
             filters.append(
                 f"[vsrc{index}]trim=start={start:g}:end={end:g},"
-                f"setpts=(PTS-STARTPTS)/{factor:g}[{label}]"
+                f"settb=AVTB,setpts=(PTS-STARTPTS)/{factor:g}[{label}]"
             )
             video_outputs.append(f"[{label}]")
-        filters.append(
-            f"{''.join(video_outputs)}concat=n={len(video_outputs)}:v=1:a=0[v]"
-        )
+        if not (variation and probe.has_audio):
+            filters.append(
+                f"{''.join(video_outputs)}concat=n={len(video_outputs)}:v=1:a=0[v]"
+            )
         map_arguments.extend(["-map", "[v]"])
 
     if probe.has_audio:
@@ -5381,9 +5106,13 @@ def _adhd_output(input_data: bytes, probe: MediaProbe) -> EffectResult:
                 f"channel_layouts=stereo[{label}]"
             )
             audio_outputs.append(f"[{label}]")
-        filters.append(
-            f"{''.join(audio_outputs)}concat=n={len(audio_outputs)}:v=0:a=1[a]"
-        )
+        if variation and probe.has_video:
+            pairs = "".join(f"[v{i}][a{i}]" for i in range(len(segments)))
+            filters.append(f"{pairs}concat=n={len(segments)}:v=1:a=1[v][a]")
+        else:
+            filters.append(
+                f"{''.join(audio_outputs)}concat=n={len(audio_outputs)}:v=0:a=1[a]"
+            )
         map_arguments.extend(["-map", "[a]"])
 
     return _video_command_output(
@@ -5533,20 +5262,7 @@ def _remove_platform_outro(
             "0:v:0",
             "-map",
             "0:a?",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "22",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "+faststart",
+            *_mp4_output_args("veryfast"),
             output_path,
         ]
         _run(command)
@@ -5807,13 +5523,7 @@ def _render_video_effect_sync(
                 "A still image has no frames to reverse."
             )
 
-    if media_probe is None:
-        with tempfile.TemporaryDirectory(prefix="fishie-video-probe-") as directory:
-            path = os.path.join(directory, "input.media")
-            Path(path).write_bytes(input_data)
-            probe = _probe_path(path)
-    else:
-        probe = media_probe
+    probe = media_probe or probe_media_sync(input_data)
 
     if effect == "meme":
         # Keep direct video-effect callers on the same Pillow-backed renderer
@@ -5827,7 +5537,7 @@ def _render_video_effect_sync(
         )
 
     if effect == "adhd":
-        return _adhd_output(input_data, probe)
+        return _adhd_output(input_data, probe, options.get("variation", ""))
 
     if effect in {"removeoutrotiktok", "removeoutroreels"}:
         platform = "tiktok" if effect == "removeoutrotiktok" else "reels"
@@ -6162,7 +5872,7 @@ def _still_gif(frame: Image.Image) -> bytes:
     return output.getvalue()
 
 
-def _image_gif(data: bytes, target: int) -> bytes | None:
+def _convert_image(data: bytes, output_format: str, target: int) -> bytes | None:
     try:
         opened = Image.open(BytesIO(data))
     except UnidentifiedImageError:
@@ -6170,22 +5880,51 @@ def _image_gif(data: bytes, target: int) -> bytes | None:
 
     with opened:
         count = _validated_frame_count(opened)
-        if opened.format == "GIF" and len(data) <= target:
+        if output_format == "gif" and opened.format == "GIF" and len(data) <= target:
             opened.seek(count - 1)
             opened.load()
             return data
 
         # An APNG can have a still preview which isn't part of the animation.
         start = int(count > 1 and bool(opened.info.get("default_image")))
+        if output_format in {"png", "jpg"}:
+            opened.seek(start)
+            frame = ImageOps.exif_transpose(opened).convert("RGBA")
+            return _save_frames(
+                [frame],
+                [],
+                filename="converted",
+                jpeg_quality=92 if output_format == "jpg" else None,
+            ).data
+        if output_format == "apng" and count == 1:
+            return data  # FFmpeg can decode still WebP directly.
+
         edge = _gif_edge(opened.width, opened.height, count - start, target)
+        loop = opened.info.get("loop", 0)
         frames: list[Image.Image] = []
         delays: list[int] = []
         for i in range(start, count):
             opened.seek(i)
             frame = ImageOps.exif_transpose(opened).convert("RGBA")
-            frame.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+            if output_format == "gif":
+                frame.thumbnail((edge, edge), Image.Resampling.LANCZOS)
             frames.append(frame)
             delays.append(max(10, round(opened.info.get("duration") or 100)))
+
+    if output_format in {"webp", "apng"}:
+        if sum(delays) > MAX_MEDIA_DURATION * 1000:
+            raise ValueError("Animated images are limited to 10 minutes.")
+        output = BytesIO()
+        frames[0].save(
+            output,
+            "WEBP" if output_format == "webp" else "PNG",
+            save_all=len(frames) > 1,
+            append_images=frames[1:],
+            duration=delays,
+            loop=loop if isinstance(loop, int) and 0 <= loop <= 65535 else 0,
+            lossless=True,
+        )
+        return output.getvalue()
 
     def encode() -> bytes:
         if len(frames) == 1:
@@ -6201,6 +5940,14 @@ def _image_gif(data: bytes, target: int) -> bytes | None:
             frame.thumbnail((edge, edge), Image.Resampling.LANCZOS)
         encoded = encode()
     return encoded
+
+
+def _animation_filter(rate: float, side: int) -> str:
+    return (
+        f"fps='if(gt(source_fps,0),min(source_fps,{rate}),{rate})':round=up:eof_action=pass,"
+        f"scale='min({side},iw)':'min({side},ih)':"
+        "force_original_aspect_ratio=decrease:flags=lanczos"
+    )
 
 
 def _render_gif(source: str, output: str, probe: MediaProbe, target: int) -> None:
@@ -6240,16 +5987,9 @@ def _render_gif(source: str, output: str, probe: MediaProbe, target: int) -> Non
     edge = _gif_edge(probe.width, probe.height, frame_count, target)
     palette = str(Path(output).with_name("palette.png"))
 
-    def filters(rate: float, side: int) -> str:
-        return (
-            f"fps='if(gt(source_fps,0),min(source_fps,{rate}),{rate})':round=up:eof_action=pass,"
-            f"scale='min({side},iw)':'min({side},ih)':"
-            "force_original_aspect_ratio=decrease:flags=lanczos"
-        )
-
     # Sample a shared palette first so FFmpeg never buffers the entire clip
     # waiting for palettegen. Reuse it if the full encode needs downsizing.
-    sample = filters(min(fps, 120 / duration), min(edge, 384))
+    sample = _animation_filter(min(fps, 120 / duration), min(edge, 384))
     _run(
         [
             *command,
@@ -6269,7 +6009,7 @@ def _render_gif(source: str, output: str, probe: MediaProbe, target: int) -> Non
                 "-i",
                 palette,
                 "-filter_complex",
-                f"[0:v:0]{filters(fps, edge)}[v];[v][1:v]paletteuse="
+                f"[0:v:0]{_animation_filter(fps, edge)}[v];[v][1:v]paletteuse="
                 "dither=bayer:bayer_scale=3:diff_mode=rectangle",
                 "-an",
                 "-loop",
@@ -6291,27 +6031,34 @@ def convert_media_sync(
     gif_limit: int = GIF_TARGET_BYTES,
 ) -> EffectResult:
     output_format = output_format.casefold()
-    if output_format not in {
-        "mp4",
-        "mov",
-        "webm",
-        "gif",
-        "mp3",
-        "wav",
-        "ogg",
-        "opus",
-    }:
-        raise ValueError("Format must be mp4, mov, webm, gif, mp3, wav, ogg, or opus.")
-    if output_format == "gif":
+    if output_format not in MEDIA_OUTPUT_FORMATS:
+        raise ValueError(
+            "Choose a format: " + ", ".join(get_args(MediaOutputFormat)) + "."
+        )
+    if output_format == "jpeg":
+        output_format = "jpg"
+    filename = f"converted-{index}.{output_format}"
+    # Some FFmpeg versions only decode static WebP. Feed animations to the
+    # video encoder as APNG so the frames and their delays survive intact.
+    webp_video = (
+        output_format in {"mp4", "mov", "webm"}
+        and data.startswith(b"RIFF")
+        and data[8:12] == b"WEBP"
+    )
+    if output_format in {"gif", "png", "jpg", "webp"} or webp_video:
         gif_limit = min(gif_limit, GIF_TARGET_BYTES)
         try:
-            image = _image_gif(data, gif_limit)
+            image = _convert_image(
+                data, "apng" if webp_video else output_format, gif_limit
+            )
         except (Image.DecompressionBombError, OSError, EOFError) as error:
             raise ValueError(
                 "That image is too large or could not be decoded."
             ) from error
         if image is not None:
-            return EffectResult(image, f"converted-{index}.gif")
+            if not webp_video:
+                return EffectResult(image, filename)
+            data = image
     with tempfile.TemporaryDirectory(prefix="fishie-convert-") as directory:
         input_path = os.path.join(directory, "input.media")
         output_path = os.path.join(directory, f"converted.{output_format}")
@@ -6319,34 +6066,58 @@ def convert_media_sync(
         probe = _probe_path(input_path)
         if output_format == "gif":
             _render_gif(input_path, output_path, probe, gif_limit)
-            return EffectResult(
-                Path(output_path).read_bytes(), f"converted-{index}.gif"
+            return EffectResult(Path(output_path).read_bytes(), filename)
+        if not probe.has_video and output_format in {
+            "mp4",
+            "mov",
+            "webm",
+            "png",
+            "jpg",
+            "webp",
+        }:
+            raise ValueError(
+                f"{output_format.upper()} conversion requires an image or video."
             )
         command = ["ffmpeg", "-y", "-i", input_path]
-        if output_format in {"mp4", "mov"}:
-            if not probe.has_video:
-                raise ValueError(f"{output_format.upper()} conversion requires video.")
+        if output_format in {"mp4", "mov", "webm"}:
+            filters = []
+            if any(name.endswith("_pipe") for name in probe.format_names) or (
+                "gif" in probe.format_names and probe.video_frames == 1
+            ):
+                filters.append("tpad=stop_mode=clone:stop_duration=3")
+                command.extend(["-t", "3"])
+            if output_format != "webm":
+                # H.264 yuv420p needs even sides. Retain every original pixel.
+                filters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
+            if filters:
+                command.extend(["-vf", ",".join(filters)])
+
+        if output_format in {"png", "jpg"}:
+            command.extend(["-an", "-frames:v", "1", "-update", "1"])
+            if output_format == "jpg":
+                command.extend(["-q:v", "2"])
+        elif output_format == "webp":
+            # Cover the full clip within the same decode budget as image inputs.
+            duration = probe.duration if probe.duration > 0 else MAX_MEDIA_DURATION
+            fps = min(20, MAX_ANIMATION_FRAMES / duration)
+            count = max(1, math.ceil(fps * duration))
+            edge = min(960, math.isqrt(MAX_TOTAL_PIXELS // count))
             command.extend(
                 [
+                    "-an",
+                    "-vf",
+                    _animation_filter(fps, edge),
+                    "-frames:v",
+                    str(MAX_ANIMATION_FRAMES),
                     "-c:v",
-                    "libx264",
-                    "-preset",
-                    "fast",
-                    "-crf",
-                    "22",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "128k",
-                    "-movflags",
-                    "+faststart",
+                    "libwebp_anim",
+                    "-loop",
+                    "0",
                 ]
             )
+        elif output_format in {"mp4", "mov"}:
+            command.extend(_mp4_output_args("fast"))
         elif output_format == "webm":
-            if not probe.has_video:
-                raise ValueError("WebM conversion requires video.")
             command.extend(
                 [
                     "-c:v",
@@ -6373,7 +6144,7 @@ def convert_media_sync(
             if not probe.has_audio:
                 raise ValueError("OGG conversion requires audio.")
             command.extend(["-vn", "-c:a", "libvorbis", "-q:a", "5"])
-        else:
+        elif output_format == "opus":
             if not probe.has_audio:
                 raise ValueError("Opus conversion requires audio.")
             command.extend(["-vn", "-c:a", "libopus", "-b:a", "128k"])
@@ -6381,8 +6152,8 @@ def convert_media_sync(
         _run(command)
         return EffectResult(
             Path(output_path).read_bytes(),
-            f"converted-{index}.{output_format}",
-            displayable=output_format in {"mp4", "webm"},
+            filename,
+            displayable=output_format in {"mp4", "webm", "png", "jpg", "webp"},
         )
 
 

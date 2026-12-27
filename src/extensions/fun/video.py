@@ -26,7 +26,6 @@ from utils.downloads import (
 )
 from utils.errors import DownloadError
 from utils.ffmpeg import FILE_INPUT
-from utils.functions import get_or_fetch_user
 from utils.media_edits import MediaEdit
 from utils.media_sites import is_audio_source
 from utils.network import (
@@ -39,12 +38,28 @@ from utils.network import (
 from utils.paginator import LayoutPager
 from utils.paths import DOWNLOADS_ROOT
 
-from .library_uploads import resolve_library_filters, video_media_condition
+from .library_uploads import (
+    LibraryUploadsPageSource,
+    dm_approved_upload,
+    random_filename,
+    resolve_library_filters,
+    safe_text,
+    sanitize_filename,
+    send_upload_stats,
+    video_media_condition,
+)
 from .upload_limits import consume_manual_uploads, manual_upload_lock
 from .upload_progress import UploadProgress
+from .upload_review import (
+    REVIEW_GUILD_ID,
+    REVIEW_MODERATOR_ROLE_ID,
+    UploadDenyModal,
+    UploadReviewMixin,
+    UploadReviewView,
+    is_library_response,
+)
 
 if TYPE_CHECKING:
-    from core import Fishie
     from extensions.context import Context
 
 
@@ -52,9 +67,9 @@ if TYPE_CHECKING:
 # into the operator configuration.  The source guild is not a permission
 # boundary.  Users may submit from a DM or another guild, but reviews always
 # go to this private moderation channel.
-VIDEO_REVIEW_GUILD_ID = 939497177821110272
+VIDEO_REVIEW_GUILD_ID = REVIEW_GUILD_ID
 VIDEO_REVIEW_CHANNEL_ID = 1536730398292181042
-VIDEO_REVIEW_MODERATOR_ROLE_ID = 1538971877563703427
+VIDEO_REVIEW_MODERATOR_ROLE_ID = REVIEW_MODERATOR_ROLE_ID
 VIDEO_MAX_BYTES = 500 * 1024 * 1024
 VIDEO_EXTENSIONS = {".avi", ".m4v", ".mov", ".mp4", ".mkv", ".webm"}
 GIF_SIGNATURES = (b"GIF87a", b"GIF89a")
@@ -67,288 +82,33 @@ VIDEO_COMPRESSION_TIMEOUT = 120
 VIDEO_LIBRARY_ID_LOCK = 0x564944454F  # "VIDEO"
 
 
-def _safe_text(value: object, *, limit: int = 1_000) -> str:
-    return discord.utils.escape_mentions(
-        discord.utils.escape_markdown(str(value or ""))
-    )[:limit]
+class VideoDenyModal(UploadDenyModal, title="Deny video"):
+    placeholder = "Explain why this video was denied."
 
 
-def _safe_video_filename(value: object, *, fallback: str = "video.mp4") -> str:
-    """Return a safe filename for a Discord upload."""
+class VideoReviewView(UploadReviewView):
+    kind = "video"
+    deny_modal = VideoDenyModal
+    cog: VideoCommands
 
-    name = Path(unquote(str(value or ""))).name
-    name = "".join(
-        character
-        for character in name
-        if character.isalnum() or character in {".", "-", "_", " "}
-    ).strip(" .")
-    return (name or fallback)[:255]
+    async def approve_upload(self, interaction: discord.Interaction) -> int | None:
+        return await self.cog._approve_video(interaction, self.upload_id)
 
-
-def _random_video_filename(source: object) -> str:
-    """Create a non-identifying filename while preserving the media type."""
-
-    suffix = Path(str(source or "")).suffix.casefold()
-    if suffix not in VIDEO_EXTENSIONS:
-        suffix = ".mp4"
-    token = secrets.token_urlsafe(8).strip("-_") or secrets.token_hex(8)
-    return f"{token}{suffix}"
-
-
-class VideoDenyModal(discord.ui.Modal, title="Deny video"):
-    reason = discord.ui.TextInput(
-        label="Reason",
-        placeholder="Explain why this video was denied.",
-        required=False,
-        max_length=1_000,
-        style=discord.TextStyle.paragraph,
-    )
-
-    def __init__(self, view: "VideoReviewView") -> None:
-        super().__init__()
-        self.view_ref = view
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        if not await self.view_ref.cog._can_review(interaction):
-            await interaction.response.send_message(
-                "Only Fishie reviewers can use these controls.", ephemeral=True
-            )
-            return
-        await interaction.response.defer(ephemeral=True)
-        reason = str(self.reason.value).strip() or "No reason was provided."
-        result = await self.view_ref.cog._deny_video(
-            interaction,
-            self.view_ref.upload_id,
-            reason,
-            block=False,
+    async def deny_upload(
+        self, interaction: discord.Interaction, reason: str, *, block: bool
+    ) -> bool:
+        return await self.cog._deny_video(
+            interaction, self.upload_id, reason, block=block
         )
-        if result:
-            await self.view_ref.mark_denied(
-                f"❌ Video denied.\nReason: {_safe_text(reason)}"
-            )
-            await interaction.followup.send(
-                "The video was denied and the uploader was notified.", ephemeral=True
-            )
-        else:
-            await interaction.followup.send(
-                "That submission has already been reviewed.", ephemeral=True
-            )
-        self.view_ref.stop()
 
 
-class VideoReviewView(discord.ui.View):
-    """Persistent moderation controls for one pending video submission."""
-
-    def __init__(
-        self,
-        cog: "VideoCommands",
-        upload_id: int,
-        *,
-        block_disabled: bool = False,
-    ) -> None:
-        super().__init__(timeout=None)
-        self.cog = cog
-        self.upload_id = upload_id
-        self.review_message: discord.Message | None = None
-        self.approve_button = discord.ui.Button(
-            label="Approve",
-            style=discord.ButtonStyle.success,
-            custom_id=f"fishie:video:{upload_id}:approve",
-        )
-        self.deny_button = discord.ui.Button(
-            label="Deny",
-            style=discord.ButtonStyle.danger,
-            custom_id=f"fishie:video:{upload_id}:deny",
-        )
-        self.block_button = discord.ui.Button(
-            label="Block User",
-            style=discord.ButtonStyle.danger,
-            custom_id=f"fishie:video:{upload_id}:block",
-            disabled=block_disabled,
-        )
-        self.approve_button.callback = self.approve
-        self.deny_button.callback = self.deny
-        self.block_button.callback = self.block
-        self.add_item(self.approve_button)
-        self.add_item(self.deny_button)
-        self.add_item(self.block_button)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if await self.cog._can_review(interaction):
-            return True
-        await interaction.response.send_message(
-            "Only Fishie reviewers can use these controls.", ephemeral=True
-        )
-        return False
-
-    def disable_all(self) -> None:
-        for item in self.children:
-            if isinstance(item, discord.ui.Button):
-                item.disabled = True
-
-    async def mark_denied(self, text: str) -> None:
-        """Leave the review record visible while disabling its controls."""
-
-        self.disable_all()
-        if self.review_message is None:
-            return
-        try:
-            await self.review_message.edit(
-                content=text,
-                view=self,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except (discord.Forbidden, discord.HTTPException, discord.NotFound):
-            self.cog.bot.logger.warning(
-                "Could not update denied video review message %s",
-                self.upload_id,
-                exc_info=True,
-            )
-
-    async def approve(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        self.review_message = interaction.message
-        try:
-            library_id = await self.cog._approve_video(interaction, self.upload_id)
-        except commands.BadArgument as error:
-            await interaction.followup.send(str(error), ephemeral=True)
-            return
-        self.disable_all()
-        if library_id is not None:
-            message = interaction.message
-            if message is not None:
-                await message.edit(
-                    content="✅ Video approved and added to the Fishie video library.",
-                    view=self,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            else:
-                await interaction.followup.send(
-                    "Video approved and added to the Fishie video library.",
-                    ephemeral=True,
-                )
-        else:
-            await interaction.followup.send(
-                "That submission has already been reviewed.", ephemeral=True
-            )
-        self.stop()
-
-    async def deny(self, interaction: discord.Interaction) -> None:
-        self.review_message = interaction.message
-        await interaction.response.send_modal(VideoDenyModal(self))
-
-    async def block(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        self.review_message = interaction.message
-        try:
-            blocked = await self.cog._deny_video(
-                interaction,
-                self.upload_id,
-                "The uploader has been blocked from submitting videos.",
-                block=True,
-            )
-        except commands.BadArgument as error:
-            await interaction.followup.send(str(error), ephemeral=True)
-            return
-        if blocked:
-            await self.mark_denied(
-                "🚫 Video denied. The uploader has been blocked from submitting videos."
-            )
-        else:
-            await interaction.followup.send(
-                "That submission has already been reviewed.", ephemeral=True
-            )
-        self.stop()
+class VideoUploadsPageSource(LibraryUploadsPageSource):
+    kind = "video"
+    empty_message = "No approved video uploads were found."
 
 
-class VideoUploadsPageSource:
-    """Components V2 page source for approved video uploads."""
-
-    def __init__(
-        self,
-        cog: "VideoCommands",
-        ctx: Context,
-        rows: list[dict[str, Any]],
-        *,
-        title: str,
-    ) -> None:
-        self.cog = cog
-        self.ctx = ctx
-        self.rows = rows
-        self.title = title
-
-    def get_max_pages(self) -> int:
-        return len(self.rows)
-
-    async def prepare_page(self, page_number: int) -> bool:
-        if page_number < 0 or page_number >= len(self.rows):
-            return False
-        row = self.rows[page_number]
-        if row.get("current_url") is None:
-            row["current_url"] = await self.cog._current_video_url(
-                upload_id=int(row["id"]),
-                source_url=str(row["source_url"]),
-                review_message_id=(
-                    int(row["review_message_id"])
-                    if row.get("review_message_id") is not None
-                    else None
-                ),
-            )
-        if row.get("uploader_name") is None:
-            try:
-                uploader = await get_or_fetch_user(
-                    self.ctx.bot, int(row["uploader_id"])
-                )
-                row["uploader_name"] = getattr(uploader, "name", None)
-            except (discord.HTTPException, discord.NotFound):
-                row["uploader_name"] = None
-        return True
-
-    def format_page(self, page_number: int) -> list[discord.ui.Item[Any]]:
-        if not self.rows:
-            return [
-                discord.ui.TextDisplay(f"## {self.title}"),
-                discord.ui.Separator(),
-                discord.ui.TextDisplay("No approved video uploads were found."),
-            ]
-
-        row = self.rows[page_number]
-        library_id = int(row.get("library_id") or row["id"])
-        uploader_id = int(row["uploader_id"])
-        uploader_name = _safe_text(
-            row.get("uploader_name") or f"User {uploader_id}", limit=100
-        )
-        source_url = str(row.get("current_url") or row["source_url"])
-        metadata = discord.ui.TextDisplay(
-            f"-# Library ID `{library_id}` · Uploaded by {uploader_name} (`{uploader_id}`)\n"
-            f"Page {page_number + 1}/{len(self.rows)}"
-        )
-        items: list[discord.ui.Item[Any]] = [discord.ui.TextDisplay(f"## {self.title}")]
-        if source_url:
-            items.extend(
-                (
-                    discord.ui.Separator(),
-                    discord.ui.MediaGallery(discord.MediaGalleryItem(source_url)),
-                    discord.ui.Separator(),
-                    metadata,
-                )
-            )
-        else:
-            items.extend(
-                (
-                    discord.ui.Separator(),
-                    discord.ui.TextDisplay("The video URL is currently unavailable."),
-                    discord.ui.Separator(),
-                    metadata,
-                )
-            )
-        return items
-
-
-class VideoCommands:
+class VideoCommands(UploadReviewMixin):
     """Mixin used by the Fun cog for the community video library."""
-
-    bot: Fishie
 
     async def register_video_views(self) -> None:
         """Restore controls for pending review messages after a restart."""
@@ -412,69 +172,6 @@ class VideoCommands:
             return None
         return channel
 
-    @staticmethod
-    def _message_discord_media_url(message: object) -> str | None:
-        """Get a Discord-hosted file URL from attachments or an embed image."""
-
-        for attachment in getattr(message, "attachments", ()) or ():
-            url = str(getattr(attachment, "url", "") or "")
-            if url and is_discord_media_url(url):
-                return url
-        for embed in getattr(message, "embeds", ()) or ():
-            image = getattr(embed, "image", None)
-            for attribute in ("url", "proxy_url"):
-                url = str(getattr(image, attribute, "") or "")
-                if url and is_discord_media_url(url):
-                    return url
-        return None
-
-    async def _can_review(self, interaction: discord.Interaction) -> bool:
-        user = interaction.user
-        if user.id == int(self.bot.config["ids"]["owner_id"]):
-            return True
-        guild = interaction.guild
-        if guild is None:
-            return False
-        member = user if isinstance(user, discord.Member) else guild.get_member(user.id)
-        if member is None:
-            return False
-        if guild.id == VIDEO_REVIEW_GUILD_ID and any(
-            getattr(role, "id", None) == VIDEO_REVIEW_MODERATOR_ROLE_ID
-            for role in getattr(member, "roles", ())
-        ):
-            return True
-        return bool(member.guild_permissions.manage_guild)
-
-    async def _uploader_has_protected_role(self, user_id: int) -> bool | None:
-        """Return whether a video uploader has the protected uploader role.
-
-        ``None`` means the role could not be verified.  Review controls fail
-        closed in that case so a temporary Discord/API failure cannot be used
-        to block a protected uploader.
-        """
-
-        guild = self.bot.get_guild(VIDEO_REVIEW_GUILD_ID)
-        if guild is None:
-            try:
-                guild = await self.bot.fetch_guild(VIDEO_REVIEW_GUILD_ID)
-            except (discord.Forbidden, discord.HTTPException, discord.NotFound):
-                return None
-        member = guild.get_member(user_id)
-        if member is None:
-            try:
-                member = await guild.fetch_member(user_id)
-            except discord.NotFound:
-                return False
-            except (discord.Forbidden, discord.HTTPException):
-                return None
-        return any(
-            getattr(role, "id", None) == VIDEO_REVIEW_MODERATOR_ROLE_ID
-            for role in getattr(member, "roles", ())
-        )
-
-    def _is_bot_owner(self, user_id: int) -> bool:
-        return user_id == int(self.bot.config["ids"]["owner_id"])
-
     async def _video_counts(self, user_id: int) -> tuple[int, int]:
         row = await self.bot.pool.fetchrow(
             "SELECT COUNT(*) FILTER (WHERE status = 'approved') AS approved, "
@@ -518,7 +215,7 @@ class VideoCommands:
     @staticmethod
     def _video_filename(url: str, content_type: str) -> str:
         path_name = Path(unquote(urlsplit(url).path)).name
-        filename = _safe_video_filename(path_name, fallback="video")
+        filename = sanitize_filename(path_name, fallback="video")
         if Path(filename).suffix.casefold() in VIDEO_EXTENSIONS:
             return filename
 
@@ -527,7 +224,9 @@ class VideoCommands:
         )
         if extension is None or extension.casefold() not in VIDEO_EXTENSIONS:
             extension = ".mp4"
-        return _safe_video_filename(f"{Path(filename).stem}{extension}")
+        return sanitize_filename(
+            f"{Path(filename).stem}{extension}", fallback="video.mp4"
+        )
 
     async def _download_video_url(
         self,
@@ -608,11 +307,7 @@ class VideoCommands:
                     return temporary, filename, size, str(response.url)
 
             raise commands.BadArgument("The video URL redirected too many times.")
-        except commands.CommandError:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
-            raise
-        except asyncio.CancelledError:
+        except (commands.CommandError, asyncio.CancelledError):
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
             raise
@@ -658,7 +353,7 @@ class VideoCommands:
             raise commands.BadArgument("That video URL returned an empty file.")
         if self._is_gif_data(data):
             raise commands.BadArgument("GIFs are not accepted by the video command.")
-        safe_filename = _safe_video_filename(filename, fallback="video.mp4")
+        safe_filename = sanitize_filename(filename, fallback="video.mp4")
         suffix = Path(safe_filename).suffix.casefold()
         if suffix not in VIDEO_EXTENSIONS:
             raise commands.BadArgument(
@@ -678,38 +373,12 @@ class VideoCommands:
             ) from error
         return temporary, safe_filename, len(data), source_url
 
-    async def _reply_message(self, ctx: Context) -> discord.Message | None:
-        """Fetch the message explicitly replied to, without scanning history."""
-
-        current = getattr(ctx, "message", None)
-        reference = getattr(current, "reference", None)
-        message_id = getattr(reference, "message_id", None)
-        if message_id is None:
-            return None
-
-        replied = getattr(reference, "resolved", None)
-        if isinstance(replied, discord.Message):
-            return replied
-        try:
-            fetched = await ctx.fetch_message(message_id)
-        except (discord.HTTPException, discord.NotFound, AttributeError):
-            return None
-        return fetched if isinstance(fetched, discord.Message) else None
-
-    async def _reply_video_source(
-        self, ctx: Context, replied: discord.Message | None = None
-    ) -> tuple[discord.Attachment | None, str | None]:
-        """Return the first video media from the explicitly replied-to message."""
-
-        attachments, url = await self._reply_video_sources(ctx, replied)
-        return (attachments[0] if attachments else None), url
-
     async def _reply_video_sources(
-        self, ctx: Context, replied: discord.Message | None = None
+        self, ctx: Context, replied: discord.Message | None = discord.utils.MISSING
     ) -> tuple[list[discord.Attachment], str | None]:
         """Return all video attachments from the explicitly replied-to message."""
 
-        if replied is None:
+        if replied is discord.utils.MISSING:
             replied = await self._reply_message(ctx)
         if replied is None:
             return [], None
@@ -747,25 +416,9 @@ class VideoCommands:
 
     @staticmethod
     def _is_library_response(message: discord.Message, kind: str = "video") -> bool:
-        """Recognize a Fishie library response, including Components V2 text."""
+        return is_library_response(message, kind)
 
-        marker = f"fishie {kind}"
-        values = [str(getattr(message, "content", "") or "")]
-        for embed in getattr(message, "embeds", ()):
-            values.extend(
-                str(getattr(embed, attribute, "") or "")
-                for attribute in ("title", "description")
-            )
-            footer = getattr(embed, "footer", None)
-            values.append(str(getattr(footer, "text", "") or ""))
-        for component in getattr(message, "components", ()):
-            try:
-                values.append(str(component.to_dict()))
-            except (AttributeError, TypeError):
-                values.append(str(component))
-        return marker in " ".join(values).casefold()
-
-    async def _approved_source_exists(self, source_url: str) -> bool:
+    async def _approved_video_source_exists(self, source_url: str) -> bool:
         canonical = canonical_media_url(source_url)
         rows = await self.bot.pool.fetch(
             "SELECT source_url FROM video_uploads "
@@ -774,40 +427,6 @@ class VideoCommands:
         return any(
             canonical_media_url(str(row["source_url"])) == canonical for row in rows
         )
-
-    async def _dm_uploader(self, user_id: int, text: str) -> None:
-        try:
-            user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
-            await user.send(text, allowed_mentions=discord.AllowedMentions.none())
-        except (discord.Forbidden, discord.HTTPException, discord.NotFound):
-            self.bot.logger.info("Could not DM video uploader %s", user_id)
-
-    async def _dm_approved_video(
-        self, user_id: int, upload_id: int, source_url: str
-    ) -> None:
-        """Tell the uploader which approved library entry is theirs."""
-
-        try:
-            user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
-            view = discord.ui.LayoutView(timeout=300)
-            view.add_item(
-                discord.ui.Container(
-                    discord.ui.TextDisplay("## Your video was approved"),
-                    discord.ui.Separator(),
-                    discord.ui.MediaGallery(discord.MediaGalleryItem(source_url)),
-                    discord.ui.Separator(),
-                    discord.ui.TextDisplay(f"Library ID `{upload_id}`"),
-                    accent_color=self.bot.embedcolor,
-                )
-            )
-            await user.send(
-                view=view,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except (discord.Forbidden, discord.HTTPException, discord.NotFound):
-            self.bot.logger.info(
-                "Could not DM approved video %s to uploader %s", upload_id, user_id
-            )
 
     @staticmethod
     async def _run_video_tool(args: list[str], timeout: int) -> bytes | None:
@@ -878,7 +497,7 @@ class VideoCommands:
             "Try a shorter clip."
         )
 
-    async def _delete_review_message(self, message_id: int | None) -> bool:
+    async def _delete_video_review_message(self, message_id: int | None) -> bool:
         """Delete a review message, treating an already-missing message as removed."""
 
         if not message_id:
@@ -1033,7 +652,9 @@ class VideoCommands:
         if row is None:
             return None
         library_id = int(row["library_id"])
-        await self._dm_approved_video(
+        await dm_approved_upload(
+            self.bot,
+            "video",
             int(row["uploader_id"]),
             library_id,
             str(row["source_url"]),
@@ -1087,8 +708,8 @@ class VideoCommands:
                 "submitting videos to Fishie."
             )
         else:
-            message = f"Your video submission was denied.\nReason: {_safe_text(reason)}"
-        await self._dm_uploader(uploader_id, message)
+            message = f"Your video submission was denied.\nReason: {safe_text(reason)}"
+        await self._dm_uploader(uploader_id, message, kind="video")
         return True
 
     async def _video_alias_row(
@@ -1145,64 +766,30 @@ class VideoCommands:
 
         if row is None and video_id is None:
             pool_filter, filter_args = self._video_pool_filter(requester_id)
-            if requester_id is None:
-                count_query = (
-                    "SELECT COUNT(*) FROM video_uploads v "
-                    "WHERE v.status = 'approved' AND v.library_id IS NOT NULL "
-                    "AND lower(v.filename) NOT LIKE '%.gif'"
-                )
-            else:
-                count_query = (
-                    "SELECT COUNT(*) FROM video_uploads v "
-                    "WHERE v.status = 'approved' AND v.library_id IS NOT NULL "
-                    "AND lower(v.filename) NOT LIKE '%.gif'" + pool_filter
-                )
-            approved_count = int(
-                await self.bot.pool.fetchval(count_query, *filter_args) or 0
+            pool = (
+                " FROM video_uploads v WHERE v.status = 'approved' AND v.library_id IS NOT NULL"
+                + video_media_condition(None)
+                + pool_filter
             )
-            if approved_count:
-                offset = secrets.randbelow(approved_count)
-                if requester_id is None:
+            count = int(
+                await self.bot.pool.fetchval("SELECT COUNT(*)" + pool, *filter_args)
+                or 0
+            )
+            if count:
+                selection = (
+                    "SELECT v.id, v.library_id, v.source_url, v.filename, v.review_message_id"
+                    + pool
+                    + " ORDER BY v.library_id"
+                )
+                row = await self.bot.pool.fetchrow(
+                    selection + f" OFFSET ${len(filter_args) + 1} LIMIT 1",
+                    *filter_args,
+                    secrets.randbelow(count),
+                )
+                if row is None:
+                    # A concurrent deletion can invalidate the selected offset.
                     row = await self.bot.pool.fetchrow(
-                        "SELECT v.id, v.library_id, v.source_url, v.filename, v.review_message_id "
-                        "FROM video_uploads v WHERE v.status = 'approved' "
-                        "AND v.library_id IS NOT NULL "
-                        "AND lower(v.filename) NOT LIKE '%.gif' "
-                        "ORDER BY v.library_id OFFSET $1 LIMIT 1",
-                        offset,
-                    )
-                else:
-                    row = await self.bot.pool.fetchrow(
-                        "SELECT v.id, v.library_id, v.source_url, v.filename, v.review_message_id "
-                        "FROM video_uploads v WHERE v.status = 'approved' "
-                        "AND v.library_id IS NOT NULL "
-                        "AND lower(v.filename) NOT LIKE '%.gif'"
-                        + pool_filter
-                        + " ORDER BY v.library_id OFFSET $2 LIMIT 1",
-                        requester_id,
-                        offset,
-                    )
-            if row is None and approved_count:
-                # A concurrent deletion can make the randomly selected offset
-                # disappear between the count and lookup. Retry with the first
-                # remaining row rather than reporting an empty library.
-                if requester_id is None:
-                    row = await self.bot.pool.fetchrow(
-                        "SELECT v.id, v.library_id, v.source_url, v.filename, v.review_message_id "
-                        "FROM video_uploads v WHERE v.status = 'approved' "
-                        "AND v.library_id IS NOT NULL "
-                        "AND lower(v.filename) NOT LIKE '%.gif' "
-                        "ORDER BY v.library_id LIMIT 1"
-                    )
-                else:
-                    row = await self.bot.pool.fetchrow(
-                        "SELECT v.id, v.library_id, v.source_url, v.filename, v.review_message_id "
-                        "FROM video_uploads v WHERE v.status = 'approved' "
-                        "AND v.library_id IS NOT NULL "
-                        "AND lower(v.filename) NOT LIKE '%.gif'"
-                        + pool_filter
-                        + " ORDER BY v.library_id LIMIT 1",
-                        requester_id,
+                        selection + " LIMIT 1", *filter_args
                     )
         elif row is None:
             row = await self.bot.pool.fetchrow(
@@ -1332,30 +919,7 @@ class VideoCommands:
             "GROUP BY uploader_id "
             "ORDER BY total DESC, uploader_id ASC LIMIT 10"
         )
-        lines: list[str] = []
-        for row in rows:
-            user_id = int(row["uploader_id"])
-            try:
-                user = await get_or_fetch_user(self.bot, user_id)
-                username = user.name
-            except (discord.HTTPException, discord.NotFound):
-                username = f"User {user_id}"
-            lines.append(
-                f"**{_safe_text(username, limit=100)}** (`{user_id}`) · "
-                f"{int(row['total']):,} video(s)"
-            )
-        view = discord.ui.LayoutView(timeout=300)
-        view.add_item(
-            discord.ui.Container(
-                discord.ui.TextDisplay("## Fishie video upload stats"),
-                discord.ui.Separator(),
-                discord.ui.TextDisplay(
-                    "\n".join(lines) if lines else "No approved video uploads yet."
-                ),
-                accent_color=self.bot.embedcolor,
-            )
-        )
-        await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+        await send_upload_stats(ctx, rows, "video")
 
     @video.command(name="alias")
     @app_commands.describe(
@@ -1403,7 +967,7 @@ class VideoCommands:
             alias_text,
         )
         await ctx.send(
-            f"Video `{identifier}` is now available as `{_safe_text(alias_text)}`.",
+            f"Video `{identifier}` is now available as `{safe_text(alias_text)}`.",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -1429,7 +993,7 @@ class VideoCommands:
             user.id,
         )
         await ctx.send(
-            f"Videos uploaded by `{_safe_text(user.name)}` are now hidden from your random pool.",
+            f"Videos uploaded by `{safe_text(user.name)}` are now hidden from your random pool.",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -1450,7 +1014,7 @@ class VideoCommands:
         )
         await ctx.send(
             (
-                f"Videos uploaded by `{_safe_text(user.name)}` are no longer hidden."
+                f"Videos uploaded by `{safe_text(user.name)}` are no longer hidden."
                 if result.endswith(" 1")
                 else "That uploader was not blocked in your video pool."
             ),
@@ -1684,7 +1248,7 @@ class VideoCommands:
             # Unified uploads may already have downloaded the file to classify it.
             source = getattr(attachment, "path", None)
 
-        if await self._approved_source_exists(source_url):
+        if await self._approved_video_source_exists(source_url):
             raise commands.BadArgument(
                 "That video is already in the Fishie video library."
             )
@@ -1707,7 +1271,7 @@ class VideoCommands:
                     source = output
                     name = output.name
 
-        filename = _random_video_filename(name)
+        filename = random_filename(name, VIDEO_EXTENSIONS, ".mp4")
         if source is not None:
             return discord.File(source, filename=filename)
         assert attachment is not None
@@ -1723,7 +1287,7 @@ class VideoCommands:
     ) -> None:
         source_guild = ctx.guild
         source_text = (
-            f"{_safe_text(source_guild.name)} (`{source_guild.id}`)"
+            f"{safe_text(source_guild.name)} (`{source_guild.id}`)"
             if source_guild is not None
             else "Direct message"
         )
@@ -1750,7 +1314,7 @@ class VideoCommands:
             embed = discord.Embed(
                 title="Video submission",
                 description=(
-                    f"**Uploader:** {_safe_text(ctx.author.name)} (`{ctx.author.id}`)\n"
+                    f"**Uploader:** {safe_text(ctx.author.name)} (`{ctx.author.id}`)\n"
                     f"**Source guild:** {source_text}\n"
                     f"**Approved:** {approved:,} · **Denied:** {denied:,}\n"
                     f"**Submission ID:** `{upload_id}`"
@@ -1785,6 +1349,30 @@ class VideoCommands:
                 )
             raise
 
+    async def _delete_approved_videos(self, rows: list[Any]) -> int:
+        """Retire only the library numbers of the confirmed uploads actually deleted."""
+        return await self.bot.pool.fetchval(
+            """
+            WITH deleted AS (
+                DELETE FROM video_uploads AS v
+                USING unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[])
+                    AS selected(id, library_id, uploader_id, review_message_id)
+                WHERE v.id = selected.id AND v.library_id = selected.library_id
+                  AND v.uploader_id = selected.uploader_id AND v.status = 'approved'
+                  AND v.review_message_id IS NOT DISTINCT FROM selected.review_message_id
+                RETURNING v.library_id
+            ), retired AS (
+                INSERT INTO video_library_deleted_ids (library_id)
+                SELECT library_id FROM deleted ON CONFLICT DO NOTHING
+            )
+            SELECT COUNT(*) FROM deleted
+            """,
+            [row["id"] for row in rows],
+            [row["library_id"] for row in rows],
+            [row["uploader_id"] for row in rows],
+            [row["review_message_id"] for row in rows],
+        )
+
     @video.command(name="delete")
     @app_commands.describe(
         identifier="Your approved library ID or `all`; the bot owner can clear the full library."
@@ -1796,7 +1384,7 @@ class VideoCommands:
         is_owner = self._is_bot_owner(ctx.author.id)
         if identifier.casefold() == "all":
             query = (
-                "SELECT id, review_message_id FROM video_uploads "
+                "SELECT id, library_id, uploader_id, review_message_id FROM video_uploads "
                 "WHERE status = 'approved' AND library_id IS NOT NULL"
             )
             query_args: tuple[object, ...] = ()
@@ -1828,35 +1416,21 @@ class VideoCommands:
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
-            removable_ids: list[int] = []
+            removable = []
             failed = 0
             for row in rows:
-                removed = await self._delete_review_message(row["review_message_id"])
+                removed = await self._delete_video_review_message(
+                    row["review_message_id"]
+                )
                 if removed:
-                    removable_ids.append(int(row["id"]))
+                    removable.append(row)
                 else:
                     failed += 1
-            if removable_ids:
-                await self.bot.pool.execute(
-                    "INSERT INTO video_library_deleted_ids (library_id) "
-                    "SELECT library_id FROM video_uploads "
-                    "WHERE id = ANY($1::BIGINT[]) AND status = 'approved' "
-                    "AND library_id IS NOT NULL ON CONFLICT DO NOTHING",
-                    removable_ids,
-                )
-                delete_query = (
-                    "DELETE FROM video_uploads WHERE id = ANY($1::BIGINT[]) "
-                    "AND status = 'approved'"
-                )
-                delete_args: tuple[object, ...] = (removable_ids,)
-                if not is_owner:
-                    delete_query += " AND uploader_id = $2"
-                    delete_args += (ctx.author.id,)
-                await self.bot.pool.execute(delete_query, *delete_args)
+            deleted = await self._delete_approved_videos(removable) if removable else 0
             response = (
-                f"Deleted {len(removable_ids):,} approved video(s)."
+                f"Deleted {deleted:,} approved video(s)."
                 if is_owner
-                else f"Deleted {len(removable_ids):,} of your approved video(s)."
+                else f"Deleted {deleted:,} of your approved video(s)."
             )
             if failed:
                 response += (
@@ -1869,7 +1443,7 @@ class VideoCommands:
             )
             return
         try:
-            upload_id = int(identifier)
+            library_id = int(identifier)
         except ValueError as error:
             alias_row = await self._video_alias_row(ctx.author.id, identifier)
             if alias_row is None:
@@ -1878,7 +1452,7 @@ class VideoCommands:
                 ) from error
             upload_id = int(alias_row["id"])
             library_id = int(alias_row["library_id"])
-            alias_label = _safe_text(identifier.strip(), limit=100)
+            alias_label = safe_text(identifier.strip(), limit=100)
             confirmation = await ctx.prompt(
                 f"You are removing the alias `{alias_label}` for library video "
                 f"`{library_id}`. This only removes the alias. If you own the "
@@ -1895,9 +1469,11 @@ class VideoCommands:
                 )
                 return
             result = await self.bot.pool.execute(
-                "DELETE FROM video_aliases WHERE user_id = $1 AND video_id = $2",
+                "DELETE FROM video_aliases WHERE user_id = $1 AND video_id = $2 "
+                "AND lower(btrim(alias)) = lower(btrim($3))",
                 ctx.author.id,
                 upload_id,
+                identifier,
             )
             await ctx.send(
                 (
@@ -1912,7 +1488,7 @@ class VideoCommands:
         row = await self.bot.pool.fetchrow(
             "SELECT id, library_id, uploader_id, review_message_id "
             "FROM video_uploads WHERE library_id = $1 AND status = 'approved'",
-            upload_id,
+            library_id,
         )
         if row is None:
             await ctx.send(
@@ -1938,28 +1514,18 @@ class VideoCommands:
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        if not await self._delete_review_message(row["review_message_id"]):
+        if not await self._delete_video_review_message(row["review_message_id"]):
             await ctx.send(
                 "That video's review message could not be deleted, so the library "
                 "entry was kept. Try again later.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        await self.bot.pool.execute(
-            "INSERT INTO video_library_deleted_ids (library_id) VALUES ($1) "
-            "ON CONFLICT DO NOTHING",
-            int(row["library_id"]),
-        )
-        delete_query = "DELETE FROM video_uploads WHERE id = $1 AND status = 'approved'"
-        delete_args: tuple[object, ...] = (upload_id,)
-        if not is_owner:
-            delete_query += " AND uploader_id = $2"
-            delete_args += (ctx.author.id,)
-        result = await self.bot.pool.execute(delete_query, *delete_args)
+        deleted = await self._delete_approved_videos([row])
         await ctx.send(
             (
                 "Deleted that approved video."
-                if result.endswith(" 1")
+                if deleted
                 else "No approved video had that ID."
             ),
             allowed_mentions=discord.AllowedMentions.none(),

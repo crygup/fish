@@ -113,6 +113,44 @@ async def expand_short_link(session: aiohttp.ClientSession, url: str) -> str:
     )
 
 
+async def resolve_instagram_share(session: aiohttp.ClientSession, url: str) -> str:
+    """Resolve a share token to a post, without following arbitrary redirects."""
+    origin = "https://www.instagram.com"
+    share = origin + urlsplit(url).path
+    error = "I couldn't open that Instagram share. Send the post or reel link instead."
+    try:
+        async with asyncio.timeout(10):
+            await validate_public_url(
+                share, allowed_hosts={"www.instagram.com"}, allow_http=False
+            )
+            # Instagram serves a 200 error page to the default desktop user agent.
+            async with session.head(
+                share, headers={"User-Agent": "Mozilla/5.0"}, allow_redirects=False
+            ) as response:
+                validate_connected_peer(response, allow_missing_peer=True)
+                location = response.headers.get("Location", "")
+                target = urlsplit(urljoin(share, location))
+    except (ValueError, commands.CommandError, aiohttp.ClientError, TimeoutError) as exc:
+        raise DownloadError(error) from exc
+
+    if (
+        response.status not in REDIRECT_STATUSES
+        or target.scheme != "https"
+        or target.netloc.lower() not in {"instagram.com", "www.instagram.com"}
+        or target.path.lower().startswith("/share/")
+    ):
+        raise DownloadError(error)
+    post = re.fullmatch(
+        r"/(?:[\w.]{1,30}/)?(p|reels?|tv)/([\w-]{5,64})/?",
+        target.path,
+        re.ASCII,
+    )
+    if not post:
+        raise DownloadError(error)
+    kind, shortcode = post.groups()
+    return f"{origin}/{'reel' if kind == 'reels' else kind}/{shortcode}/"
+
+
 def cloud_url(site: str, url: str) -> str:
     parts = urlsplit(url)
     query = dict(parse_qsl(parts.query))

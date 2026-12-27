@@ -15,7 +15,7 @@ from PIL import Image, ImageOps
 
 from utils.media_edits import MediaEdit, seconds
 
-from .animations import animate, export_frames, set_loop
+from .animations import _canvas_size, animate, export_frames, set_loop
 from .processing import (
     EffectResult,
     MediaProbe,
@@ -446,6 +446,19 @@ def _video(
     )
 
 
+def relative_crop(spec: str) -> tuple[float, float, float, float]:
+    """Convert x,y,width,height percentages to normalized edges of the kept area."""
+    parts = spec.split(",")
+    if len(parts) != 4 or any(
+        not re.fullmatch(r"\d{1,3}(?:\.\d{1,6})?%", part.strip()) for part in parts
+    ):
+        raise ValueError("Use four percentages, e.g. 0%,0%,100%,50%.")
+    x, y, width, height = (float(part.strip()[:-1]) for part in parts)
+    if not width or not height or x + width > 100 or y + height > 100:
+        raise ValueError("The crop must fit inside the frame.")
+    return x / 100, y / 100, (x + width) / 100, (y + height) / 100
+
+
 def crop_box(w: int, h: int, spec: str, ratio: bool) -> tuple[int, int, int, int]:
     if ratio:
         if not re.fullmatch(r"[1-9]\d{0,4}[:/][1-9]\d{0,4}", spec):
@@ -454,6 +467,10 @@ def crop_box(w: int, h: int, spec: str, ratio: bool) -> tuple[int, int, int, int
         width = min(w, round(h * a / b))
         height = min(h, round(w * b / a))
         x, y = (w - width) // 2, (h - height) // 2
+    elif "%" in spec:
+        left, top, right, bottom = relative_crop(spec)
+        x, y = round(w * left), round(h * top)
+        width, height = round(w * right) - x, round(h * bottom) - y
     else:
         if not re.fullmatch(r"\d{1,5}(?:[, x]+\d{1,5}){3}", spec):
             raise ValueError("Provide x,y,width,height, e.g. 10,20,300,150.")
@@ -580,6 +597,39 @@ def _first(data: bytes) -> Image.Image:
         return im.convert("RGBA")
 
 
+def _typewriter_video(
+    data: bytes, probe: MediaProbe, options: dict[str, Any]
+) -> EffectResult:
+    if not probe.has_video or probe.duration <= 0:
+        raise ValueError("Provide an image, GIF or video.")
+
+    # Render only the transparent letters in memory. Keep the clip on its
+    # original timeline, with the completed text held until the last frame.
+    size = _animation_size(probe)
+    background = "[0:v]setpts=PTS-STARTPTS"
+    if options.get("size"):
+        size = _canvas_size(options["size"])
+        dims = f"{size[0]}:{size[1]}"
+        background += f",scale={dims}:force_original_aspect_ratio=increase,crop={dims}"
+    layer = animate("typewriter", [Image.new("RGBA", size)], [], [], options)
+    with Image.open(BytesIO(layer.data)) as letters:
+        # Leave time to read the last word even on very short clips.
+        interval = probe.duration * 0.8 / max(1, letters.n_frames - 1)
+    return _video_command_output(
+        data,
+        filename="typewriter",
+        media_probe=probe,
+        second_data=layer.data,
+        filter_complex=(
+            f"{background}[base];"
+            f"[1:v]settb=AVTB,setpts='min(PTS-STARTPTS,N*{interval:g}/TB)'[text];"
+            "[text][base]scale2ref=iw:ih:flags=lanczos[ink][clip];"
+            "[clip][ink]overlay=eof_action=repeat,pad=ceil(iw/2)*2:ceil(ih/2)*2[v]"
+        ),
+        map_arguments=["-map", "[v]", "-map", "0:a?"],
+    )
+
+
 @to_thread
 def apply(
     data: bytes, effect: str, options: dict[str, Any], others: list[bytes]
@@ -597,9 +647,11 @@ def apply(
             return set_loop(data, plays)
     else:
         plays = None
-    if effect == "typewriter" and not data:
+    if effect == "typewriter" and (
+        not data or options.get("transparent") or options.get("background")
+    ):
         return animate(effect, [], [], [], options)
-    if effect in {"dvd", "typewriter", "slideshow", "morph"}:
+    if effect in {"dvd", "slideshow", "morph"}:
         try:
             frames = [_first(data)]
         except OSError:
@@ -615,6 +667,8 @@ def apply(
             path = Path(directory) / "source.media"
             path.write_bytes(data)
             probe = _probe_path(str(path))
+            if effect == "typewriter":
+                return _typewriter_video(data, probe, options)
             if effect == "frame":
                 return _frame(path, probe, seconds(options["at"]))
             if effect == "compress":
@@ -622,13 +676,24 @@ def apply(
             if effect in {"normalize", "stabilize", "boomerang", "android", *LOOKS}:
                 return _video(data, path, probe, effect, options)
             if effect in {"cropratio", "croprectangle"}:
-                x, y, r, b = crop_box(
-                    probe.width, probe.height, options["region"], effect == "cropratio"
-                )
+                region = options["region"]
+                if effect == "croprectangle" and "%" in region:
+                    # Use the decoded dimensions after FFmpeg applies phone rotation.
+                    left, top, right, bottom = relative_crop(region)
+                    crop = (
+                        f"round(iw*{right})-round(iw*{left}):"
+                        f"round(ih*{bottom})-round(ih*{top}):"
+                        f"round(iw*{left}):round(ih*{top})"
+                    )
+                else:
+                    x, y, r, b = crop_box(
+                        probe.width, probe.height, region, effect == "cropratio"
+                    )
+                    crop = f"{r - x}:{b - y}:{x}:{y}"
                 return _video_command_output(
                     data,
                     filename="crop",
-                    video_filter=f"crop={r - x}:{b - y}:{x}:{y}:exact=1,pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                    video_filter=f"crop={crop}:exact=1,pad=ceil(iw/2)*2:ceil(ih/2)*2",
                     media_probe=probe,
                 )
             frames, delays = _video_frames(path, probe, archive=effect == "frames")

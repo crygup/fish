@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import re
+from io import BytesIO
 from typing import TYPE_CHECKING, Any, Dict, List
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 import discord
 from discord import app_commands
@@ -12,11 +13,14 @@ from discord.ext import commands
 from core import Cog
 from utils import (
     AuthorView,
-    GoogleImageData,
     LayoutPager,
     Pager,
 )
+from utils.converters import MediaConverter
 from utils.google import google_json
+
+from .image_search import PAGE_LIMIT, ImageSearch
+from .youtube_thumbnails import thumbnails, video_id
 
 if TYPE_CHECKING:
     from core import Fishie
@@ -60,45 +64,6 @@ def _image_display_text(value: object, limit: int = 1_500) -> str:
     if len(text) > limit:
         text = text[: limit - 1].rsplit(" ", 1)[0].rstrip() + "…"
     return text or "Image result"
-
-
-IMAGE_EXTENSIONS = frozenset(
-    {
-        ".avif",
-        ".bmp",
-        ".gif",
-        ".ico",
-        ".jfif",
-        ".jpeg",
-        ".jpg",
-        ".png",
-        ".tif",
-        ".tiff",
-        ".webp",
-    }
-)
-
-
-def _looks_like_image_url(value: str, mime: object) -> bool:
-    try:
-        parsed = urlsplit(value)
-    except ValueError:
-        return False
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username is not None
-    ):
-        return False
-    if isinstance(mime, str) and mime.casefold().startswith("image/"):
-        return True
-    path = parsed.path.casefold()
-    if any(path.endswith(extension) for extension in IMAGE_EXTENSIONS):
-        return True
-    return any(
-        f".{value.casefold()}" in IMAGE_EXTENSIONS
-        for value in parse_qs(parsed.query).get("format", ())
-    )
 
 
 def _image_source_link(value: object) -> str:
@@ -158,129 +123,97 @@ def _image_filters(query: str) -> dict[str, str]:
     return {"q": " ".join(words), **params}
 
 
-class ImageEditModal(discord.ui.Modal, title="Edit image"):
-    effects = discord.ui.TextInput(
-        label="Effects (same syntax as fish run)",
-        placeholder="grayscale blur -radius 3",
-        max_length=500,
-    )
-
-    def __init__(self, ctx: Context, url: str):
-        super().__init__(timeout=180)
-        self.ctx = ctx
-        self.url = url
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        command = self.ctx.bot.get_command("run")
-        try:
-            run = getattr(getattr(command, "cog", None), "_run_effect_pipeline", None)
-            if (
-                interaction.user.id != self.ctx.author.id
-                or not command
-                or not run
-                or not await command.can_run(self.ctx)
-            ):
-                raise commands.BadArgument("Media effects are unavailable here.")
-            await run(self.ctx, self.effects.value, source=self.url)
-        except (commands.CommandError, ValueError) as error:
-            await interaction.followup.send(
-                str(error)[:1500],
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+def _safe_search(ctx: Context) -> bool:
+    channel = ctx.channel
+    return not isinstance(
+        channel, (discord.DMChannel, discord.PartialMessageable, discord.GroupChannel)
+    ) and not channel.is_nsfw()
 
 
-class GoogleImageLayoutSource:
-    """Components V2 page source for Google image result URLs."""
+class GoogleImageLayoutSource(ImageSearch):
+    def __init__(self, ctx: Context, filters: dict[str, str]) -> None:
+        super().__init__(
+            ctx.bot.session,
+            ctx.bot.config["keys"],
+            filters,
+            safe=_safe_search(ctx),
+        )
+        self.attach = ctx.bot_permissions.attach_files
 
-    def __init__(self, ctx: Context, params: dict[str, Any]) -> None:
-        self.ctx = ctx
-        self.params = params
-        self.entries: list[GoogleImageData] = []
-        self.next_start: int | None = 1
-        self._lock = asyncio.Lock()
-
-    def get_max_pages(self) -> int:
-        return 10 if self.next_start is not None else len(self.entries)
-
-    async def prepare_page(self, page: int) -> bool:
-        """Only fetch more results when navigation reaches an unloaded page."""
-        async with self._lock:
-            while page >= len(self.entries) and self.next_start is not None:
-                start = self.next_start
-                try:
-                    data = await google_json(
-                        self.ctx.bot.session,
-                        "https://customsearch.googleapis.com/customsearch/v1",
-                        keys=self.ctx.bot.config["keys"]["google"],
-                        params={**self.params, "start": start},
-                    )
-                except commands.BadArgument:
-                    if not self.entries:
-                        raise
-                    # Preserve the pages already returned by Google.
-                    self.next_start = None
-                    break
-                self.next_start = None
-                query = self.params["q"]
-                for item in data.get("items") or []:
-                    if not isinstance(item, dict):
-                        continue
-                    image_url = str(item.get("link") or "").strip()
-                    if not _looks_like_image_url(image_url, item.get("mime")):
-                        continue
-                    image = item.get("image")
-                    context_url = (
-                        image.get("contextLink") if isinstance(image, dict) else None
-                    )
-                    self.entries.append(
-                        GoogleImageData(
-                            image_url=image_url,
-                            url=str(context_url or image_url),
-                            snippet=str(
-                                item.get("title") or item.get("snippet") or query
-                            ),
-                            query=query,
-                            author=self.ctx.author,
-                        )
-                    )
-                    if len(self.entries) == 10:
-                        return page < 10
-                queries = data.get("queries")
-                pages = queries.get("nextPage") if isinstance(queries, dict) else None
-                if isinstance(pages, list) and pages and isinstance(pages[0], dict):
-                    next_start = pages[0].get("startIndex")
-                    if isinstance(next_start, int) and start + 10 <= next_start <= 91:
-                        self.next_start = next_start
-            return page < len(self.entries)
+    def filename(self, page: int) -> str:
+        return f"image-{page + 1}.{self.entries[page].extension}"
 
     def format_page(self, page_number: int) -> list[discord.ui.Item[Any]]:
         entry = self.entries[page_number]
-        title = _image_display_text(entry.snippet)
-        source_link = _image_source_link(entry.url)
+        query = self.filters["q"]
+        title = _image_display_text(entry.candidate.title or query)
+        source_link = _image_source_link(entry.candidate.source)
         source_suffix = f" · {source_link}" if source_link else ""
-        total = f"/{len(self.entries)}" if self.next_start is None else ""
-
-        async def edit(interaction: discord.Interaction) -> None:
-            await interaction.response.send_modal(
-                ImageEditModal(self.ctx, entry.image_url)
-            )
-
-        button = discord.ui.Button(label="Edit")
-        button.callback = edit
-
+        media = (
+            f"attachment://{self.filename(page_number)}" if self.attach else entry.url
+        )
         return [
             discord.ui.TextDisplay(f"### {title}"),
-            discord.ui.MediaGallery(discord.MediaGalleryItem(entry.image_url)),
+            discord.ui.MediaGallery(discord.MediaGalleryItem(media)),
             discord.ui.Separator(),
             discord.ui.TextDisplay(
-                f"-# Page {page_number + 1}{total} · "
-                f"Google Image search: {_image_display_text(entry.query, 300)}"
+                f"-# Page {page_number + 1}/{self.get_max_pages()} · "
+                f"Google Image search: {_image_display_text(query, 300)}"
                 f"{source_suffix}"
             ),
-            discord.ui.ActionRow(button),
         ]
+
+
+class ImagePager(LayoutPager):
+    source: GoogleImageLayoutSource
+    _page_count_update: asyncio.Task[None] | None = None
+
+    def _file(self) -> discord.File:
+        return discord.File(
+            BytesIO(self.source.entries[self.page].data),
+            filename=self.source.filename(self.page),
+        )
+
+    async def start(self, _ctx: Context | None = None, *, e: bool = False) -> None:
+        initial_count = self.page_count
+        self.message = await self.ctx.send(
+            view=self,
+            ephemeral=e,
+            allowed_mentions=discord.AllowedMentions.none(),
+            file=self._file() if self.source.attach else None,
+        )
+        if initial_count == PAGE_LIMIT and len(self.source.entries) < PAGE_LIMIT:
+            self._page_count_update = asyncio.create_task(self._finish_pages())
+
+    async def _finish_pages(self) -> None:
+        # A rare search may exhaust all providers before reaching page ten.
+        if await self.source.prepare_page(PAGE_LIMIT - 1):
+            return
+        if self.message and not self.is_finished():
+            self._render()
+            try:
+                await self.message.edit(
+                    view=self, allowed_mentions=discord.AllowedMentions.none()
+                )
+            except discord.HTTPException:
+                pass
+
+    async def _edit_from_interaction(self, interaction: discord.Interaction) -> None:
+        if not self.source.attach:
+            return await super()._edit_from_interaction(interaction)
+        self._render()
+        # Navigation is deferred by LayoutPager, including page-number submissions.
+        await interaction.edit_original_response(
+            view=self,
+            attachments=[self._file()],
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    def stop(self) -> None:
+        if self._page_count_update:
+            self._page_count_update.cancel()
+        self.source.close()
+        super().stop()
 
 
 class Google(Cog):
@@ -298,18 +231,7 @@ class Google(Cog):
         params = {
             "cx": self.bot.config["keys"]["google_id"],
             "q": query,
-            "safe": (
-                "off"
-                if isinstance(
-                    ctx.channel,
-                    (
-                        discord.DMChannel,
-                        discord.PartialMessageable,
-                        discord.GroupChannel,
-                    ),
-                )
-                else ["active", "off"][ctx.channel.is_nsfw()]
-            ),
+            "safe": "active" if _safe_search(ctx) else "off",
         }
         await ctx.typing()
 
@@ -354,34 +276,23 @@ class Google(Cog):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def google_image(self, ctx: Context, *, query: str):
-        """Search Google Images. Filters: -gif, -large, -transparent, -color purple, -site example.com."""
-        params = {
-            "cx": self.bot.config["keys"]["google_id"],
-            **_image_filters(query),
-            "searchType": "image",
-            "num": 10,
-            "safe": (
-                "off"
-                if isinstance(
-                    ctx.channel,
-                    (
-                        discord.DMChannel,
-                        discord.PartialMessageable,
-                        discord.GroupChannel,
-                    ),
-                )
-                else ["active", "off"][ctx.channel.is_nsfw()]
-            ),
-        }
+        """Search Google Images.
 
+        -# -gif  Animated GIFs only.
+        -# -large  Large images only.
+        -# -transparent  Images with a transparent background.
+        -# -color  Filter by color, e.g. -color purple.
+        -# -site  Search one site, e.g. -site example.com.
+        """
+        source = GoogleImageLayoutSource(ctx, _image_filters(query))
         await ctx.typing()
-
-        source = GoogleImageLayoutSource(ctx, params)
-        if not await source.prepare_page(0):
-            raise commands.BadArgument("No image results found for this query.")
-
-        pager = LayoutPager(source, ctx=ctx)
-        await pager.start(ctx)
+        try:
+            if not await source.prepare_page(0):
+                raise commands.BadArgument("No images found.")
+            await ImagePager(source, ctx=ctx).start(ctx)
+        except BaseException:
+            source.close()
+            raise
 
     async def search_method(
         self,
@@ -443,6 +354,59 @@ class Google(Cog):
     @app_commands.describe(query="Playlist to search for")
     async def youtube_playlist(self, ctx: Context, *, query: str):
         await self.search_method(ctx, query, "playlist")
+
+    @commands.command(
+        name="thumbnail",
+        aliases=("thumbnails", "ytthumb", "ytthumbnail"),
+        hidden=True,
+        extras={"alias_for": "youtube thumbnail"},
+    )
+    async def thumbnail(self, ctx: Context) -> None:
+        # Leave the input unread so the subcommand handles replies, checks and cooldowns.
+        await self.youtube_thumbnail.invoke(ctx)
+
+    # An empty text argument means "use the reply"; Discord still requires video.
+    @youtube.command(
+        name="thumbnail",
+        aliases=("thumb", "thumbnails"),
+        rest_is_raw=True,
+        usage="[video]",
+    )
+    @app_commands.describe(video="YouTube video link or ID")
+    @commands.cooldown(1, 3, commands.BucketType.user)
+    async def youtube_thumbnail(
+        self,
+        ctx: Context,
+        *,
+        video: str = commands.parameter(
+            description="YouTube video link or ID. Defaults to a replied-to video.",
+        ),
+    ) -> None:
+        """Get a video's thumbnail and any public A/B variants."""
+        video = video.strip()
+        key = video_id(video) if video else None
+        if not video and ctx.ref:
+            for link in MediaConverter.message_links(ctx.ref):
+                if key := video_id(link):
+                    break
+        if not key:
+            if ctx.interaction:
+                raise commands.BadArgument("Enter a YouTube video link or ID.")
+            raise commands.BadArgument(
+                "Send a YouTube link or video ID, or reply to a video link."
+            )
+        async with ctx.typing():
+            images = await thumbnails(key)
+        if not images:
+            raise commands.BadArgument(
+                "Couldn't find a public thumbnail for that video."
+            )
+        await ctx.send(
+            files=[
+                discord.File(BytesIO(data), filename=f"{key}-{index}.jpg")
+                for index, data in enumerate(images, 1)
+            ]
+        )
 
 
 class YoutubeDropdown(discord.ui.Select):

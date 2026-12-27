@@ -9,7 +9,7 @@ import math
 import mimetypes
 import re
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from discord.ext import commands
 from fastapi import (
@@ -47,19 +47,33 @@ from utils.network import (
 from utils.rich_text import resolve_inline_images
 
 from . import state as api_state
+from .health import RequestBodyTooLarge, read_bounded_body
+
+if TYPE_CHECKING:
+    from core import Fishie
 
 router = APIRouter()
 
 
 async def _read_bounded_request(request: Request, limit: int) -> bytes:
-    chunks: list[bytes] = []
-    size = 0
-    async for chunk in request.stream():
-        size += len(chunk)
-        if size > limit:
-            raise HTTPException(413, "Request body is too large")
-        chunks.append(chunk)
-    return b"".join(chunks)
+    try:
+        return await read_bounded_body(request, limit, cache=False)
+    except RequestBodyTooLarge as error:
+        raise HTTPException(413, "Request body is too large") from error
+
+
+async def _fetch_media(bot: Fishie, url: str) -> bytes:
+    try:
+        url = await refresh_discord_attachment_url(bot, url)
+        fetched = await fetch_public_bytes(
+            bot.session,
+            url,
+            max_bytes=api_state.MAX_MEDIA_API_BYTES,
+            allowed_content_prefixes=("image/", "video/", "audio/"),
+        )
+    except commands.BadArgument as error:
+        raise HTTPException(400, str(error)) from error
+    return fetched.data
 
 
 def _require_media_api_key(supplied: str | None) -> None:
@@ -205,19 +219,7 @@ async def apply_media_effect_api(
     if media_url and body:
         raise HTTPException(400, "Provide a media URL or an uploaded file, not both")
     if media_url:
-        try:
-            media_url = await refresh_discord_attachment_url(
-                api_state.bot_ref, media_url
-            )
-            fetched = await fetch_public_bytes(
-                api_state.bot_ref.session,
-                media_url,
-                max_bytes=api_state.MAX_MEDIA_API_BYTES,
-                allowed_content_prefixes=("image/", "video/", "audio/"),
-            )
-        except commands.BadArgument as error:
-            raise HTTPException(400, str(error)) from error
-        body = fetched.data
+        body = await _fetch_media(api_state.bot_ref, media_url)
     elif not body:
         raise HTTPException(
             400,
@@ -237,20 +239,7 @@ async def apply_media_effect_api(
             raise HTTPException(400, str(error)) from error
         secondary_data = await asyncio.to_thread(selected.path.read_bytes)
     elif secondary_media_url:
-        try:
-            secondary_media_url = await refresh_discord_attachment_url(
-                api_state.bot_ref,
-                secondary_media_url,
-            )
-            secondary = await fetch_public_bytes(
-                api_state.bot_ref.session,
-                secondary_media_url,
-                max_bytes=api_state.MAX_MEDIA_API_BYTES,
-                allowed_content_prefixes=("image/", "video/", "audio/"),
-            )
-        except commands.BadArgument as error:
-            raise HTTPException(400, str(error)) from error
-        secondary_data = secondary.data
+        secondary_data = await _fetch_media(api_state.bot_ref, secondary_media_url)
 
     if (
         normalized in {"overlay", "audiooverlay", "audioreplace", "combine"}
@@ -277,16 +266,14 @@ async def apply_media_effect_api(
                     )
                     result = await render_text_effect(body, **renderer_options)
                 elif normalized == "combine":
-                    if secondary_data is None:
-                        raise ValueError("Combine requires secondary media.")
+                    assert secondary_data is not None
                     result = await render_combine_effect(
                         body,
                         secondary_data,
                         **renderer_options,
                     )
                 elif normalized == "overlay":
-                    if secondary_data is None:
-                        raise ValueError("Overlay requires secondary media.")
+                    assert secondary_data is not None
                     result = await render_overlay_effect(
                         body,
                         secondary_data,

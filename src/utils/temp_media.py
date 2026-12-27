@@ -6,7 +6,10 @@ import asyncio
 import mimetypes
 import os
 import re
+import time
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from io import BufferedIOBase
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 from urllib.parse import urlsplit
@@ -23,6 +26,7 @@ TEMP_MEDIA_MAX_BYTES = 500 * 1024 * 1024
 # accidentally accepting an unbounded request.
 TEMP_MEDIA_OWNER_MAX_BYTES = 2 * 1024 * 1024 * 1024
 TEMP_MEDIA_TTL = 30 * 60
+EXTENDED_MEDIA_TTL = 24 * 60 * 60
 TEMP_MEDIA_TIMEOUT = 10 * 60
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -31,6 +35,7 @@ __all__ = [
     "TEMP_MEDIA_OWNER_MAX_BYTES",
     "TEMP_MEDIA_TTL",
     "TEMP_MEDIA_TIMEOUT",
+    "TemporaryMedia",
     "TemporaryMediaError",
     "upload_temporary_media",
 ]
@@ -38,6 +43,15 @@ __all__ = [
 
 class TemporaryMediaError(RuntimeError):
     """The temporary media service could not accept an upload."""
+
+
+@dataclass(frozen=True)
+class TemporaryMedia:
+    """Public link and its local monotonic deadline for Discord views."""
+
+    url: str
+    expires: float
+    duration: str
 
 
 def _config_value(bot: Fishie, key: str) -> str:
@@ -88,7 +102,7 @@ def _safe_filename(filename: str) -> str:
     return value or "media"
 
 
-async def _file_chunks(reader: BinaryIO) -> AsyncIterator[bytes]:
+async def _file_chunks(reader: BinaryIO | BufferedIOBase) -> AsyncIterator[bytes]:
     await asyncio.to_thread(reader.seek, 0)
     while True:
         chunk = await asyncio.to_thread(reader.read, 1024 * 1024)
@@ -103,7 +117,7 @@ async def _path_chunks(path: Path) -> AsyncIterator[bytes]:
             yield chunk
 
 
-def _size_of_reader(reader: BinaryIO) -> int:
+def size_of_reader(reader: BinaryIO | BufferedIOBase) -> int:
     try:
         return int(os.fstat(reader.fileno()).st_size)
     except (AttributeError, OSError, ValueError):
@@ -172,18 +186,20 @@ async def read_temporary_media(
 
 async def upload_temporary_media(
     bot: Fishie,
-    data: bytes | Path | BinaryIO,
+    data: bytes | Path | BinaryIO | BufferedIOBase,
     filename: str,
     *,
+    requester_id: int,
     content_type: str | None = None,
     ignore_size_limit: bool = False,
-) -> str:
-    """Upload media and return a public URL valid for thirty minutes.
+) -> TemporaryMedia:
+    """Upload media and return the URL and lifetime granted by the host.
 
     ``data`` can be bytes, a path, or an open binary file. File inputs stream
     in 1 MiB chunks so a large upload does not require another full buffer.
     ``ignore_size_limit`` is reserved for the owner-only download override.
     """
+    from core.command_limits import has_extended_hosting
 
     public_url = _config_value(bot, "url").rstrip("/")
     api_key = _config_value(bot, "owner_api_key" if ignore_size_limit else "api_key")
@@ -200,10 +216,8 @@ async def upload_temporary_media(
     if content_type is None:
         content_type = mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
 
-    payload_kind: str
     if isinstance(data, bytes):
         size = len(data)
-        payload_kind = "bytes"
     elif isinstance(data, Path):
         try:
             size = data.stat().st_size
@@ -211,10 +225,8 @@ async def upload_temporary_media(
             raise TemporaryMediaError(
                 "The temporary media file is unavailable."
             ) from error
-        payload_kind = "path"
     else:
-        size = _size_of_reader(data)
-        payload_kind = "reader"
+        size = size_of_reader(data)
 
     if size <= 0:
         raise TemporaryMediaError("The temporary media file is empty.")
@@ -233,16 +245,18 @@ async def upload_temporary_media(
     }
     if ignore_size_limit:
         headers["X-Ignore-Size-Limit"] = "1"
+    if has_extended_hosting(bot, requester_id):
+        headers["X-Extended-Hosting"] = "1"
     timeout = aiohttp.ClientTimeout(total=TEMP_MEDIA_TIMEOUT)
     last_error: TemporaryMediaError | None = None
     upload_urls = _upload_urls(public_url)
     for upload_url in upload_urls:
-        if payload_kind == "bytes":
-            payload: bytes | AsyncIterator[bytes] = data  # type: ignore[assignment]
-        elif payload_kind == "path":
-            payload = _path_chunks(data)  # type: ignore[arg-type]
+        if isinstance(data, bytes):
+            payload: bytes | AsyncIterator[bytes] = data
+        elif isinstance(data, Path):
+            payload = _path_chunks(data)
         else:
-            payload = _file_chunks(data)  # type: ignore[arg-type]
+            payload = _file_chunks(data)
         try:
             # Only this configured internal uploader may reach the local host.
             # User-provided media URLs use the public-only connector instead.
@@ -252,7 +266,6 @@ async def upload_temporary_media(
                     f"{upload_url}/uploads",
                     data=payload,
                     headers=headers,
-                    timeout=timeout,
                     allow_redirects=False,
                 ) as response,
             ):
@@ -273,7 +286,16 @@ async def upload_temporary_media(
                 )
             # The origin may be used for upload, but its response must always
             # contain the public URL that Discord can access.
-            return _validate_response_url(public_url, result.get("url"))
+            url = _validate_response_url(public_url, result.get("url"))
+            # Use the server's actual lifetime, including during rolling updates.
+            ttl = result.get("expires_in", TEMP_MEDIA_TTL)
+            if ttl not in (TEMP_MEDIA_TTL, EXTENDED_MEDIA_TTL):
+                raise TemporaryMediaError("Invalid temporary media lifetime.")
+            return TemporaryMedia(
+                url=url,
+                expires=time.monotonic() + ttl,
+                duration="24 hours" if ttl == EXTENDED_MEDIA_TTL else "30 minutes",
+            )
         except TemporaryMediaError as error:
             last_error = error
         except (aiohttp.ClientError, asyncio.TimeoutError) as error:

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
 
 from utils.paths import FILES_ROOT
+
+from .asset_catalog import catalog_entries
 
 IMAGE_ASSETS_ROOT = FILES_ROOT / "images"
 IMAGE_ASSETS_CATALOG = IMAGE_ASSETS_ROOT / "catalog.json"
@@ -32,30 +32,14 @@ class ImageAsset:
 
 @lru_cache(maxsize=1)
 def image_asset_catalog() -> tuple[ImageAsset, ...]:
-    try:
-        payload: Any = json.loads(IMAGE_ASSETS_CATALOG.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise RuntimeError(
-            "The bundled image-asset catalog could not be loaded."
-        ) from error
-
-    entries = payload.get("assets") if isinstance(payload, dict) else None
-    if not isinstance(entries, list):
-        raise RuntimeError("The bundled image-asset catalog is invalid.")
-
-    root = IMAGE_ASSETS_ROOT.resolve()
     catalog: list[ImageAsset] = []
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        relative = Path(str(entry.get("path") or ""))
-        path = (IMAGE_ASSETS_ROOT / relative).resolve()
-        try:
-            path.relative_to(root)
-        except ValueError:
-            continue
-        if not path.is_file() or path.suffix.casefold() not in IMAGE_ASSET_EXTENSIONS:
-            continue
+    for entry, path in catalog_entries(
+        IMAGE_ASSETS_CATALOG,
+        IMAGE_ASSETS_ROOT,
+        "assets",
+        "image-asset",
+        IMAGE_ASSET_EXTENSIONS,
+    ):
         try:
             catalog.append(
                 ImageAsset(

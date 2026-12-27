@@ -22,10 +22,27 @@ def seconds(value: str) -> float:
 def format_file_size(size: int, *, compact: bool = False) -> str:
     for divisor, unit in ((1024**3, "GB"), (1024**2, "MB"), (1024, "KB")):
         if size >= divisor:
-            if compact:
-                return f"{size / divisor:.1f}{unit.lower()}"
-            return f"{size / divisor:.2f} {unit}"
-    return f"{size}b" if compact else f"{size} B"
+            precision = 1 if compact else 2
+            return f"{size / divisor:.{precision}f} {unit}"
+    return f"{size} B"
+
+
+def compression_reply_size(argument: str) -> str | None:
+    """Match only references to attached or replied media, not normal flags."""
+    match = re.fullmatch(
+        r"(?:(?P<intense>the (?:hell|shit|fuck) out of) )?"
+        r"(?:it|this|that|(?:the|this|that) (?:video|clip|file|picture|image))"
+        r"(?: (?P<strong>hard|as much as possible))?"
+        r"(?: (?:down )?(?:(?:to|under|below) )?(?P<size>\d{1,4}(?:\.\d{1,4})? ?(?:[km]i?b)?))?"
+        r"(?: for me)?(?:,? (?:please|pls|plz))?[.!?]*",
+        argument.strip(),
+        re.I,
+    )
+    if not match:
+        return None
+    return match["size"] or (
+        "strong" if match["intense"] or match["strong"] else "auto"
+    )
 
 
 def size_bytes(value: str) -> int:

@@ -480,8 +480,22 @@ def animate(
         )
     interval = 50
     if effect == "typewriter":
-        output = _typewriter(frames[0] if frames else None, options)
         interval = 90
+        if len(frames) > 1:
+            # Use the GIF's frame durations, not a fixed FPS. Keep the final
+            # text visible even if the source is shorter than the typing.
+            frames[0].thumbnail((640, 640), Image.Resampling.LANCZOS)
+            layers = _typewriter(Image.new("RGBA", frames[0].size), options)
+            finish = min(sum(delays[:-1]), (len(layers) - 1) * interval / speed)
+            elapsed = 0
+            for i, frame in enumerate(frames):
+                index = round(min(1, elapsed / max(1, finish)) * (len(layers) - 1))
+                canvas = ImageOps.fit(frame, layers[0].size, Image.Resampling.LANCZOS)
+                canvas.alpha_composite(layers[index])
+                frames[i] = canvas
+                elapsed += delays[i]
+            return _save_frames(frames, delays, filename=effect)
+        output = _typewriter(frames[0] if frames else None, options)
     elif effect == "dvd":
         output = _dvd([frames[0], *extra], options)
     elif effect in ("slideshow", "morph"):

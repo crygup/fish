@@ -25,8 +25,15 @@ SPECS: dict[str, tuple[str, dict[str, Any]]] = {
 SPECS.update(
     {
         "wordcloud": (
-            "Draw frequent words from this channel.",
-            {"days": 30, "limit": 60, "seed": 1, "user": ""},
+            "Make a word cloud from your saved messages.",
+            {
+                "days": 30,
+                "limit": 60,
+                "seed": 1,
+                "user": "",
+                "channel": "",
+                "global": False,
+            },
         ),
         "asciiimage": ("Export a picture as copyable ASCII text.", {"size": 48}),
         "recaption": ("Replace an existing caption.", {"text": "Fishie"}),
@@ -220,7 +227,14 @@ def settings(effect: str, provided: dict[str, Any]) -> dict[str, Any]:
         return f"#{rng.randrange(1 << 24):06x}"
 
     for key, default in defaults.items():
-        pick = full and key not in provided
+        # Randomize the image, never which messages it is allowed to use.
+        pick = (
+            full
+            and key not in provided
+            and not (
+                effect == "wordcloud" and key in {"global", "channel", "user", "days"}
+            )
+        )
         choices = CHOICES.get(effect, {}).get(key)
         limits = RANGES.get(effect, {}).get(key)
         if choices:

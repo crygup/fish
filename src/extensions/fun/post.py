@@ -12,6 +12,7 @@ import asyncio
 import mimetypes
 import secrets
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
@@ -32,7 +33,6 @@ from utils.downloads import (
 )
 from utils.errors import DownloadError
 from utils.ffmpeg import FILE_INPUT
-from utils.functions import get_or_fetch_user
 from utils.network import (
     REDIRECT_STATUSES,
     canonical_media_url,
@@ -43,19 +43,35 @@ from utils.network import (
 from utils.paginator import LayoutPager
 from utils.vars import base_header
 
-from .library_uploads import post_media_condition, resolve_library_filters
+from .library_uploads import (
+    LibraryUploadsPageSource,
+    dm_approved_upload,
+    post_media_condition,
+    random_filename,
+    resolve_library_filters,
+    safe_text,
+    sanitize_filename,
+    send_upload_stats,
+)
 from .upload_limits import consume_manual_uploads, manual_upload_lock
 from .upload_progress import UploadProgress
+from .upload_review import (
+    REVIEW_GUILD_ID,
+    REVIEW_MODERATOR_ROLE_ID,
+    UploadDenyModal,
+    UploadReviewMixin,
+    UploadReviewView,
+    is_library_response,
+)
 from .video import VideoCommands
 
 if TYPE_CHECKING:
-    from core import Fishie
     from extensions.context import Context
 
 
 POST_REVIEW_CHANNEL_ID = 1538743622260752414
-POST_REVIEW_GUILD_ID = 939497177821110272
-POST_REVIEW_MODERATOR_ROLE_ID = 1538971877563703427
+POST_REVIEW_GUILD_ID = REVIEW_GUILD_ID
+POST_REVIEW_MODERATOR_ROLE_ID = REVIEW_MODERATOR_ROLE_ID
 POST_LIBRARY_ID_LOCK = 0x504F5354  # "POST"
 POST_MAX_BYTES = 500 * 1024 * 1024
 POST_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
@@ -88,289 +104,108 @@ POST_TRUSTED_CDN_HOSTS = frozenset(
 )
 
 
-def _safe_text(value: object, *, limit: int = 1_000) -> str:
-    return discord.utils.escape_mentions(
-        discord.utils.escape_markdown(str(value or ""))
-    )[:limit]
-
-
-def _safe_filename(value: object, *, fallback: str = "post.png") -> str:
-    name = Path(unquote(str(value or ""))).name
-    name = "".join(c for c in name if c.isalnum() or c in {".", "-", "_", " "})
-    name = name.strip(" .")
-    return (name or fallback)[:255]
-
-
-def _random_filename(source: object) -> str:
-    suffix = Path(str(source or "")).suffix.casefold()
-    if suffix not in POST_EXTENSIONS:
-        suffix = ".png"
-    token = secrets.token_urlsafe(8).strip("-_") or secrets.token_hex(8)
-    return f"{token}{suffix}"
-
-
 def _discord_gif_filename(source: object) -> str:
     """Return a stable marker name for GIFs normalized for Discord."""
 
     stem = Path(str(source or "post")).stem
     if stem.casefold().endswith("-discord"):
-        return _safe_filename(f"{stem}.gif", fallback="post-discord.gif")
-    return _safe_filename(f"{stem}-discord.gif", fallback="post-discord.gif")
+        return sanitize_filename(f"{stem}.gif", fallback="post-discord.gif")
+    return sanitize_filename(f"{stem}-discord.gif", fallback="post-discord.gif")
+
+
+async def _convert_upload_gif(
+    path: Path,
+    output: Path,
+    *,
+    failure: str,
+    timeout_message: str,
+    flags: tuple[str, ...] = (),
+) -> int:
+    """Consume the temporary input and keep only a complete, size-checked GIF."""
+    complete = False
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            *FILE_INPUT,
+            "-i",
+            str(path),
+            "-vf",
+            GIF_FILTER,
+            *flags,
+            "-loop",
+            "0",
+            str(output),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        communicate = asyncio.create_task(process.communicate())
+        try:
+            _, stderr = await asyncio.wait_for(
+                asyncio.shield(communicate), timeout=POST_TIMEOUT.total or 300
+            )
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+            await communicate
+            raise
+
+        if process.returncode != 0 or not output.is_file():
+            detail = stderr.decode(errors="replace").strip() if stderr else ""
+            raise commands.BadArgument(
+                f"{failure}: {detail[-300:]}" if detail else f"{failure}."
+            )
+        size = output.stat().st_size
+        if size > POST_MAX_BYTES:
+            raise commands.BadArgument("Images and GIFs must be 500 MB or smaller.")
+        complete = True
+        return size
+    except asyncio.TimeoutError as error:
+        raise commands.BadArgument(timeout_message) from error
+    except OSError as error:
+        raise commands.BadArgument(f"{failure}.") from error
+    finally:
+        path.unlink(missing_ok=True)
+        if not complete:
+            output.unlink(missing_ok=True)
 
 
 def _is_post_filename(filename: str) -> bool:
     return Path(filename).suffix.casefold() in POST_EXTENSIONS
 
 
-class PostDenyModal(discord.ui.Modal, title="Deny post"):
-    reason = discord.ui.TextInput(
-        label="Reason",
-        placeholder="Explain why this image or GIF was denied.",
-        required=False,
-        max_length=1_000,
-        style=discord.TextStyle.paragraph,
-    )
+class PostDenyModal(UploadDenyModal, title="Deny post"):
+    placeholder = "Explain why this image or GIF was denied."
 
-    def __init__(self, view: "PostReviewView") -> None:
-        super().__init__()
-        self.view_ref = view
 
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        if not await self.view_ref.cog._can_review(interaction):
-            await interaction.response.send_message(
-                "Only Fishie reviewers can use these controls.", ephemeral=True
-            )
-            return
-        await interaction.response.defer(ephemeral=True)
-        reason = str(self.reason.value).strip() or "No reason was provided."
-        result = await self.view_ref.cog._deny_post(
-            interaction, self.view_ref.upload_id, reason, block=False
+class PostReviewView(UploadReviewView):
+    kind = "post"
+    deny_modal = PostDenyModal
+    cog: PostCommands
+
+    async def approve_upload(self, interaction: discord.Interaction) -> int | None:
+        return await self.cog._approve_post(interaction, self.upload_id)
+
+    async def deny_upload(
+        self, interaction: discord.Interaction, reason: str, *, block: bool
+    ) -> bool:
+        return await self.cog._deny_post(
+            interaction, self.upload_id, reason, block=block
         )
-        if result:
-            await self.view_ref.mark_denied(
-                f"❌ Post denied.\nReason: {_safe_text(reason)}"
-            )
-        await interaction.followup.send(
-            (
-                "The post was denied and the uploader was notified."
-                if result
-                else "That submission has already been reviewed."
-            ),
-            ephemeral=True,
-        )
-        self.view_ref.stop()
 
 
-class PostReviewView(discord.ui.View):
-    """Persistent moderation controls for one pending image/GIF submission."""
-
-    def __init__(
-        self,
-        cog: "PostCommands",
-        upload_id: int,
-        *,
-        block_disabled: bool = False,
-    ) -> None:
-        super().__init__(timeout=None)
-        self.cog = cog
-        self.upload_id = upload_id
-        self.review_message: discord.Message | None = None
-        self.approve_button = discord.ui.Button(
-            label="Approve",
-            style=discord.ButtonStyle.success,
-            custom_id=f"fishie:post:{upload_id}:approve",
-        )
-        self.deny_button = discord.ui.Button(
-            label="Deny",
-            style=discord.ButtonStyle.danger,
-            custom_id=f"fishie:post:{upload_id}:deny",
-        )
-        self.block_button = discord.ui.Button(
-            label="Block User",
-            style=discord.ButtonStyle.danger,
-            custom_id=f"fishie:post:{upload_id}:block",
-            disabled=block_disabled,
-        )
-        self.approve_button.callback = self.approve
-        self.deny_button.callback = self.deny
-        self.block_button.callback = self.block
-        self.add_item(self.approve_button)
-        self.add_item(self.deny_button)
-        self.add_item(self.block_button)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if await self.cog._can_review(interaction):
-            return True
-        await interaction.response.send_message(
-            "Only Fishie reviewers can use these controls.", ephemeral=True
-        )
-        return False
-
-    def disable_all(self) -> None:
-        for item in self.children:
-            if isinstance(item, discord.ui.Button):
-                item.disabled = True
-
-    async def mark_denied(self, text: str) -> None:
-        """Leave the review record visible while disabling its controls."""
-
-        self.disable_all()
-        if self.review_message is None:
-            return
-        try:
-            await self.review_message.edit(
-                content=text,
-                view=self,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except (discord.Forbidden, discord.HTTPException, discord.NotFound):
-            self.cog.bot.logger.warning(
-                "Could not update denied post review message %s",
-                self.upload_id,
-                exc_info=True,
-            )
-
-    async def approve(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        self.review_message = interaction.message
-        try:
-            approved = await self.cog._approve_post(interaction, self.upload_id)
-        except commands.BadArgument as error:
-            await interaction.followup.send(str(error), ephemeral=True)
-            return
-        self.disable_all()
-        if approved is not None:
-            if interaction.message is not None:
-                await interaction.message.edit(
-                    content="✅ Post approved and added to the Fishie post library.",
-                    view=self,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            else:
-                await interaction.followup.send(
-                    "Post approved and added to the Fishie post library.",
-                    ephemeral=True,
-                )
-        else:
-            await interaction.followup.send(
-                "That submission has already been reviewed.", ephemeral=True
-            )
-        self.stop()
-
-    async def deny(self, interaction: discord.Interaction) -> None:
-        self.review_message = interaction.message
-        await interaction.response.send_modal(PostDenyModal(self))
-
-    async def block(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        self.review_message = interaction.message
-        try:
-            denied = await self.cog._deny_post(
-                interaction,
-                self.upload_id,
-                "The uploader has been blocked from submitting posts.",
-                block=True,
-            )
-        except commands.BadArgument as error:
-            await interaction.followup.send(str(error), ephemeral=True)
-            return
-        if denied:
-            await self.mark_denied(
-                "🚫 Post denied. The uploader has been blocked from submitting posts."
-            )
-        else:
-            await interaction.followup.send(
-                "That submission has already been reviewed.", ephemeral=True
-            )
-        self.stop()
+class PostUploadsPageSource(LibraryUploadsPageSource):
+    kind = "post"
+    empty_message = "No approved image or GIF uploads were found."
 
 
-class PostUploadsPageSource:
-    """Components V2 page source for approved image/GIF uploads."""
-
-    def __init__(
-        self,
-        cog: "PostCommands",
-        ctx: Context,
-        rows: list[dict[str, Any]],
-        *,
-        title: str,
-    ) -> None:
-        self.cog = cog
-        self.ctx = ctx
-        self.rows = rows
-        self.title = title
-
-    def get_max_pages(self) -> int:
-        return len(self.rows)
-
-    async def prepare_page(self, page_number: int) -> bool:
-        if page_number < 0 or page_number >= len(self.rows):
-            return False
-        row = self.rows[page_number]
-        if row.get("current_url") is None:
-            row["current_url"] = await self.cog._current_post_url(
-                upload_id=int(row["id"]),
-                source_url=str(row["source_url"]),
-                review_message_id=(
-                    int(row["review_message_id"])
-                    if row.get("review_message_id") is not None
-                    else None
-                ),
-            )
-        if row.get("uploader_name") is None:
-            try:
-                user = await get_or_fetch_user(self.ctx.bot, int(row["uploader_id"]))
-                row["uploader_name"] = getattr(user, "name", None)
-            except (discord.HTTPException, discord.NotFound):
-                row["uploader_name"] = None
-        return True
-
-    def format_page(self, page_number: int) -> list[discord.ui.Item[Any]]:
-        if not self.rows:
-            return [
-                discord.ui.TextDisplay(f"## {self.title}"),
-                discord.ui.Separator(),
-                discord.ui.TextDisplay("No approved image or GIF uploads were found."),
-            ]
-        row = self.rows[page_number]
-        upload_id = int(row["id"])
-        library_id = int(row.get("library_id") or upload_id)
-        uploader_id = int(row["uploader_id"])
-        uploader_name = _safe_text(
-            row.get("uploader_name") or f"User {uploader_id}", limit=100
-        )
-        source_url = str(row.get("current_url") or row["source_url"])
-        metadata = discord.ui.TextDisplay(
-            f"-# Library ID `{library_id}` · Uploaded by {uploader_name} (`{uploader_id}`)\n"
-            f"Page {page_number + 1}/{len(self.rows)}"
-        )
-        items: list[discord.ui.Item[Any]] = [discord.ui.TextDisplay(f"## {self.title}")]
-        if source_url:
-            items.extend(
-                (
-                    discord.ui.Separator(),
-                    discord.ui.MediaGallery(discord.MediaGalleryItem(source_url)),
-                    discord.ui.Separator(),
-                    metadata,
-                )
-            )
-        else:
-            items.extend(
-                (
-                    discord.ui.Separator(),
-                    discord.ui.TextDisplay("The post URL is currently unavailable."),
-                    discord.ui.Separator(),
-                    metadata,
-                )
-            )
-        return items
-
-
-class PostCommands:
+class PostCommands(UploadReviewMixin):
     """Mixin used by the Fun cog for the community image/GIF library."""
-
-    bot: Fishie
 
     async def register_post_views(self) -> None:
         registered: dict[int, PostReviewView] = getattr(self, "_post_review_views", {})
@@ -420,76 +255,6 @@ class PostCommands:
             return None
         return channel
 
-    @staticmethod
-    def _message_discord_media_url(message: object) -> str | None:
-        """Get the Discord URL for a file attached to a review message.
-
-        Discord can return an empty ``attachments`` array for a message whose
-        attachment-backed embed has already been resolved.  In that case the
-        CDN URL remains in the embed image object.  Only Discord media hosts
-        are accepted, so an arbitrary external embed can never become a
-        library source.
-        """
-
-        for attachment in getattr(message, "attachments", ()) or ():
-            url = str(getattr(attachment, "url", "") or "")
-            if url and is_discord_media_url(url):
-                return url
-        for embed in getattr(message, "embeds", ()) or ():
-            image = getattr(embed, "image", None)
-            for attribute in ("url", "proxy_url"):
-                url = str(getattr(image, attribute, "") or "")
-                if url and is_discord_media_url(url):
-                    return url
-        return None
-
-    async def _can_review(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == int(self.bot.config["ids"]["owner_id"]):
-            return True
-        guild = interaction.guild
-        if guild is None:
-            return False
-        member = (
-            interaction.user
-            if isinstance(interaction.user, discord.Member)
-            else guild.get_member(interaction.user.id)
-        )
-        if (
-            member is not None
-            and guild.id == POST_REVIEW_GUILD_ID
-            and any(
-                getattr(role, "id", None) == POST_REVIEW_MODERATOR_ROLE_ID
-                for role in getattr(member, "roles", ())
-            )
-        ):
-            return True
-        return bool(member and member.guild_permissions.manage_guild)
-
-    async def _uploader_has_protected_role(self, user_id: int) -> bool | None:
-        """Return whether a post uploader has the protected uploader role."""
-
-        guild = self.bot.get_guild(POST_REVIEW_GUILD_ID)
-        if guild is None:
-            try:
-                guild = await self.bot.fetch_guild(POST_REVIEW_GUILD_ID)
-            except (discord.Forbidden, discord.HTTPException, discord.NotFound):
-                return None
-        member = guild.get_member(user_id)
-        if member is None:
-            try:
-                member = await guild.fetch_member(user_id)
-            except discord.NotFound:
-                return False
-            except (discord.Forbidden, discord.HTTPException):
-                return None
-        return any(
-            getattr(role, "id", None) == POST_REVIEW_MODERATOR_ROLE_ID
-            for role in getattr(member, "roles", ())
-        )
-
-    def _is_bot_owner(self, user_id: int) -> bool:
-        return user_id == int(self.bot.config["ids"]["owner_id"])
-
     async def _post_counts(self, user_id: int) -> tuple[int, int]:
         row = await self.bot.pool.fetchrow(
             "SELECT COUNT(*) FILTER (WHERE status = 'approved') AS approved, "
@@ -509,7 +274,7 @@ class PostCommands:
 
     @staticmethod
     def _post_filename(url: str, content_type: str) -> str:
-        filename = _safe_filename(
+        filename = sanitize_filename(
             Path(unquote(urlsplit(url).path)).name, fallback="post"
         )
         if Path(filename).suffix.casefold() in POST_EXTENSIONS:
@@ -521,7 +286,9 @@ class PostCommands:
             extension = POST_CONTENT_TYPES.get(content_type.casefold(), ".png")
         if extension.casefold() not in POST_EXTENSIONS:
             extension = ".png"
-        return _safe_filename(f"{Path(filename).stem}{extension}")
+        return sanitize_filename(
+            f"{Path(filename).stem}{extension}", fallback="post.png"
+        )
 
     @staticmethod
     def _looks_like_post_data(header: bytes, _filename: str | None = None) -> bool:
@@ -589,58 +356,12 @@ class PostCommands:
             cast(Any, self), source_url
         )
         gif_path = video_path.with_suffix(".gif")
-        process: asyncio.subprocess.Process | None = None
-        try:
-            process = await asyncio.create_subprocess_exec(
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                *FILE_INPUT,
-                "-i",
-                str(video_path),
-                "-vf",
-                GIF_FILTER,
-                "-loop",
-                "0",
-                str(gif_path),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
-            _, stderr = await asyncio.wait_for(
-                process.communicate(), timeout=POST_TIMEOUT.total or 300
-            )
-        except asyncio.TimeoutError as error:
-            if process is not None and process.returncode is None:
-                process.kill()
-                await process.communicate()
-            gif_path.unlink(missing_ok=True)
-            video_path.unlink(missing_ok=True)
-            raise commands.BadArgument(
-                "That video took too long to convert to a GIF."
-            ) from error
-        except (FileNotFoundError, OSError) as error:
-            gif_path.unlink(missing_ok=True)
-            video_path.unlink(missing_ok=True)
-            raise commands.BadArgument(
-                "The video could not be converted to a GIF."
-            ) from error
-
-        video_path.unlink(missing_ok=True)
-        if process.returncode != 0 or not gif_path.is_file():
-            gif_path.unlink(missing_ok=True)
-            detail = stderr.decode(errors="replace").strip() if stderr else ""
-            raise commands.BadArgument(
-                "The video could not be converted to a GIF."
-                if not detail
-                else f"The video could not be converted to a GIF: {detail[-300:]}"
-            )
-        size = gif_path.stat().st_size
-        if size > POST_MAX_BYTES:
-            gif_path.unlink(missing_ok=True)
-            raise commands.BadArgument("Images and GIFs must be 500 MB or smaller.")
+        size = await _convert_upload_gif(
+            video_path,
+            gif_path,
+            failure="The video could not be converted to a GIF",
+            timeout_message="That video took too long to convert to a GIF.",
+        )
         return gif_path, "post.gif", size, original_source_url
 
     async def _normalize_gif_for_discord(self, path: Path) -> tuple[Path, int]:
@@ -654,60 +375,13 @@ class PostCommands:
         """
 
         output = path.with_name(f"{path.stem}-discord.gif")
-        process: asyncio.subprocess.Process | None = None
-        try:
-            process = await asyncio.create_subprocess_exec(
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                *FILE_INPUT,
-                "-i",
-                str(path),
-                "-vf",
-                GIF_FILTER,
-                "-gifflags",
-                "-offsetting-transdiff",
-                "-loop",
-                "0",
-                str(output),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
-            _, stderr = await asyncio.wait_for(
-                process.communicate(), timeout=POST_TIMEOUT.total or 300
-            )
-        except asyncio.TimeoutError as error:
-            if process is not None and process.returncode is None:
-                process.kill()
-                await process.communicate()
-            output.unlink(missing_ok=True)
-            path.unlink(missing_ok=True)
-            raise commands.BadArgument(
-                "That GIF took too long to prepare for Discord."
-            ) from error
-        except (FileNotFoundError, OSError) as error:
-            output.unlink(missing_ok=True)
-            path.unlink(missing_ok=True)
-            raise commands.BadArgument(
-                "That GIF could not be prepared for Discord."
-            ) from error
-
-        path.unlink(missing_ok=True)
-        if process.returncode != 0 or not output.is_file():
-            output.unlink(missing_ok=True)
-            detail = stderr.decode(errors="replace").strip() if stderr else ""
-            raise commands.BadArgument(
-                "That GIF could not be prepared for Discord."
-                if not detail
-                else f"That GIF could not be prepared for Discord: {detail[-300:]}"
-            )
-        size = output.stat().st_size
-        if size > POST_MAX_BYTES:
-            output.unlink(missing_ok=True)
-            raise commands.BadArgument("Images and GIFs must be 500 MB or smaller.")
+        size = await _convert_upload_gif(
+            path,
+            output,
+            failure="That GIF could not be prepared for Discord",
+            timeout_message="That GIF took too long to prepare for Discord.",
+            flags=("-gifflags", "-offsetting-transdiff"),
+        )
         return output, size
 
     async def _download_post_url(
@@ -803,7 +477,7 @@ class PostCommands:
                             temporary, size = await asyncio.to_thread(
                                 self._convert_avif_to_png, temporary
                             )
-                            filename = _safe_filename(
+                            filename = sanitize_filename(
                                 f"{Path(filename).stem}.png", fallback="post.png"
                             )
                         except (OSError, ValueError) as error:
@@ -816,11 +490,7 @@ class PostCommands:
                         )
                     return temporary, filename, size, str(response.url)
             raise commands.BadArgument("The post URL redirected too many times.")
-        except commands.CommandError:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
-            raise
-        except asyncio.CancelledError:
+        except (commands.CommandError, asyncio.CancelledError):
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
             raise
@@ -852,7 +522,7 @@ class PostCommands:
             raise commands.BadArgument(str(error)) from error
         if not data:
             raise commands.BadArgument("That post URL returned an empty file.")
-        safe_filename = _safe_filename(filename, fallback="post.gif")
+        safe_filename = sanitize_filename(filename, fallback="post.gif")
         if not _is_post_filename(safe_filename):
             raise commands.BadArgument(
                 "That page returned a video. Post uploads only accept images and GIFs."
@@ -980,38 +650,18 @@ class PostCommands:
             return await self._download_post_url(
                 source_url, normalize_gif=normalize_gif
             )
-        temporary, safe_filename, size, _ = await self._download_post_with_downloader(
+        return await self._download_post_with_downloader(
             ctx,
             source_url,
             original_source_url,
             normalize_gif=normalize_gif,
         )
-        # Keep the user-facing source (the original page when a resolver was
-        # used) in the database rather than leaking the CDN implementation
-        # detail. Direct static URLs remain unchanged.
-        return temporary, safe_filename, size, original_source_url
-
-    async def _reply_post_message(self, ctx: Context) -> discord.Message | None:
-        """Fetch the message explicitly replied to, without scanning history."""
-
-        current = getattr(ctx, "message", None)
-        reference = getattr(current, "reference", None)
-        message_id = getattr(reference, "message_id", None)
-        if message_id is None:
-            return None
-        replied = getattr(reference, "resolved", None)
-        if not isinstance(replied, discord.Message):
-            try:
-                replied = await ctx.fetch_message(message_id)
-            except (discord.HTTPException, discord.NotFound, AttributeError):
-                return None
-        return replied
 
     async def _reply_post_sources(
-        self, ctx: Context, replied: discord.Message | None = None
+        self, ctx: Context, replied: discord.Message | None = discord.utils.MISSING
     ) -> tuple[list[discord.Attachment], list[str]]:
-        if replied is None:
-            replied = await self._reply_post_message(ctx)
+        if replied is discord.utils.MISSING:
+            replied = await self._reply_message(ctx)
         if replied is None:
             return [], []
         attachments = [
@@ -1047,23 +697,7 @@ class PostCommands:
 
     @staticmethod
     def _is_library_response(message: discord.Message, kind: str = "post") -> bool:
-        """Recognize a Fishie library response, including Components V2 text."""
-
-        marker = f"fishie {kind}"
-        values = [str(getattr(message, "content", "") or "")]
-        for embed in getattr(message, "embeds", ()):
-            values.extend(
-                str(getattr(embed, attribute, "") or "")
-                for attribute in ("title", "description")
-            )
-            footer = getattr(embed, "footer", None)
-            values.append(str(getattr(footer, "text", "") or ""))
-        for component in getattr(message, "components", ()):
-            try:
-                values.append(str(component.to_dict()))
-            except (AttributeError, TypeError):
-                values.append(str(component))
-        return marker in " ".join(values).casefold()
+        return is_library_response(message, kind)
 
     async def _approved_source_exists(self, source_url: str) -> bool:
         canonical = canonical_media_url(source_url)
@@ -1074,35 +708,6 @@ class PostCommands:
         return any(
             canonical_media_url(str(row["source_url"])) == canonical for row in rows
         )
-
-    async def _dm_uploader(self, user_id: int, text: str) -> None:
-        try:
-            user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
-            await user.send(text, allowed_mentions=discord.AllowedMentions.none())
-        except (discord.Forbidden, discord.HTTPException, discord.NotFound):
-            self.bot.logger.info("Could not DM post uploader %s", user_id)
-
-    async def _dm_approved_post(
-        self, user_id: int, upload_id: int, source_url: str
-    ) -> None:
-        try:
-            user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
-            view = discord.ui.LayoutView(timeout=300)
-            view.add_item(
-                discord.ui.Container(
-                    discord.ui.TextDisplay("## Your post was approved"),
-                    discord.ui.Separator(),
-                    discord.ui.MediaGallery(discord.MediaGalleryItem(source_url)),
-                    discord.ui.Separator(),
-                    discord.ui.TextDisplay(f"Library ID `{upload_id}`"),
-                    accent_color=self.bot.embedcolor,
-                )
-            )
-            await user.send(view=view, allowed_mentions=discord.AllowedMentions.none())
-        except (discord.Forbidden, discord.HTTPException, discord.NotFound):
-            self.bot.logger.info(
-                "Could not DM approved post %s to uploader %s", upload_id, user_id
-            )
 
     async def _delete_review_message(self, message_id: int | None) -> bool:
         if not message_id:
@@ -1362,7 +967,7 @@ class PostCommands:
                 ) = await self._download_post_source(
                     ctx, candidate, normalize_gif=False
                 )
-                filename = _random_filename(source_filename)
+                filename = random_filename(source_filename, POST_EXTENSIONS, ".png")
                 if filename.casefold().endswith(".gif"):
                     filename = _discord_gif_filename(filename)
                 review_limit = int(
@@ -1564,15 +1169,10 @@ class PostCommands:
                         FROM generate_series(
                             1::BIGINT,
                             GREATEST(
-                                1::BIGINT,
-                                COALESCE(
-                                    GREATEST(
-                                        COALESCE((SELECT MAX(library_id) FROM post_uploads), 0),
-                                        COALESCE((SELECT MAX(library_id) FROM post_library_deleted_ids), 0)
-                                    ),
-                                    0
-                                ) + 1
-                            )
+                                0::BIGINT,
+                                COALESCE((SELECT MAX(library_id) FROM post_uploads), 0),
+                                COALESCE((SELECT MAX(library_id) FROM post_library_deleted_ids), 0)
+                            ) + 1
                         ) AS series(candidate)
                         WHERE NOT EXISTS (
                             SELECT 1 FROM post_uploads
@@ -1616,7 +1216,9 @@ class PostCommands:
                 else None
             ),
         )
-        await self._dm_approved_post(int(row["uploader_id"]), library_id, source_url)
+        await dm_approved_upload(
+            self.bot, "post", int(row["uploader_id"]), library_id, source_url
+        )
         return library_id
 
     async def _deny_post(
@@ -1660,8 +1262,8 @@ class PostCommands:
             )
             text = "Your post was denied and you have been blocked from submitting posts to Fishie."
         else:
-            text = f"Your post was denied.\nReason: {_safe_text(reason)}"
-        await self._dm_uploader(uploader_id, text)
+            text = f"Your post was denied.\nReason: {safe_text(reason)}"
+        await self._dm_uploader(uploader_id, text, kind="post")
         return True
 
     async def _post_alias_row(self, user_id: int | None, identifier: str) -> Any | None:
@@ -1706,29 +1308,24 @@ class PostCommands:
                 raise commands.BadArgument("The post ID must be positive.")
         if row is None and post_id is None:
             pool_filter, filter_args = self._post_pool_filter(requester_id)
-            count_query = (
-                "SELECT COUNT(*) FROM post_uploads p WHERE p.status = 'approved' "
-                "AND p.library_id IS NOT NULL" + pool_filter
+            media = getattr(ctx, "post_media_filter", None)
+            pool = (
+                " FROM post_uploads p WHERE p.status = 'approved' AND p.library_id IS NOT NULL"
+                + pool_filter
+                + post_media_condition(media)
             )
-            count = int(await self.bot.pool.fetchval(count_query, *filter_args) or 0)
+            count = int(
+                await self.bot.pool.fetchval("SELECT COUNT(*)" + pool, *filter_args)
+                or 0
+            )
             if count:
-                offset = secrets.randbelow(count)
-                if requester_id is None:
-                    row = await self.bot.pool.fetchrow(
-                        "SELECT p.id, p.library_id, p.source_url, p.filename, p.review_message_id FROM post_uploads p "
-                        "WHERE p.status = 'approved' AND p.library_id IS NOT NULL "
-                        "ORDER BY p.library_id OFFSET $1 LIMIT 1",
-                        offset,
-                    )
-                else:
-                    row = await self.bot.pool.fetchrow(
-                        "SELECT p.id, p.library_id, p.source_url, p.filename, p.review_message_id FROM post_uploads p "
-                        "WHERE p.status = 'approved' AND p.library_id IS NOT NULL"
-                        + pool_filter
-                        + " ORDER BY p.library_id OFFSET $2 LIMIT 1",
-                        requester_id,
-                        offset,
-                    )
+                row = await self.bot.pool.fetchrow(
+                    "SELECT p.id, p.library_id, p.source_url, p.filename, p.review_message_id"
+                    + pool
+                    + f" ORDER BY p.library_id OFFSET ${len(filter_args) + 1} LIMIT 1",
+                    *filter_args,
+                    secrets.randbelow(count),
+                )
         elif row is None:
             row = await self.bot.pool.fetchrow(
                 "SELECT id, library_id, source_url, filename, review_message_id FROM post_uploads "
@@ -1812,29 +1409,7 @@ class PostCommands:
             "WHERE status = 'approved' AND library_id IS NOT NULL "
             "GROUP BY uploader_id ORDER BY total DESC, uploader_id ASC LIMIT 10"
         )
-        lines: list[str] = []
-        for row in rows:
-            user_id = int(row["uploader_id"])
-            try:
-                user = await get_or_fetch_user(self.bot, user_id)
-                username = user.name
-            except (discord.HTTPException, discord.NotFound):
-                username = f"User {user_id}"
-            lines.append(
-                f"**{_safe_text(username, limit=100)}** (`{user_id}`) · {int(row['total']):,} post(s)"
-            )
-        view = discord.ui.LayoutView(timeout=300)
-        view.add_item(
-            discord.ui.Container(
-                discord.ui.TextDisplay("## Fishie post upload stats"),
-                discord.ui.Separator(),
-                discord.ui.TextDisplay(
-                    "\n".join(lines) if lines else "No approved posts yet."
-                ),
-                accent_color=self.bot.embedcolor,
-            )
-        )
-        await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+        await send_upload_stats(ctx, rows, "post")
 
     @cast(Any, commands.hybrid_group)(name="post", invoke_without_command=True)
     @app_commands.allowed_installs(guilds=True, users=True)
@@ -1933,7 +1508,7 @@ class PostCommands:
             alias_text,
         )
         await ctx.send(
-            f"Post `{identifier}` is now available as `{_safe_text(alias_text)}`.",
+            f"Post `{identifier}` is now available as `{safe_text(alias_text)}`.",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -1957,7 +1532,7 @@ class PostCommands:
             user.id,
         )
         await ctx.send(
-            f"Posts uploaded by `{_safe_text(user.name)}` are now hidden from your random pool.",
+            f"Posts uploaded by `{safe_text(user.name)}` are now hidden from your random pool.",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -1976,7 +1551,7 @@ class PostCommands:
         )
         await ctx.send(
             (
-                f"Posts uploaded by `{_safe_text(user.name)}` are no longer hidden."
+                f"Posts uploaded by `{safe_text(user.name)}` are no longer hidden."
                 if result.endswith(" 1")
                 else "That uploader was not blocked in your post pool."
             ),
@@ -2084,7 +1659,7 @@ class PostCommands:
                 media_size,
                 source_url,
             ) = await self._download_post_source(ctx, media_url)
-            filename = _random_filename(filename)
+            filename = random_filename(filename, POST_EXTENSIONS, ".png")
             upload_path = temporary_path
         elif attachment is not None:
             if not self._is_post_attachment(attachment):
@@ -2093,7 +1668,7 @@ class PostCommands:
                 )
             if attachment.size > POST_MAX_BYTES:
                 raise commands.BadArgument("Images and GIFs must be 500 MB or smaller.")
-            filename = _random_filename(attachment.filename)
+            filename = random_filename(attachment.filename, POST_EXTENSIONS, ".png")
             media_size = attachment.size
             source_url = attachment.url
             if Path(attachment.filename).suffix.casefold() == ".gif":
@@ -2154,7 +1729,7 @@ class PostCommands:
 
         source_guild = ctx.guild
         source_text = (
-            f"{_safe_text(source_guild.name)} (`{source_guild.id}`)"
+            f"{safe_text(source_guild.name)} (`{source_guild.id}`)"
             if source_guild is not None
             else "Direct message"
         )
@@ -2181,7 +1756,7 @@ class PostCommands:
             embed = discord.Embed(
                 title="Post submission",
                 description=(
-                    f"**Uploader:** {_safe_text(ctx.author.name)} (`{ctx.author.id}`)\n"
+                    f"**Uploader:** {safe_text(ctx.author.name)} (`{ctx.author.id}`)\n"
                     f"**Source guild:** {source_text}\n"
                     f"**Approved:** {approved:,} · **Denied:** {denied:,}\n"
                     f"**Submission ID:** `{upload_id}`"
@@ -2274,8 +1849,8 @@ class PostCommands:
             if attachment is not None and attachment not in attachments:
                 attachments.append(attachment)
             if not attachments:
-                replied = await self._reply_post_message(ctx)
-                if replied is not None and self._is_library_response(replied):
+                replied = await self._reply_message(ctx)
+                if replied is not None and self._is_library_response(replied, "post"):
                     await ctx.send(
                         "no",
                         delete_after=3,
@@ -2379,7 +1954,7 @@ class PostCommands:
                 ) from error
             post_id = int(alias_row["id"])
             library_id = int(alias_row["library_id"])
-            alias_label = _safe_text(identifier.strip(), limit=100)
+            alias_label = safe_text(identifier.strip(), limit=100)
             if (
                 await ctx.prompt(
                     f"You are removing the alias `{alias_label}` for library post `{library_id}`. "

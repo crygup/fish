@@ -12,14 +12,13 @@ from __future__ import annotations
 import time
 from collections import defaultdict, deque
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Deque, Mapping
+from typing import TYPE_CHECKING, Any, Deque
 from urllib.parse import urlsplit
 
 import discord
 from discord.ext import commands
 
 from core import Cog, is_operational_guild
-from core.handoff import is_legacy_instance
 from utils.converters import MediaConverter, is_gif_page
 from utils.downloads import (
     is_discord_media_url,
@@ -72,8 +71,6 @@ def _is_media_candidate_url(url: str) -> bool:
 
 
 def _canonical_key(url: str) -> str:
-    """Build a cheap duplicate key without retaining query-string metadata."""
-
     parsed = urlsplit(normalize_download_url(url))
     # Share selectors (e.g. Drive file IDs) can be the only difference between items.
     if is_discord_media_url(url):
@@ -90,22 +87,8 @@ class AutoUpload(Cog):
 
     @staticmethod
     def _allowed_media(bot: Fishie, channel_id: int) -> set[str]:
-        configured = getattr(bot.db_cache, "auto_upload_media", {})
-        values: object = (
-            configured.get(channel_id) if isinstance(configured, Mapping) else None
-        )
-        if isinstance(values, Mapping):
-            return {
-                key
-                for key in ("images", "gifs", "videos")
-                if bool(values.get(key, True))
-            }
-        if isinstance(values, (set, frozenset, list, tuple)):
-            return {key for key in ("images", "gifs", "videos") if key in values}
-        # Existing settings and newly-created channels default to all three
-        # media types.  This also keeps the event compatible while a guild's
-        # settings panel is being upgraded.
-        return {"images", "gifs", "videos"}
+        supported = {"images", "gifs", "videos"}
+        return supported & bot.db_cache.auto_upload_media.get(channel_id, supported)
 
     @staticmethod
     def _collect(message: discord.Message) -> list[tuple[str, Any]]:
@@ -256,7 +239,7 @@ class AutoUpload(Cog):
             self.bot.logger.debug("Could not warn auto-upload user", exc_info=True)
 
     async def _handle(self, message: discord.Message) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(message):
             return
@@ -286,12 +269,10 @@ class AutoUpload(Cog):
                     filename=getattr(value, "filename", ""),
                     content_type=getattr(value, "content_type", ""),
                 )
-                if media_type is not None and media_type not in allowed:
-                    continue
             else:
                 media_type = _url_media_type(str(value))
-                if media_type is not None and media_type not in allowed:
-                    continue
+            if media_type is not None and media_type not in allowed:
+                continue
             filtered.append((kind, value))
         if not filtered:
             return

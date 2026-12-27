@@ -137,7 +137,9 @@ def tokenize_inline_text(text: str) -> list[InlineToken]:
     return result or [InlineToken("text", "")]
 
 
-def _inline_image_url(token: str) -> str:
+def inline_image_url(token: str) -> str:
+    """Return the trusted CDN URL used for an inline emoji token."""
+
     custom = CUSTOM_EMOJI_RE.fullmatch(token)
     if custom is not None:
         extension = "gif" if custom.group("animated") else "png"
@@ -146,12 +148,6 @@ def _inline_image_url(token: str) -> str:
             "?quality=lossless"
         )
     return TWEMOJI_URL.format(codepoints=_codepoints(token))
-
-
-def inline_image_url(token: str) -> str:
-    """Return the trusted CDN URL used for an inline emoji token."""
-
-    return _inline_image_url(token)
 
 
 async def resolve_inline_images(session: Any, texts: list[str]) -> dict[str, bytes]:
@@ -167,7 +163,7 @@ async def resolve_inline_images(session: Any, texts: list[str]) -> dict[str, byt
         try:
             fetched = await fetch_public_bytes(
                 session,
-                _inline_image_url(token),
+                inline_image_url(token),
                 max_bytes=MAX_INLINE_IMAGE_BYTES,
                 allowed_content_prefixes=("image/",),
                 allowed_hosts=INLINE_IMAGE_HOSTS,

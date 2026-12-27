@@ -10,14 +10,16 @@ from typing import TYPE_CHECKING
 import discord
 from discord import ui
 
-from .processing import AverageColor
+from utils.hosted_media import media_footer
+
+from .processing import AverageColor, EffectResult
 
 if TYPE_CHECKING:
     from extensions.context import Context
 
 
 class PaletteView(ui.LayoutView):
-    def __init__(self, ctx: Context, colors: list[AverageColor], filename: str):
+    def __init__(self, ctx: Context, colors: list[AverageColor], palette: EffectResult):
         super().__init__(timeout=300)
         self.author_id = ctx.author.id
         rows = []
@@ -56,7 +58,10 @@ class PaletteView(ui.LayoutView):
         self.add_item(
             ui.Container(
                 ui.TextDisplay("**Image palette**"),
-                ui.MediaGallery(discord.MediaGalleryItem("attachment://" + filename)),
+                ui.MediaGallery(
+                    discord.MediaGalleryItem("attachment://" + palette.filename)
+                ),
+                ui.TextDisplay(media_footer(ctx, len(palette.data))),
                 ui.ActionRow(details, export),
                 accent_color=ctx.embed_color,
             )

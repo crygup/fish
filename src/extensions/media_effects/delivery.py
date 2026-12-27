@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import mimetypes
-import time
 from io import BytesIO
 from typing import TYPE_CHECKING
 
@@ -11,7 +10,7 @@ import discord
 from discord import MediaGalleryItem, ui
 from PIL import Image
 
-from utils import TemporaryMediaError, upload_temporary_media
+from utils import TemporaryMedia, TemporaryMediaError, upload_temporary_media
 from utils.hosted_media import MediaItem, MediaPost, media_footer, upload_limit
 
 from .processing import EffectResult, compress_media_to_size
@@ -25,63 +24,58 @@ def _safe_filename(filename: str) -> str:
     return filename.replace("/", "_").replace("\\", "_")
 
 
+async def _fit_result(result: EffectResult, max_size: int) -> EffectResult:
+    if not result.displayable or len(result.data) <= max_size:
+        return result
+    try:
+        return await compress_media_to_size(result.data, result.filename, max_size)
+    except ValueError:
+        return result
+
+
 async def send_effect_result(
     bot: Fishie,
     ctx: Context,
     result: EffectResult,
     *,
-    started: float,
     note: str = "",
     original_size: int | None = None,
 ) -> None:
     """Deliver one processed file, hosting only when Discord cannot accept it."""
 
     max_size = upload_limit(ctx)
-    compressed = False
-    if len(result.data) > max_size:
-        original_result = result
-        try:
-            result = await compress_media_to_size(
-                result.data,
-                result.filename,
-                max_size,
-            )
-        except ValueError:
-            result = original_result
-        compressed = result.data != original_result.data
+    original_data = result.data
+    result = await _fit_result(result, max_size)
+    compressed = result.data != original_data
 
-    info_text = media_footer(
-        ctx.author.mention, len(result.data), time.monotonic() - started,
-        original_size=original_size,
-    )
+    info_text = media_footer(ctx, len(result.data), original_size=original_size)
     if note:
         info_text += " · " + " ".join(note.splitlines())
     if compressed:
-        info_text += " · Compressed to fit the server upload limit"
+        info_text += " · Compressed for Discord"
 
     filename = _safe_filename(result.filename)
-    hosted_url: str | None = None
     if len(result.data) > max_size:
         try:
-            hosted_url = await upload_temporary_media(
+            hosted = await upload_temporary_media(
                 bot,
                 result.data,
                 filename,
+                requester_id=ctx.author.id,
                 content_type=mimetypes.guess_type(filename)[0],
             )
         except TemporaryMediaError as error:
             raise ValueError(
-                "The result is too large for Discord and could not be hosted "
-                "temporarily. Try fewer effects, a shorter video, or a smaller source."
+                "The result is too large to upload. Try a smaller file or fewer effects."
             ) from error
-    if hosted_url is not None:
         post = MediaPost(
-            (MediaItem(filename, len(result.data), hosted_url, result.displayable),),
+            (MediaItem(filename, len(result.data), hosted, result.displayable),),
             max_size,
             footer=info_text,
         )
         await ctx.send(
             **post.render(bot.embedcolor),
+            allowed_mentions=discord.AllowedMentions.none(),
             reference=ctx.message.to_reference(fail_if_not_exists=False),
         )
         return
@@ -90,6 +84,7 @@ async def send_effect_result(
         await ctx.send(
             content=info_text,
             file=discord.File(BytesIO(result.data), filename),
+            allowed_mentions=discord.AllowedMentions.none(),
             reference=ctx.message.to_reference(fail_if_not_exists=False),
         )
         return
@@ -111,6 +106,7 @@ async def send_effect_result(
     await ctx.send(
         file=discord.File(BytesIO(result.data), filename),
         view=view,
+        allowed_mentions=discord.AllowedMentions.none(),
         reference=ctx.message.to_reference(fail_if_not_exists=False),
     )
 
@@ -119,51 +115,37 @@ async def send_effect_results(
     bot: Fishie,
     ctx: Context,
     results: list[EffectResult],
-    *,
-    started: float,
 ) -> None:
     """Deliver several converted files with one consistent CV2 footer."""
 
     if not results:
         raise ValueError("No files were converted.")
     max_size = upload_limit(ctx)
-    fitted_results: list[EffectResult] = []
-    for result in results:
-        if len(result.data) > max_size:
-            try:
-                result = await compress_media_to_size(
-                    result.data,
-                    result.filename,
-                    max_size,
-                )
-            except ValueError:
-                pass
-        fitted_results.append(result)
-    results = fitted_results
+    results = [await _fit_result(result, max_size) for result in results]
 
-    hosted_urls: dict[int, str] = {}
+    hosted: dict[int, TemporaryMedia] = {}
     for index, result in enumerate(results):
         if len(result.data) <= max_size:
             continue
         filename = _safe_filename(result.filename)
         try:
-            hosted_urls[index] = await upload_temporary_media(
+            hosted[index] = await upload_temporary_media(
                 bot,
                 result.data,
                 filename,
+                requester_id=ctx.author.id,
                 content_type=mimetypes.guess_type(filename)[0],
             )
         except TemporaryMediaError as error:
             raise ValueError(
-                "At least one converted file is too large for Discord and "
-                "could not be hosted temporarily."
+                "A converted file is too large to upload."
             ) from error
 
     items = tuple(
         MediaItem(
             _safe_filename(result.filename),
             len(result.data),
-            hosted_urls.get(index),
+            hosted.get(index),
             result.displayable,
         )
         for index, result in enumerate(results)
@@ -176,12 +158,11 @@ async def send_effect_results(
     post = MediaPost(
         items,
         max_size,
-        footer=media_footer(
-            ctx.author.mention, sum(item.size for item in items), time.monotonic() - started
-        ),
+        footer=media_footer(ctx, sum(item.size for item in items)),
     )
     await ctx.send(
         files=files,
         **post.render(bot.embedcolor),
+        allowed_mentions=discord.AllowedMentions.none(),
         reference=ctx.message.to_reference(fail_if_not_exists=False),
     )

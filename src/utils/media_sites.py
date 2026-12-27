@@ -15,7 +15,7 @@ _ROUTES = {
     ),
     "instagram": (
         "instagram.com www.instagram.com kkinstagram.com www.kkinstagram.com",
-        r"/(?:p|tv|reels?)/[\w-]{5,}",
+        r"/(?:(?:p|tv|reels?)/[\w-]{5,}|share/(?:reels?/|p/)?[\w-]{5,64}/?(?:\?|$))",
     ),
     "twitter": (
         "twitter.com www.twitter.com mobile.twitter.com x.com www.x.com fxtwitter.com www.fxtwitter.com vxtwitter.com www.vxtwitter.com fixupx.com www.fixupx.com girlcockx.com www.girlcockx.com",

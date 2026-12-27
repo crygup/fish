@@ -13,12 +13,15 @@ from typing import Any
 
 from discord.ext import commands
 
-MANUAL_UPLOAD_RATE = 20
-MANUAL_UPLOAD_PERIOD = 60.0
+from core.command_limits import (
+    MANUAL_UPLOAD_PERIOD,
+    MANUAL_UPLOAD_RATE,
+    TieredCooldownMapping,
+)
 
 # Keep one mapping for all manual upload commands so a user cannot bypass the
 # limit by alternating between ``upload``, ``video upload``, and ``post upload``.
-manual_upload_cooldown = commands.CooldownMapping.from_cooldown(
+manual_upload_cooldown = TieredCooldownMapping.from_cooldown(
     MANUAL_UPLOAD_RATE,
     MANUAL_UPLOAD_PERIOD,
     commands.BucketType.member,
@@ -55,4 +58,5 @@ def reset_manual_upload_limits() -> None:
     """Clear in-memory safeguards for tests and controlled process reloads."""
 
     manual_upload_cooldown._cache.clear()
+    manual_upload_cooldown.supporters._cache.clear()
     _manual_upload_locks.clear()

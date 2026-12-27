@@ -12,10 +12,9 @@ import shutil
 import signal
 import sys
 import tempfile
-import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, closing
-from io import BufferedReader, BytesIO
+from io import BytesIO
 from typing import TYPE_CHECKING, Any, Optional, cast
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
@@ -56,6 +55,7 @@ from .media_sources import (
     UnsupportedShortLink,
     expand_short_link,
     media_suffix,
+    resolve_instagram_share,
     resolve_media,
 )
 from .network import (
@@ -78,11 +78,16 @@ from .regexes import (
     YT_CLIP_RE,
     YT_SHORT_RE,
 )
-from .temp_media import TemporaryMediaError, upload_temporary_media
+from .temp_media import (
+    TemporaryMedia,
+    TemporaryMediaError,
+    size_of_reader,
+    upload_temporary_media,
+)
 from .vars import base_header
 
 if TYPE_CHECKING:
-    from core import Context
+    from extensions.context import Context
 
 DOWNLOAD_TIMEOUT: float = 10 * 60.0  # ten minutes
 DOWNLOAD_TIMEOUT_MINUTES = int(DOWNLOAD_TIMEOUT // 60)
@@ -91,6 +96,16 @@ _DIRECT_MEDIA_HEADERS = {
     **base_header,
     "Accept": "image/avif,image/webp,image/apng,image/*,video/*;q=0.8,*/*;q=0.5",
 }
+_YTDLP_HEADER_ARGS = (
+    "--add-header",
+    "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 "
+    "Safari/537.36",
+    "--add-header",
+    "Accept:text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "--add-header",
+    "Accept-Language:en-US,en;q=0.9",
+)
 _MAX_PAGE_BYTES = 2 * 1024 * 1024
 _MAX_EXTRACTED_MEDIA = 20
 
@@ -112,6 +127,9 @@ _TIKTOK_EXTRACTOR_PROFILES: tuple[str, ...] = (
 # and the misleading "page needs to be reloaded" error.  Try the embedded
 # client first, then clients that can expose HLS or progressive fallbacks.
 _YOUTUBE_AUTHENTICATED_CLIENT = "youtube:player_client=web_embedded,web_safari,mweb"
+
+# Turn off once Fishie's Instagram account is restored.
+_INSTAGRAM_ANONYMOUS_ONLY = True
 
 _COOKIE_MAP: list[tuple[Any, str]] = [
     (YOUTUBE_RE, str(FILES_ROOT / "cookies" / "youtube-cookies.txt")),
@@ -197,7 +215,10 @@ def _download_key(url: str) -> str:
 
 def _get_cookies(url: str) -> Optional[str]:
     url = normalize_download_url(url)
-    if media_site(url) not in {"instagram", "youtube", "twitter"}:
+    site = media_site(url)
+    if site == "instagram" and _INSTAGRAM_ANONYMOUS_ONLY:
+        return None
+    if site not in {"instagram", "youtube", "twitter"}:
         return None
     for pattern, path in _COOKIE_MAP:
         if pattern.match(url) and os.path.isfile(path):
@@ -319,6 +340,7 @@ def _instagram_failure(stderr: str, *, signed_in: bool) -> str:
         marker in detail
         for marker in (
             "instagram media request redirected to login",
+            "instagram account suspended",
             "instagram account cookies are no longer valid",
             "login_required",
             "checkpoint_required",
@@ -341,10 +363,12 @@ def _instagram_failure(stderr: str, *, signed_in: bool) -> str:
 
 
 def _instagram_error_message(failures: set[str]) -> str:
-    if "session" in failures:
+    if "session" in failures or (
+        _INSTAGRAM_ANONYMOUS_ONLY and failures <= {"unknown", "unavailable"}
+    ):
         return (
-            "Instagram rejected Fishie's saved session. I couldn't retrieve "
-            "this post without logging in either."
+            "Fishie can't download Instagram videos right now. "
+            "Downloads should be back soon. Sorry for the inconvenience!"
         )
     if "rate-limit" in failures:
         return "Instagram is limiting requests right now. Please try again later."
@@ -505,20 +529,14 @@ def _extract_threads_json_media_urls(text: str, base_url: str) -> list[str]:
     def first_candidate(item: object) -> str | None:
         if not isinstance(item, dict):
             return None
-        versions = item.get("video_versions")
-        if isinstance(versions, list):
-            for version in versions:
-                if not isinstance(version, dict):
-                    continue
-                candidate = _normalise_extracted_url(version.get("url"), base_url)
-                if candidate and _is_threads_media_url(candidate):
-                    return candidate
         image_data = item.get("image_versions2")
-        candidates = (
+        images = (
             image_data.get("candidates") if isinstance(image_data, dict) else None
         )
-        if isinstance(candidates, list):
-            for version in candidates:
+        for versions in (item.get("video_versions"), images):
+            if not isinstance(versions, list):
+                continue
+            for version in versions:
                 if not isinstance(version, dict):
                     continue
                 candidate = _normalise_extracted_url(version.get("url"), base_url)
@@ -784,38 +802,25 @@ class Downloader:
         self, proc: Any, timeout: float | None = None
     ) -> tuple[bytes, bytes]:
         """Collect subprocess output while ensuring child processes cannot linger."""
-        if timeout is None:
-            try:
-                timeout = self._remaining_timeout()
-            except DownloadError:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                await proc.communicate()
-                raise
         communicate_task = asyncio.create_task(proc.communicate())
         try:
+            if timeout is None:
+                timeout = self._remaining_timeout()
             return await asyncio.wait_for(
                 asyncio.shield(communicate_task), timeout=timeout
             )
-        except asyncio.TimeoutError as exc:
+        except (DownloadError, asyncio.TimeoutError, asyncio.CancelledError) as exc:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             await communicate_task
-            raise DownloadError(
-                f"This download took longer than {DOWNLOAD_TIMEOUT_MINUTES} minutes "
-                "and was stopped. "
-                "Try a shorter video."
-            ) from exc
-        except asyncio.CancelledError:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await communicate_task
+            if isinstance(exc, asyncio.TimeoutError):
+                raise DownloadError(
+                    f"This download took longer than {DOWNLOAD_TIMEOUT_MINUTES} minutes "
+                    "and was stopped. "
+                    "Try a shorter video."
+                ) from exc
             raise
 
     def _output_glob(self) -> str:
@@ -849,12 +854,10 @@ class Downloader:
             raise DownloadError("Download completed but no output file was found.")
         return self._sort_output_paths(matches)
 
-    def _find_output(self) -> str:
-        """Return the first output for callers that only need one item."""
-        return self._find_outputs()[0]
-
-    def _cleanup_output(self) -> None:
-        for path in glob.glob(self._output_glob()):
+    def _cleanup_output(self, pattern: str | None = None) -> None:
+        if pattern is None:
+            pattern = self._output_glob()
+        for path in glob.glob(pattern):
             try:
                 os.remove(path)
             except OSError:
@@ -964,14 +967,7 @@ class Downloader:
             ]
 
         if not is_youtube:
-            args += [
-                "--add-header",
-                "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                "--add-header",
-                "Accept:text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "--add-header",
-                "Accept-Language:en-US,en;q=0.9",
-            ]
+            args.extend(_YTDLP_HEADER_ARGS)
 
         if is_klipy:
             # Klipy's page extractor can be challenged by Cloudflare. yt-dlp
@@ -1156,12 +1152,12 @@ class Downloader:
             "-m",
             "utils.ytdlp_safe",
             "--yes-playlist",
+            "--playlist-end",
+            str(_MAX_EXTRACTED_MEDIA),
             "--force-ipv4",
             "--ignore-no-formats-error",
             "--skip-download",
             "--write-thumbnail",
-            "--convert-thumbnails",
-            "jpg",
             "-o",
             os.path.join(
                 self._job_dir or "",
@@ -1174,26 +1170,13 @@ class Downloader:
             cookie_arg_index = len(args)
             args += ["--cookies", self._prepare_cookie_file(cookies)]
 
-        args += [
-            "--add-header",
-            "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 "
-            "Safari/537.36",
-            "--add-header",
-            "Accept:text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "--add-header",
-            "Accept-Language:en-US,en;q=0.9",
-            video,
-        ]
+        args.extend(_YTDLP_HEADER_ARGS)
+        args.append(video)
 
         attempts = 2 if cookie_arg_index is not None else 1
         for attempt in range(attempts):
             if attempt:
-                for path in glob.glob(thumbnail_glob):
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
+                self._cleanup_output(thumbnail_glob)
                 if cookie_arg_index is not None:
                     del args[cookie_arg_index : cookie_arg_index + 2]
                     cookie_arg_index = None
@@ -1212,20 +1195,28 @@ class Downloader:
             try:
                 _, stderr_raw = await self._communicate_with_timeout(proc)
             except DownloadError:
-                for path in glob.glob(thumbnail_glob):
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
+                self._cleanup_output(thumbnail_glob)
                 raise
 
             if proc.returncode == 0:
-                paths = [
-                    path
-                    for path in glob.glob(thumbnail_glob)
-                    if os.path.isfile(path)
-                    and os.path.splitext(path)[1].casefold() in _IMAGE_SUFFIXES
-                ]
+                # Instagram can serve JPEG bytes under a .png URL. FFmpeg's
+                # thumbnail conversion trusts the extension and fails. Keep
+                # the original image and name it from its file signature.
+                paths = []
+                for path in glob.glob(thumbnail_glob):
+                    stem, ext = os.path.splitext(path)
+                    if (
+                        ext.casefold() not in _IMAGE_SUFFIXES
+                        or not os.path.isfile(path)
+                    ):
+                        continue
+                    with open(path, "rb") as image:
+                        suffix = media_suffix(image.read(128), "", ext)
+                    if suffix not in _IMAGE_SUFFIXES:
+                        continue
+                    if suffix != ext:
+                        os.replace(path, stem + suffix)
+                    paths.append(stem + suffix)
                 if paths:
                     return self._sort_output_paths(paths)
 
@@ -1237,11 +1228,7 @@ class Downloader:
             if reason == "rate-limit":
                 break
 
-        for path in glob.glob(thumbnail_glob):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        self._cleanup_output(thumbnail_glob)
         return None
 
     async def _fetch_page_html(
@@ -1297,9 +1284,7 @@ class Downloader:
                         return data.decode("utf-8", errors="replace")
         except DownloadError:
             raise
-        except commands.CommandError as exc:
-            raise DownloadError("The source page could not be fetched.") from exc
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        except (commands.CommandError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise DownloadError("The source page could not be fetched.") from exc
 
         raise DownloadError("The source page redirected too many times.")
@@ -1643,26 +1628,14 @@ class Downloader:
                                     raise DownloadError(f"This file exceeds the {limit / 1024**2:g} MB limit.")
                                 output.write(chunk)
                         return output_path
-        except DownloadError:
+        except (commands.CommandError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
             if output_path:
                 try:
                     os.remove(output_path)
                 except OSError:
                     pass
-            raise
-        except commands.CommandError as exc:
-            if output_path:
-                try:
-                    os.remove(output_path)
-                except OSError:
-                    pass
-            raise DownloadError("The requested media could not be downloaded.") from exc
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            if output_path:
-                try:
-                    os.remove(output_path)
-                except OSError:
-                    pass
+            if isinstance(exc, DownloadError):
+                raise
             raise DownloadError("The requested media could not be downloaded.") from exc
 
         raise DownloadError("The media server redirected too many times.")
@@ -1699,28 +1672,22 @@ class Downloader:
             start_new_session=True,
         )
         try:
-            _, stderr_raw = await self._communicate_with_timeout(proc)
+            await self._communicate_with_timeout(proc)
         except DownloadError:
             self._cleanup_output()
+            raise
+        finally:
             try:
                 os.remove(input_path)
             except OSError:
                 pass
-            raise
 
         if proc.returncode != 0:
-            try:
-                os.remove(input_path)
-            except OSError:
-                pass
-            stderr = stderr_raw.decode(errors="replace").strip() if stderr_raw else ""
-            tail = stderr.rsplit("\n", 1)[-1] if stderr else "unknown error"
-            raise DownloadError(f"GIF conversion failed: {tail}")
+            self.ctx.bot.logger.warning(
+                "GIF conversion failed (FFmpeg exit %s)", proc.returncode
+            )
+            raise DownloadError("Couldn't convert this to a GIF. Try MP4.")
 
-        try:
-            os.remove(input_path)
-        except OSError:
-            pass
         return output_path
 
     async def _probe_media(self, path: str) -> tuple[list[dict[str, Any]], float]:
@@ -2090,7 +2057,14 @@ class Downloader:
     async def _resolve_source(self) -> None:
         if media_site(self.url) == "short":
             self.url = normalize_download_url(await expand_short_link(self.ctx.session, self.url))
-        if media_site(self.url) in {"tenor", "klipy"} and not is_direct_media(self.url):
+        site = media_site(self.url)
+        if (
+            site == "instagram"
+            and urlsplit(self.url).path.lower().startswith("/share/")
+            and not is_direct_media(self.url)
+        ):
+            self.url = await resolve_instagram_share(self.ctx.session, self.url)
+        elif site in {"tenor", "klipy"} and not is_direct_media(self.url):
             from .converters import resolve_gif_page
             try:
                 self.url = await resolve_gif_page(self.ctx, self.url)
@@ -2161,20 +2135,17 @@ class Downloader:
     async def send_tenor_gif(self, source_url: str) -> None:
         """Use normal download presentation for Tenor's direct GIF response."""
         with self.ctx.bot.operations.track("downloads"):
-            started = time.monotonic()
             image = cast(BytesIO, await to_image(self.ctx.session, self.url))
             # Tenor attachments have always been private for interaction requests.
             if self.ctx.interaction is not None and image.getbuffer().nbytes <= self.max_filesize:
                 self.hidden = True
             with image, closing(discord.File(image, filename="tenor.gif")) as file:
                 async with self.ctx.bot.media_semaphore:
-                    sent = await self._send_files([file], time.monotonic() - started)
+                    sent = await self._send_files([file])
             if sent:
                 await record_download(self.ctx, source_url, auto_download=self.auto_download)
 
     async def _download_and_send(self) -> bool:
-        started = time.monotonic()
-
         try:
             files = await self._download_all()
         except DownloadError as e:
@@ -2186,19 +2157,29 @@ class Downloader:
 
         try:
             async with self.ctx.bot.media_semaphore:
-                return await self._send_files(files, time.monotonic() - started)
+                return await self._send_files(files)
         finally:
             for file in files:
                 file.close()
 
-    async def _send_files(self, files: list[discord.File], elapsed: float) -> bool:
+    async def _send_files(self, files: list[discord.File]) -> bool:
+        async def upload(file: discord.File) -> TemporaryMedia:
+            return await upload_temporary_media(
+                self.ctx.bot,
+                file.fp,
+                file.filename,
+                requester_id=self.ctx.author.id,
+                content_type=mimetypes.guess_type(file.filename)[0],
+                ignore_size_limit=self.ignore_checks,
+            )
+
         # Discord accepts at most ten attachments per message. Keep every
         # carousel item by sending it in ordered batches when necessary.
         batches = [files[index : index + 10] for index in range(0, len(files), 10)]
         reference = self.ctx.message.to_reference(fail_if_not_exists=False)
         for batch_index, batch in enumerate(batches):
             send = self.ctx.send_new if batch_index else self.ctx.send
-            hosted: dict[int, str] = {}
+            hosted: dict[int, TemporaryMedia] = {}
             local_files: list[discord.File] = []
             try:
                 for index, file in enumerate(batch):
@@ -2213,13 +2194,7 @@ class Downloader:
                     if self._file_size(file) <= self.max_filesize:
                         local_files.append(file)
                         continue
-                    hosted[index] = await upload_temporary_media(
-                        self.ctx.bot,
-                        file.fp,  # type: ignore[arg-type]
-                        file.filename,
-                        content_type=mimetypes.guess_type(file.filename)[0],
-                        ignore_size_limit=self.ignore_checks,
-                    )
+                    hosted[index] = await upload(file)
 
                 items = tuple(
                     MediaItem(
@@ -2227,10 +2202,8 @@ class Downloader:
                     )
                     for i, f in enumerate(batch)
                 )
-                info_text = media_footer(
-                    self.ctx.author.mention, sum(item.size for item in items), elapsed
-                )
-                options: dict[str, Any] = {}
+                info_text = media_footer(self.ctx, sum(item.size for item in items))
+                options: dict[str, Any] = {"content": info_text}
                 if hosted or any(item.gallery for item in items):
                     post = MediaPost(
                         items, self.max_filesize, footer=info_text, plain=self.format == "mkv"
@@ -2238,19 +2211,16 @@ class Downloader:
                     options = post.render(self.ctx.bot.embedcolor)
                 if self.format == "mkv":
                     options["suppress_embeds"] = True
-                elif not options:
-                    options["content"] = info_text
-                    options["allowed_mentions"] = discord.AllowedMentions.none()
                 await send(
                     files=local_files,
+                    allowed_mentions=discord.AllowedMentions.none(),
                     reference=reference if batch_index == 0 else None,
                     ephemeral=self.hidden,
                     **options,
                 )
             except TemporaryMediaError as error:
                 await send(
-                    "A file exceeded Discord's upload limit and could not be "
-                    "hosted temporarily. Try a shorter or smaller media file.",
+                    "That file is too large to upload. Try a smaller file.",
                     ephemeral=self.hidden,
                 )
                 self.ctx.bot.logger.warning("temporary media upload failed: %s", error)
@@ -2276,21 +2246,14 @@ class Downloader:
                         files[batch_index * 10 + index] = hosted_file
                         file = hosted_file
                     try:
-                        hosted[index] = await upload_temporary_media(
-                            self.ctx.bot,
-                            file.fp,  # type: ignore[arg-type]
-                            file.filename,
-                            content_type=mimetypes.guess_type(file.filename)[0],
-                            ignore_size_limit=self.ignore_checks,
-                        )
+                        hosted[index] = await upload(file)
                     except TemporaryMediaError as error:
                         self.ctx.bot.logger.warning(
                             "temporary media retry failed: %s", error
                         )
                 if not hosted:
                     await send(
-                        "Discord rejected the media and temporary hosting was "
-                        "unavailable. Try a shorter or smaller file.",
+                        "I couldn't upload that file. Try a smaller one.",
                         ephemeral=self.hidden,
                     )
                     return False
@@ -2302,14 +2265,12 @@ class Downloader:
                 post = MediaPost(
                     items,
                     self.max_filesize,
-                    footer=media_footer(
-                        self.ctx.author.mention, sum(item.size for item in items), elapsed
-                    ),
+                    footer=media_footer(self.ctx, sum(item.size for item in items)),
                     plain=self.format == "mkv",
-                    notice="Discord rejected the upload. These links expire in 30 minutes.",
                 )
                 await send(
                     **post.render(self.ctx.bot.embedcolor),
+                    allowed_mentions=discord.AllowedMentions.none(),
                     suppress_embeds=self.format == "mkv",
                     reference=reference if batch_index == 0 else None,
                     ephemeral=self.hidden,
@@ -2424,23 +2385,9 @@ class Downloader:
 
     @staticmethod
     def _file_size(file: discord.File) -> int:
-        fp: Any = file.fp
-        try:
-            return int(os.fstat(fp.fileno()).st_size)
-        except (AttributeError, OSError, ValueError):
-            current = fp.tell()
-            fp.seek(0, os.SEEK_END)
-            size = fp.tell()
-            fp.seek(current)
-            return int(size)
+        return size_of_reader(file.fp)
 
     @to_thread
     def _file_to_bytes(self, file: discord.File) -> bytes:
-        fp: BufferedReader | BytesIO = file.fp  # type: ignore
-
-        if isinstance(fp, (os.PathLike, str)):
-            with open(str(fp), "rb") as f:
-                return f.read()
-        else:
-            fp.seek(0)
-            return fp.read()
+        file.fp.seek(0)
+        return file.fp.read()

@@ -233,7 +233,7 @@ _FIELDS = {
 }
 
 _LABELS = {
-    "media": "User, emoji or URL",
+    "media": fx.MEDIA_INPUT_DESCRIPTION,
     "start": "Start in seconds",
     "stop": "End in seconds",
     "duration": "Length in seconds",
@@ -323,6 +323,7 @@ _LABELS = {
 }
 
 _DETAILS = {
+    ("speed", "speed"): "Use 2 for double speed or -2 for half speed",
     ("shake", "amount"): "Shake strength (default 10)",
     ("shake", "speed"): "Speed multiplier (default 1)",
     ("resize", "scale"): "Multiply both dimensions",
@@ -343,19 +344,6 @@ _DETAILS = {
     ("ocrtranslate", "from"): "Source (default auto)",
     ("typewriter", "size"): "Canvas size, e.g. 480x270",
 }
-
-
-def _target(command: str) -> tuple[str, dict[str, Any]]:
-    key = tuple(command.split())
-    if len(key) == 3 and key in fx.PIPELINE_TRIPLE_EFFECTS:
-        return fx.PIPELINE_TRIPLE_EFFECTS[key]
-    if len(key) == 2 and key in fx.PIPELINE_QUALIFIED_EFFECTS:
-        return fx.PIPELINE_QUALIFIED_EFFECTS[key]
-    if command == "text-effect":
-        return "text", {}
-    if command == "audio volume":
-        return "volume", {}
-    return fx.PIPELINE_EFFECT_ALIASES.get(command, command), {}
 
 
 def _fields(effect: str, preset: dict[str, Any]) -> dict[str, Any]:
@@ -563,11 +551,11 @@ def _make_command(
     selector = action if names else None
     variants = {_variant(n): n for n in names}
     first = next(iter(variants.values()), action)
-    effect, preset = _target(first)
+    effect, preset = fx.pipeline_target(first)
     fields = _fields(effect, preset)
     if selector:
         for name in variants.values():
-            if fields != _fields(*_target(name)):
+            if fields != _fields(*fx.pipeline_target(name)):
                 raise ValueError(f"{path}: {name} has incompatible arguments")
         fields = {selector: str, **fields}
 
@@ -711,7 +699,7 @@ def slash_paths(roots: list[Any]) -> dict[str, dict[str, str]]:
 async def _dispatch(
     cog: fx.Images, ctx: Any, name: str, values: dict[str, Any]
 ) -> None:
-    effect, fixed = _target(name)
+    effect, fixed = fx.pipeline_target(name)
     source = values.pop("media", "").strip()
     attachment = values.pop("attachment", None)
     if source and attachment:

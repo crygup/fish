@@ -19,9 +19,8 @@ from collections.abc import Callable
 from typing import Any
 
 from .ffmpeg import restricted_inputs
-from .network import is_public_address, validate_public_url_sync
+from .network import REDIRECT_STATUSES, is_public_address, validate_public_url_sync
 
-_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_REDIRECTS = 5
 
 
@@ -143,7 +142,7 @@ def _guard_session_request(original: Callable[..., Any]) -> Callable[..., Any]:
             allow_provider = _is_pot_provider_url(current)
             _guard_url(current, allow_provider=allow_provider)
             response = original(self, method, current, *args, **kwargs)
-            if getattr(response, "status_code", 0) not in _REDIRECT_STATUSES:
+            if getattr(response, "status_code", 0) not in REDIRECT_STATUSES:
                 return response
             location = getattr(response, "headers", {}).get("Location")
             if not location:
@@ -191,10 +190,10 @@ def _install_guards() -> None:
     socket.getaddrinfo = _guard_getaddrinfo(socket.getaddrinfo)  # type: ignore[assignment]
 
     try:
+        import yt_dlp.postprocessor.ffmpeg as ffmpeg
         from yt_dlp import YoutubeDL
         from yt_dlp.downloader.external import FFmpegFD
         from yt_dlp.networking.exceptions import HTTPError, RequestError
-        import yt_dlp.postprocessor.ffmpeg as ffmpeg
         from yt_dlp.utils import DownloadError
 
         # Native downloads go through guarded_urlopen. External FFmpeg
@@ -241,15 +240,18 @@ def _install_guards() -> None:
                         self.report_warning(f"Instagram minimum age: {age}")
                 raise
 
-            # Instagram sometimes returns a 200 HTML login page instead of
+            # Instagram can redirect to a 200 HTML account page instead of
             # media JSON. yt-dlp otherwise only reports a JSON parsing error.
             target = urllib.parse.urlsplit(getattr(response, "url", ""))
             if target.hostname in {
                 "www.instagram.com",
                 "instagram.com",
                 "i.instagram.com",
-            } and (target.path == "/" or target.path.startswith("/accounts/login")):
-                self.report_warning("Instagram media request redirected to login")
+            }:
+                if target.path.rstrip("/") == "/accounts/suspended":
+                    self.report_warning("Instagram account suspended")
+                elif target.path == "/" or target.path.startswith("/accounts/login"):
+                    self.report_warning("Instagram media request redirected to login")
             return response
 
         YoutubeDL.urlopen = guarded_urlopen  # type: ignore[method-assign]

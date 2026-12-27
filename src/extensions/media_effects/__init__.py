@@ -12,7 +12,10 @@ if TYPE_CHECKING:
 
 
 class MediaEffects(Images, name="Media Effects"):
-    """Image, GIF, video, and audio manipulation commands"""
+    """Edit images, GIFs, videos and audio.
+
+    For `media`, attach a file, reply to one or use a member, emoji or link.
+    """
 
     emoji = discord.PartialEmoji(name="\U0001f5bc\ufe0f")
     aliases = ["media", "effects"]

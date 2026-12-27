@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 from typing import Any
 
@@ -34,7 +35,10 @@ def run_media_command(
         raise ValueError(timeout_message) from error
     except subprocess.CalledProcessError as error:
         # stderr can include paths, signed URLs and attacker-controlled metadata.
-        raise ValueError(f"{failure_prefix} (media tool exit {error.returncode}).") from None
+        logging.getLogger(__name__).warning(
+            "%s (exit %s)", failure_prefix, error.returncode
+        )
+        raise ValueError(f"{failure_prefix}.") from None
 
 
 def probe_media_json(

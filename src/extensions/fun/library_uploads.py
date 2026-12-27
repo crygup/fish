@@ -1,10 +1,12 @@
-"""Shared filtering and pagination for the Fishie media libraries."""
+"""Shared upload handling, filtering and pagination for the Fishie media libraries."""
 
 from __future__ import annotations
 
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import unquote
 
 import discord
 from discord.ext import commands
@@ -13,6 +15,7 @@ from utils.functions import get_or_fetch_user
 from utils.paginator import LayoutPager
 
 if TYPE_CHECKING:
+    from core import Fishie
     from extensions.context import Context
 
 
@@ -27,6 +30,81 @@ MEDIA_FILTER_ALIASES = {
     "video": "video",
     "videos": "video",
 }
+
+
+def safe_text(value: object, *, limit: int = 1_000) -> str:
+    return discord.utils.escape_mentions(
+        discord.utils.escape_markdown(str(value or ""))
+    )[:limit]
+
+
+def sanitize_filename(value: object, *, fallback: str) -> str:
+    name = Path(unquote(str(value or ""))).name
+    name = "".join(c for c in name if c.isalnum() or c in {".", "-", "_", " "})
+    return (name.strip(" .") or fallback)[:255]
+
+
+def random_filename(source: object, extensions: set[str], fallback: str) -> str:
+    suffix = Path(str(source or "")).suffix.casefold()
+    token = secrets.token_urlsafe(8).strip("-_") or secrets.token_hex(8)
+    return token + (suffix if suffix in extensions else fallback)
+
+
+async def dm_approved_upload(
+    bot: Fishie,
+    kind: Literal["post", "video"],
+    user_id: int,
+    library_id: int,
+    source_url: str,
+) -> None:
+    try:
+        user = bot.get_user(user_id) or await bot.fetch_user(user_id)
+        view = discord.ui.LayoutView(timeout=300)
+        view.add_item(
+            discord.ui.Container(
+                discord.ui.TextDisplay(f"## Your {kind} was approved"),
+                discord.ui.Separator(),
+                discord.ui.MediaGallery(discord.MediaGalleryItem(source_url)),
+                discord.ui.Separator(),
+                discord.ui.TextDisplay(f"Library ID `{library_id}`"),
+                accent_color=bot.embedcolor,
+            )
+        )
+        await user.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        bot.logger.info(
+            "Could not DM approved %s %s to uploader %s", kind, library_id, user_id
+        )
+
+
+async def send_upload_stats(
+    ctx: Context, rows: list[Any], kind: Literal["post", "video"]
+) -> None:
+    lines: list[str] = []
+    for row in rows:
+        user_id = int(row["uploader_id"])
+        try:
+            user = await get_or_fetch_user(ctx.bot, user_id)
+            username = user.name
+        except discord.HTTPException:
+            username = f"User {user_id}"
+        lines.append(
+            f"**{safe_text(username, limit=100)}** (`{user_id}`) · "
+            f"{int(row['total']):,} {kind}(s)"
+        )
+    empty = (
+        "No approved posts yet." if kind == "post" else "No approved video uploads yet."
+    )
+    view = discord.ui.LayoutView(timeout=300)
+    view.add_item(
+        discord.ui.Container(
+            discord.ui.TextDisplay(f"## Fishie {kind} upload stats"),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay("\n".join(lines) or empty),
+            accent_color=ctx.bot.embedcolor,
+        )
+    )
+    await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
 
 
 @dataclass(frozen=True)
@@ -108,7 +186,10 @@ def video_media_condition(media: str | None, *, alias: str = "v") -> str:
 
 
 class LibraryUploadsPageSource:
-    """Components V2 page source for the combined media library."""
+    """Components V2 page source for combined and single-kind media libraries."""
+
+    kind: str | None = None
+    empty_message = "No approved uploads matching those filters were found."
 
     def __init__(
         self,
@@ -136,18 +217,16 @@ class LibraryUploadsPageSource:
                 if row.get("review_message_id") is not None
                 else None
             )
-            if row["media_kind"] == "video":
-                row["current_url"] = await self.cog._current_video_url(
-                    upload_id=int(row["id"]),
-                    source_url=str(row["source_url"]),
-                    review_message_id=review_message_id,
-                )
-            else:
-                row["current_url"] = await self.cog._current_post_url(
-                    upload_id=int(row["id"]),
-                    source_url=str(row["source_url"]),
-                    review_message_id=review_message_id,
-                )
+            resolve = (
+                self.cog._current_video_url
+                if (self.kind or row["media_kind"]) == "video"
+                else self.cog._current_post_url
+            )
+            row["current_url"] = await resolve(
+                upload_id=int(row["id"]),
+                source_url=str(row["source_url"]),
+                review_message_id=review_message_id,
+            )
         if row.get("uploader_name") is None:
             try:
                 user = await get_or_fetch_user(self.ctx.bot, int(row["uploader_id"]))
@@ -161,48 +240,43 @@ class LibraryUploadsPageSource:
             return [
                 discord.ui.TextDisplay(f"## {self.title}"),
                 discord.ui.Separator(),
-                discord.ui.TextDisplay(
-                    "No approved uploads matching those filters were found."
-                ),
+                discord.ui.TextDisplay(self.empty_message),
             ]
         row = self.rows[page_number]
         library_id = int(row.get("library_id") or row["id"])
         uploader_id = int(row["uploader_id"])
-        uploader_name = discord.utils.escape_markdown(
-            str(row.get("uploader_name") or f"User {uploader_id}")
-        )[:100]
-        source_url = str(row.get("current_url") or row["source_url"])
-        filename = str(row.get("filename") or "").casefold()
-        media_label = (
-            "Video"
-            if row["media_kind"] == "video"
-            else ("GIF" if Path(filename).suffix == ".gif" else "Image")
+        uploader_name = safe_text(
+            row.get("uploader_name") or f"User {uploader_id}", limit=100
         )
+        source_url = str(row.get("current_url") or row["source_url"])
+        type_line = ""
+        if self.kind is None:
+            filename = str(row.get("filename") or "").casefold()
+            media_label = (
+                "Video"
+                if row["media_kind"] == "video"
+                else ("GIF" if Path(filename).suffix == ".gif" else "Image")
+            )
+            type_line = f"Type: {media_label}\n"
         metadata = discord.ui.TextDisplay(
             f"-# Library ID `{library_id}` · Uploaded by {uploader_name} (`{uploader_id}`)\n"
-            f"Type: {media_label}\n"
+            f"{type_line}"
             f"Page {page_number + 1}/{len(self.rows)}"
         )
-        items: list[discord.ui.Item[Any]] = [discord.ui.TextDisplay(f"## {self.title}")]
-        if source_url:
-            items.extend(
-                (
-                    discord.ui.Separator(),
-                    discord.ui.MediaGallery(discord.MediaGalleryItem(source_url)),
-                    discord.ui.Separator(),
-                    metadata,
-                )
+        body = (
+            discord.ui.MediaGallery(discord.MediaGalleryItem(source_url))
+            if source_url
+            else discord.ui.TextDisplay(
+                f"The {self.kind or 'upload'} URL is currently unavailable."
             )
-        else:
-            items.extend(
-                (
-                    discord.ui.Separator(),
-                    discord.ui.TextDisplay("The upload URL is currently unavailable."),
-                    discord.ui.Separator(),
-                    metadata,
-                )
-            )
-        return items
+        )
+        return [
+            discord.ui.TextDisplay(f"## {self.title}"),
+            discord.ui.Separator(),
+            body,
+            discord.ui.Separator(),
+            metadata,
+        ]
 
 
 async def start_library_pager(

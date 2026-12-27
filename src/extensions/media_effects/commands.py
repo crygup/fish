@@ -5,7 +5,6 @@ import math
 import random as random_module
 import re
 import shlex
-import time
 from collections.abc import Awaitable, Mapping
 from functools import lru_cache, wraps
 from io import BytesIO
@@ -16,13 +15,12 @@ import discord
 import emoji as emoji_lib
 import numpy as np
 import pycountry
-from discord import MediaGalleryItem, app_commands, ui
+from discord import app_commands, ui
 from discord.ext import commands
 from PIL import (
     Image,
     ImageChops,
     ImageDraw,
-    ImageFont,
     ImageOps,
     UnidentifiedImageError,
 )
@@ -34,12 +32,18 @@ from utils import (
     SimplePages,
     fetch_public_bytes,
 )
+from utils.color_conversion import convert_color
 from utils.converters import TwemojiConverter
 from utils.downloads import Downloader, is_downloadable_media_page
 from utils.errors import DownloadError
-from utils.hosted_media import compression_limit, upload_limit
-from utils.media_sites import media_site
-from utils.network import refresh_discord_attachment_url
+from utils.hosted_media import compression_limit, media_footer, upload_limit
+from utils.media_edits import compression_reply_size
+from utils.media_sites import DISCORD_MEDIA_HOSTS, VIDEO_SUFFIXES, media_site
+from utils.network import (
+    MAX_MEDIA_BYTES,
+    ResponseTooLarge,
+    refresh_discord_attachment_url,
+)
 from utils.recognition import still_frame
 from utils.rich_text import (
     draw_inline_tokens,
@@ -49,9 +53,12 @@ from utils.rich_text import (
     text_font,
     wrap_inline_text,
 )
+from utils.time_conversion import convert_time, parse_time_conversion
 from utils.translate import translate
 from utils.unit_conversion import (
     ConversionError,
+    ConversionRequest,
+    conversion_candidate,
     convert_request,
     parse_conversion_expression,
 )
@@ -62,6 +69,8 @@ from .audio_effects import (
     audio_effect_catalog,
     audio_effect_data,
     find_audio_effect,
+    parse_sound_count,
+    sound_sequence,
 )
 from .delivery import send_effect_result, send_effect_results
 from .image_assets import ImageAsset, image_asset_catalog
@@ -69,11 +78,14 @@ from .palette import PaletteView
 from .processing import (
     CHAINABLE_STILLS,
     MAX_MEDIA_DURATION,
+    MEDIA_OUTPUT_FORMATS,
     PRIDE_FLAGS,
+    SPEED_VARIATIONS,
+    STILL_SOUND_SECONDS,
     EffectResult,
+    MediaOutputFormat,
     MediaProbe,
-    NotPillowMedia,
-    compress_media_to_size,
+    SoundEffectBatchItem,
     convert_media,
     encode_still,
     fish_native,
@@ -88,6 +100,9 @@ from .processing import (
     render_text_effect,
     render_video_effect,
 )
+from .processing import (
+    _atempo_chain as _atempo_filter,
+)
 from .runtime import cancellable_to_thread as to_thread
 from .subprocesses import probe_media_json, run_media_command
 from .video_assets import VideoAsset, video_asset_catalog
@@ -98,11 +113,9 @@ if TYPE_CHECKING:
 
 Image.MAX_IMAGE_PIXELS = 25_000_000
 
-MEDIA_INPUT_DESCRIPTION = "User/Emoji/Media URL"
+MEDIA_INPUT_DESCRIPTION = "A user, emoji or media link"
 MEDIA_EFFECT_TIMEOUT = 60
-MEDIA_OUTPUT_FORMATS = frozenset(
-    {"mp4", "mov", "webm", "gif", "mp3", "wav", "ogg", "opus"}
-)
+DISCORD_VIDEO_MAX_BYTES = 100 * 1024**2
 RANDOM_EFFECTS = (
     "blur",
     "brightness",
@@ -170,7 +183,6 @@ RANDOM_AUDIO_EFFECTS = (
 )
 RANDOM_VIDEO_EFFECTS = ("adhd", "reverse", "speed")
 RANDOM_OVERLAY_EFFECTS = ("overlayflag", "overlay")
-RANDOM_OVERLAY_SOURCE_KINDS = ("emoji", "user", "image", "video", "media", "flag")
 OVERLAY_SOURCE_KIND_ALIASES = {
     "emoji": "emoji",
     "emojis": "emoji",
@@ -428,70 +440,19 @@ class _RunProgress:
             return
         except TimeoutError:
             pass
-        if self.owner is not None and self.owner.done():
-            return
-
-        interaction = getattr(self.ctx, "interaction", None)
-        if interaction is not None:
-            try:
-                if not interaction.response.is_done():
-                    await interaction.response.defer()
-                message = await interaction.edit_original_response(
-                    content=self._content()
-                )
-                self.ctx._previous_message = message
-            except Exception:
-                return
-
-            last_content = self._content()
-            while not self.done.is_set() and not (
-                self.owner is not None and self.owner.done()
-            ):
-                self.changed.clear()
+        last_content = None
+        while not self.done.is_set() and not (self.owner and self.owner.done()):
+            self.changed.clear()
+            content = self._content()
+            if content != last_content:
                 try:
-                    await asyncio.wait_for(self.changed.wait(), timeout=10)
-                except TimeoutError:
-                    pass
-                if self.done.is_set():
-                    break
-                content = self._content()
-                if content == last_content:
-                    continue
-                try:
-                    message = await interaction.edit_original_response(content=content)
-                    self.ctx._previous_message = message
-                except Exception:
-                    break
+                    await self.ctx.send(content)
+                except discord.DiscordException:
+                    return
                 last_content = content
-            return
-
-        try:
-            message = await self.ctx.send_new(self._content())
-        except Exception:
-            return
-        last_content = self._content()
-        try:
-            while not self.done.is_set() and not (
-                self.owner is not None and self.owner.done()
-            ):
-                self.changed.clear()
-                try:
-                    await asyncio.wait_for(self.changed.wait(), timeout=10)
-                except TimeoutError:
-                    pass
-                if self.done.is_set():
-                    break
-                content = self._content()
-                if content != last_content:
-                    try:
-                        await message.edit(content=content)
-                    except Exception:
-                        break
-                    last_content = content
-        finally:
             try:
-                await message.delete()
-            except Exception:
+                await asyncio.wait_for(self.changed.wait(), timeout=10)
+            except TimeoutError:
                 pass
 
 
@@ -558,6 +519,33 @@ def _image_animation_state(data: bytes) -> tuple[bool, bool]:
             return True, frame_count > 1
     except (UnidentifiedImageError, OSError):
         return False, False
+
+
+async def _pipeline_media_state(
+    data: bytes,
+) -> tuple[MediaProbe | None, bool, bool, bool]:
+    try:
+        probe = await probe_media(data) if data else None
+    except ValueError:
+        probe = None
+    is_image, animated = _image_animation_state(data)
+    is_video = bool(probe and getattr(probe, "has_video", False) and not is_image)
+    return probe, is_image, animated, is_video
+
+
+def _effect_note(note: str, label: str | None, adjustments: list[str]) -> str:
+    overlay = _random_overlay_note(label) if label is not None else ""
+    return " | ".join(part for part in (note, overlay, "; ".join(adjustments)) if part)
+
+
+def _sound_window(data: bytes, probe: MediaProbe | None) -> float:
+    if probe and probe.duration:
+        return probe.duration
+    if _image_animation_state(data) == (True, False):
+        # A still has no clock. Space the accents out; the mixer holds the
+        # image until the last sound ends, without an intermediate video.
+        return STILL_SOUND_SECONDS
+    raise ValueError("Use a still image or a clip with a known duration.")
 
 
 def _resolve_pipeline_random_effects(
@@ -726,10 +714,6 @@ def _resolve_pipeline_random_effects(
                     chosen_options[name] = rng.choice(choices_for_option)
                 for name in PIPELINE_EFFECTS[chosen][2]:
                     chosen_options[name] = bool(rng.getrandbits(1))
-                if chosen in {"audiooverlay", "soundeffect"}:
-                    chosen_options["source_stop"] = 0.0
-                if chosen == "overlay":
-                    chosen_options["overlay"] = "random"
             if chosen in {"overlay", "overlayflag"} and (full_random or not no_random):
                 _randomize_overlay_options(chosen_options, rng)
             explicit_timing = {
@@ -816,7 +800,9 @@ async def _finalize_pipeline_result(
     result: EffectResult,
     media_url: str,
 ) -> EffectResult:
-    """Keep the original GIF format unless an effect added audio."""
+    """Keep GIF input as GIF unless the output was chosen or includes audio."""
+    if result.filename.startswith("converted-"):
+        return result
     if not _source_prefers_gif(media_url) or result.filename.casefold().endswith(
         ".gif"
     ):
@@ -1166,12 +1152,13 @@ def _globe_frame(
     return Image.fromarray(output, "RGBA")
 
 
-def _render_animated_spin3d(
+def _render_animated_rotation(
     opened: Image.Image,
-    tilt: float,
-    zoom: float,
     speed: float,
     clockwise: bool,
+    *,
+    prepare: Callable[[Image.Image], Image.Image],
+    draw: Callable[[Image.Image, float], Image.Image],
 ) -> tuple[list[Image.Image], list[int]]:
     frame_starts, total_duration = _spin3d_source_timeline(opened)
     timestamps, durations = _spin3d_animation_timing(total_duration)
@@ -1191,64 +1178,40 @@ def _render_animated_spin3d(
 
         if source_index != prepared_index:
             opened.seek(source_index)
-            prepared_source = _prepare_spin3d_source(
-                opened.convert("RGBA"),
-                SPIN3D_ANIMATED_SIZE,
-            )
+            prepared_source = prepare(opened)
             prepared_index = source_index
 
         if prepared_source is None:
             raise ValueError("That GIF does not contain any usable frames.")
 
         angle = direction * timestamp * 360 * rotations / total_duration
-        frames.append(_spin3d_frame(prepared_source, angle, tilt, zoom))
+        frames.append(draw(prepared_source, angle))
 
     return frames, durations
 
 
-def _render_animated_globe(
-    opened: Image.Image,
-    speed: float,
-    clockwise: bool,
-    axis: str = "y",
-    rotation: float = 0.0,
-) -> tuple[list[Image.Image], list[int]]:
-    frame_starts, total_duration = _spin3d_source_timeline(opened)
-    timestamps, durations = _spin3d_animation_timing(total_duration)
-    rotations = _spin3d_animation_rotations(total_duration, speed)
-    direction = -1 if clockwise else 1
-    source_index = 0
-    prepared_index = -1
-    texture: Image.Image | None = None
-    frames: list[Image.Image] = []
+def _encode_rotation_gif(
+    frames: list[Image.Image],
+    frame_duration: int | list[int],
+    max_bytes: int,
+    sizes: tuple[int, ...],
+    label: str,
+) -> BytesIO:
+    output = _encode_spin3d(frames, frame_duration)
+    if output.getbuffer().nbytes <= max_bytes:
+        return output
 
-    for timestamp in timestamps:
-        while (
-            source_index + 1 < len(frame_starts)
-            and frame_starts[source_index + 1] <= timestamp
-        ):
-            source_index += 1
+    for size in sizes:
+        if size >= frames[0].width:
+            continue
+        resized = [
+            frame.resize((size, size), Image.Resampling.LANCZOS) for frame in frames
+        ]
+        output = _encode_spin3d(resized, frame_duration)
+        if output.getbuffer().nbytes <= max_bytes:
+            return output
 
-        if source_index != prepared_index:
-            opened.seek(source_index)
-            texture = _prepare_globe_texture(opened.convert("RGBA"))
-            prepared_index = source_index
-
-        if texture is None:
-            raise ValueError("That GIF does not contain any usable frames.")
-
-        angle = direction * timestamp * 360 * rotations / total_duration
-        frames.append(
-            _globe_frame(
-                texture,
-                angle,
-                GLOBE_ANIMATED_SIZE,
-                axis=axis,
-                rotation_degrees=rotation,
-            )
-        )
-
-    return frames, durations
+    raise ValueError(f"The {label} GIF is too large for this server.")
 
 
 @to_thread
@@ -1270,12 +1233,14 @@ def make_spin3d(
 
     frame_count = int(getattr(opened, "n_frames", 1))
     if getattr(opened, "is_animated", False) and frame_count > 1:
-        frames, frame_duration = _render_animated_spin3d(
+        frames, frame_duration = _render_animated_rotation(
             opened,
-            tilt,
-            zoom,
             speed,
             clockwise,
+            prepare=lambda frame: _prepare_spin3d_source(
+                frame.convert("RGBA"), SPIN3D_ANIMATED_SIZE
+            ),
+            draw=lambda source, angle: _spin3d_frame(source, angle, tilt, zoom),
         )
     else:
         opened.seek(0)
@@ -1293,21 +1258,9 @@ def make_spin3d(
             for frame_index in range(frame_count)
         ]
 
-    output = _encode_spin3d(frames, frame_duration)
-    if output.getbuffer().nbytes <= max_bytes:
-        return output
-
-    for size in (448, 384, 320, 256):
-        if size >= frames[0].width:
-            continue
-        resized = [
-            frame.resize((size, size), Image.Resampling.LANCZOS) for frame in frames
-        ]
-        output = _encode_spin3d(resized, frame_duration)
-        if output.getbuffer().nbytes <= max_bytes:
-            return output
-
-    raise ValueError("The Spin3D GIF is too large for this server.")
+    return _encode_rotation_gif(
+        frames, frame_duration, max_bytes, (448, 384, 320, 256), "Spin3D"
+    )
 
 
 @to_thread
@@ -1330,12 +1283,18 @@ def make_globe(
 
     frame_count = int(getattr(opened, "n_frames", 1))
     if getattr(opened, "is_animated", False) and frame_count > 1:
-        frames, frame_duration = _render_animated_globe(
+        frames, frame_duration = _render_animated_rotation(
             opened,
             speed,
             clockwise,
-            axis,
-            rotation,
+            prepare=_prepare_globe_texture,
+            draw=lambda texture, angle: _globe_frame(
+                texture,
+                angle,
+                GLOBE_ANIMATED_SIZE,
+                axis=axis,
+                rotation_degrees=rotation,
+            ),
         )
     else:
         opened.seek(0)
@@ -1353,21 +1312,26 @@ def make_globe(
             for frame_index in range(frame_count)
         ]
 
-    output = _encode_spin3d(frames, frame_duration)
-    if output.getbuffer().nbytes <= max_bytes:
-        return output
+    return _encode_rotation_gif(
+        frames, frame_duration, max_bytes, (320, 256, 192), "globe"
+    )
 
-    for size in (320, 256, 192):
-        if size >= frames[0].width:
-            continue
-        resized = [
-            frame.resize((size, size), Image.Resampling.LANCZOS) for frame in frames
-        ]
-        output = _encode_spin3d(resized, frame_duration)
-        if output.getbuffer().nbytes <= max_bytes:
-            return output
 
-    raise ValueError("The globe GIF is too large for this server.")
+def _caption_gif(
+    frames: list[Image.Image], durations: list[int] | int
+) -> tuple[BytesIO, str]:
+    buf = BytesIO()
+    frames[0].save(
+        buf,
+        format="GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=durations,
+        loop=0,
+        disposal=2,
+    )
+    buf.seek(0)
+    return buf, "captioned.gif"
 
 
 @to_thread
@@ -1534,18 +1498,7 @@ def make_caption(
                 src.seek(src.tell() + 1)
         except EOFError:
             pass
-        buf = BytesIO()
-        frames[0].save(
-            buf,
-            format="GIF",
-            save_all=True,
-            append_images=frames[1:],
-            duration=durations,
-            loop=0,
-            disposal=2,
-        )
-        buf.seek(0)
-        return buf, "captioned.gif"
+        return _caption_gif(frames, durations)
 
     animated_caption = inline_animation_duration(inline_images or {})
     if animated_caption:
@@ -1560,18 +1513,7 @@ def make_caption(
             )
             for timestamp_ms in range(0, animated_caption, frame_duration)
         ]
-        buf = BytesIO()
-        frames[0].save(
-            buf,
-            format="GIF",
-            save_all=True,
-            append_images=frames[1:],
-            duration=frame_duration,
-            loop=0,
-            disposal=2,
-        )
-        buf.seek(0)
-        return buf, "captioned.gif"
+        return _caption_gif(frames, frame_duration)
 
     frame = _caption_frame(src.convert("RGBA"), caption_text, inline_images or {})
     buf = BytesIO()
@@ -1707,23 +1649,39 @@ def _caption_panel(
     return panel
 
 
-def _atempo_filter(speed: float) -> str:
-    remaining = speed
-    factors: list[float] = []
-    while remaining < 0.5:
-        factors.append(0.5)
-        remaining /= 0.5
-    while remaining > 2.0:
-        factors.append(2.0)
-        remaining /= 2.0
-    factors.append(remaining)
-    return ",".join(f"atempo={factor:.6f}" for factor in factors)
-
-
 def _playback_factor(speed: float) -> float:
     if speed == 0 or abs(speed) < 1 or abs(speed) > 5:
         raise ValueError("Speed must be from -5 to -1 or from 1 to 5.")
     return speed if speed > 0 else 1 / abs(speed)
+
+
+def _speed_segments(
+    metadata: dict[str, Any], start: float, stop: float
+) -> list[tuple[float, float | None, bool]]:
+    """Return (start, end, change_speed) spans; one span covers the whole stream."""
+    try:
+        total_duration = float((metadata.get("format") or {}).get("duration") or 0)
+    except (TypeError, ValueError):
+        total_duration = 0.0
+    if not 0 <= start <= MAX_MEDIA_DURATION or not 0 <= stop <= MAX_MEDIA_DURATION:
+        raise ValueError(
+            f"Start and stop must be between 0 and {MAX_MEDIA_DURATION:g} seconds."
+        )
+    end = stop or total_duration or None
+    if end is not None and end <= start:
+        raise ValueError("Stop must be after start.")
+    if total_duration > 0:
+        if start >= total_duration:
+            raise ValueError("Start must be before the end of the media.")
+        end = min(end or total_duration, total_duration)
+
+    segments: list[tuple[float, float | None, bool]] = []
+    if start > 0:
+        segments.append((0.0, start, False))
+    segments.append((start, end, True))
+    if end is not None and (total_duration <= 0 or end < total_duration - 0.001):
+        segments.append((end, None, False))
+    return segments
 
 
 def _speed_video_sync(
@@ -1756,41 +1714,14 @@ def _speed_video_sync(
             raise ValueError("Speed requires video, GIF, or audio media.")
 
         factor = _playback_factor(speed)
-        try:
-            total_duration = float((metadata.get("format") or {}).get("duration") or 0)
-        except (TypeError, ValueError):
-            total_duration = 0.0
-        if not 0 <= start <= MAX_MEDIA_DURATION or not 0 <= stop <= MAX_MEDIA_DURATION:
-            raise ValueError(
-                f"Start and stop must be between 0 and {MAX_MEDIA_DURATION:g} seconds."
-            )
-        end = stop or total_duration or None
-        if end is not None and end <= start:
-            raise ValueError("Stop must be after start.")
-        if total_duration > 0:
-            if start >= total_duration:
-                raise ValueError("Start must be before the end of the media.")
-            end = min(end or total_duration, total_duration)
-
+        segments = _speed_segments(metadata, start, stop)
         command = ["ffmpeg", "-y", "-i", tmp_in]
-        full_media = start <= 0 and (
-            end is None or total_duration <= 0 or end >= total_duration - 0.001
-        )
         even_scale = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
-        if full_media:
+        if len(segments) == 1:
             filters = [f"[0:v]setpts=(PTS-STARTPTS)/{factor:g},{even_scale}[v]"]
             if has_audio:
                 filters.append(f"[0:a]{_atempo_filter(factor)}[a]")
         else:
-            segments: list[tuple[float, float | None, bool]] = []
-            if start > 0:
-                segments.append((0.0, start, False))
-            segments.append((start, end, True))
-            if end is not None and (
-                total_duration <= 0 or end < total_duration - 0.001
-            ):
-                segments.append((end, None, False))
-
             video_inputs = "".join(f"[video{index}]" for index in range(len(segments)))
             filters = [f"[0:v]split={len(segments)}{video_inputs}"]
             if has_audio:
@@ -1882,38 +1813,12 @@ def _speed_audio_sync(
         streams = metadata.get("streams") or []
         if not any(stream.get("codec_type") == "audio" for stream in streams):
             raise ValueError("That file does not contain an audio track.")
-        try:
-            total_duration = float((metadata.get("format") or {}).get("duration") or 0)
-        except (TypeError, ValueError):
-            total_duration = 0.0
-        if not 0 <= start <= MAX_MEDIA_DURATION or not 0 <= stop <= MAX_MEDIA_DURATION:
-            raise ValueError(
-                f"Start and stop must be between 0 and {MAX_MEDIA_DURATION:g} seconds."
-            )
-        end = stop or total_duration or None
-        if end is not None and end <= start:
-            raise ValueError("Stop must be after start.")
-        if total_duration > 0:
-            if start >= total_duration:
-                raise ValueError("Start must be before the end of the media.")
-            end = min(end or total_duration, total_duration)
-
-        full_media = start <= 0 and (
-            end is None or total_duration <= 0 or end >= total_duration - 0.001
-        )
+        segments = _speed_segments(metadata, start, stop)
+        factor = _playback_factor(speed)
         command = ["ffmpeg", "-y", "-i", tmp_in]
-        if full_media:
-            command.extend(["-af", _atempo_filter(_playback_factor(speed)), "-vn"])
+        if len(segments) == 1:
+            command.extend(["-af", _atempo_filter(factor), "-vn"])
         else:
-            factor = _playback_factor(speed)
-            segments: list[tuple[float, float | None, bool]] = []
-            if start > 0:
-                segments.append((0.0, start, False))
-            segments.append((start, end, True))
-            if end is not None and (
-                total_duration <= 0 or end < total_duration - 0.001
-            ):
-                segments.append((end, None, False))
             labels = "".join(f"[audio{index}]" for index in range(len(segments)))
             filters = [f"[0:a]asplit={len(segments)}{labels}"]
             outputs: list[str] = []
@@ -1994,6 +1899,38 @@ def _split_effect_arguments(argument: str) -> list[str]:
     # Mask contractions before shlex can mistake two apostrophes for a quote pair.
     masked = re.sub(r"(?<=\w)'(?=\w)", "\0", argument)
     return [token.replace("\0", "'") for token in shlex.split(masked)]
+
+
+async def _send_value_conversion(ctx: Context, argument: str) -> bool:
+    """Share non-file conversions between text and slash commands."""
+    try:
+        result = convert_color(argument)
+        if result is None:
+            if clock := parse_time_conversion(argument):
+                result = (await convert_time(ctx, clock)).equation()
+            elif request := _conversion_expression(argument):
+                async with ctx.typing():
+                    result = await convert_request(ctx, request)
+            else:
+                return False
+    except ConversionError as error:
+        raise commands.BadArgument(str(error)) from error
+    await ctx.send(result, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+def _conversion_expression(argument: str) -> ConversionRequest | None:
+    conversion = parse_conversion_expression(argument)
+    if (
+        conversion is None
+        and conversion_candidate(argument)
+        and re.search(r"\s+(?:to|into)(?:\s|$)", argument, re.I)
+    ):
+        raise commands.BadArgument(
+            "Check the amount and use compatible units or currencies, "
+            "like `1 kg to lb` or `1.2 USD to GBP`."
+        )
+    return conversion
 
 
 def _parse_effect_flags(
@@ -2095,6 +2032,12 @@ def _parse_effect_flags(
                 selector_tokens.append(tokens[index + 1])
                 index += 1
             raw_value = " ".join(selector_tokens)
+        if (
+            canonical == "channel"
+            and values is STUDIO_FLAGS["wordcloud"]
+            and options[canonical]
+        ):
+            raw_value = f"{options[canonical]},{raw_value}"
         try:
             options[canonical] = converter(raw_value)
         except (TypeError, ValueError) as error:
@@ -2413,6 +2356,33 @@ POSITIONAL = {
     "typewriter": "text",
 }
 
+_TRANSPARENCY: PipelineFlagSwitches = {
+    "preserve_transparency": (
+        "preserve-transparency",
+        "preserve",
+        "transparent",
+        "keep-alpha",
+        "pt",
+    )
+}
+_ROTATION_VALUES: PipelineFlagValues = {
+    "speed": (("s",), float, 1.0),
+    "axis": (("a",), str, "y"),
+    "rotation": (("rotate", "r"), float, 0.0),
+}
+_MIX_VALUES: PipelineFlagValues = {
+    "at": (("time",), float, 0.0),
+    "source_start": (("start", "source-start", "trim-start"), float, 0.0),
+    "source_stop": (
+        ("stop", "source-stop", "cutoff", "trim-stop"),
+        float,
+        0.0,
+    ),
+    "duration": (("length", "d"), float, 0.0),
+    "volume": (("v",), float, 1.0),
+    "pitch": (("semitones", "p"), float, 0.0),
+}
+
 PIPELINE_EFFECTS: dict[str, PipelineEffectSpec] = {
     **{
         key: ("special", flags, EXTRA_SWITCHES.get(key, {}))
@@ -2421,15 +2391,7 @@ PIPELINE_EFFECTS: dict[str, PipelineEffectSpec] = {
     "invert": (
         "image",
         {},
-        {
-            "preserve_transparency": (
-                "preserve-transparency",
-                "preserve",
-                "transparent",
-                "keep-alpha",
-                "pt",
-            )
-        },
+        _TRANSPARENCY.copy(),
     ),
     "flip": (
         "image",
@@ -2450,28 +2412,12 @@ PIPELINE_EFFECTS: dict[str, PipelineEffectSpec] = {
     "deepfry": (
         "image",
         {"intensity": (("amount", "i"), float, 1.0)},
-        {
-            "preserve_transparency": (
-                "preserve-transparency",
-                "preserve",
-                "transparent",
-                "keep-alpha",
-                "pt",
-            )
-        },
+        _TRANSPARENCY.copy(),
     ),
     "grayscale": (
         "image",
         {},
-        {
-            "preserve_transparency": (
-                "preserve-transparency",
-                "preserve",
-                "transparent",
-                "keep-alpha",
-                "pt",
-            )
-        },
+        _TRANSPARENCY.copy(),
     ),
     "jpeg": ("image", {"quality": (("q",), int, 8)}, {}),
     "spin": (
@@ -2494,20 +2440,12 @@ PIPELINE_EFFECTS: dict[str, PipelineEffectSpec] = {
     ),
     "cube": (
         "image",
-        {
-            "speed": (("s",), float, 1.0),
-            "axis": (("a",), str, "y"),
-            "rotation": (("rotate", "r"), float, 0.0),
-        },
+        _ROTATION_VALUES.copy(),
         {"clockwise": ("c",)},
     ),
     "pyramid": (
         "image",
-        {
-            "speed": (("s",), float, 1.0),
-            "axis": (("a",), str, "y"),
-            "rotation": (("rotate", "r"), float, 0.0),
-        },
+        _ROTATION_VALUES.copy(),
         {"clockwise": ("c",)},
     ),
     "crop": ("image", {"shape": (("s",), str, "circle")}, {}),
@@ -2703,11 +2641,7 @@ PIPELINE_EFFECTS: dict[str, PipelineEffectSpec] = {
     "togif": ("special", {}, {}),
     "globe": (
         "special",
-        {
-            "speed": (("s",), float, 1.0),
-            "axis": (("a",), str, "y"),
-            "rotation": (("rotate", "r"), float, 0.0),
-        },
+        _ROTATION_VALUES.copy(),
         {"clockwise": ("c",)},
     ),
     "overlayflag": (
@@ -2787,16 +2721,7 @@ PIPELINE_EFFECTS: dict[str, PipelineEffectSpec] = {
         "special",
         {
             "audio": (("second", "a"), str, ""),
-            "at": (("time",), float, 0.0),
-            "source_start": (("start", "source-start", "trim-start"), float, 0.0),
-            "source_stop": (
-                ("stop", "source-stop", "cutoff", "trim-stop"),
-                float,
-                0.0,
-            ),
-            "duration": (("length", "d"), float, 0.0),
-            "volume": (("v",), float, 1.0),
-            "pitch": (("semitones", "p"), float, 0.0),
+            **_MIX_VALUES,
         },
         {"random_time": ("random-time", "rt")},
     ),
@@ -2804,16 +2729,7 @@ PIPELINE_EFFECTS: dict[str, PipelineEffectSpec] = {
         "special",
         {
             "effect": (("id", "name", "e"), str, "random"),
-            "at": (("time",), float, 0.0),
-            "source_start": (("start", "source-start", "trim-start"), float, 0.0),
-            "source_stop": (
-                ("stop", "source-stop", "cutoff", "trim-stop"),
-                float,
-                0.0,
-            ),
-            "duration": (("length", "d"), float, 0.0),
-            "volume": (("v",), float, 1.0),
-            "pitch": (("semitones", "p"), float, 0.0),
+            **_MIX_VALUES,
             "speed": (("tempo", "s"), float, 1.0),
             "random_time": (("random-time", "rt"), _parse_bool, True),
             "fade_in": (("fade-in", "fadein"), float, 0.0),
@@ -2898,6 +2814,14 @@ PIPELINE_EFFECT_ALIASES = {
 }
 
 NumericBounds = tuple[float, float, bool]
+_MIX_BOUNDS: dict[str, NumericBounds] = {
+    "at": (0, MAX_MEDIA_DURATION, False),
+    "source_start": (0, MAX_MEDIA_DURATION, False),
+    "source_stop": (0, MAX_MEDIA_DURATION, False),
+    "duration": (0, MAX_MEDIA_DURATION, False),
+    "volume": (0, 5, False),
+    "pitch": (-12, 12, False),
+}
 
 # Numeric options are normalized once at the command boundary. The final bool
 # marks integer-only values. Keeping the ranges here gives text commands, app
@@ -3008,21 +2932,9 @@ EFFECT_NUMERIC_BOUNDS: dict[str, dict[str, NumericBounds]] = {
     "audiodestroy": {"amount": (2, 12, True)},
     "audiocompress": {"ratio": (1, 20, False)},
     "audiopitch": {"semitones": (-12, 12, False)},
-    "audiooverlay": {
-        "at": (0, MAX_MEDIA_DURATION, False),
-        "source_start": (0, MAX_MEDIA_DURATION, False),
-        "source_stop": (0, MAX_MEDIA_DURATION, False),
-        "duration": (0, MAX_MEDIA_DURATION, False),
-        "volume": (0, 5, False),
-        "pitch": (-12, 12, False),
-    },
+    "audiooverlay": _MIX_BOUNDS.copy(),
     "soundeffect": {
-        "at": (0, MAX_MEDIA_DURATION, False),
-        "source_start": (0, MAX_MEDIA_DURATION, False),
-        "source_stop": (0, MAX_MEDIA_DURATION, False),
-        "duration": (0, MAX_MEDIA_DURATION, False),
-        "volume": (0, 5, False),
-        "pitch": (-12, 12, False),
+        **_MIX_BOUNDS,
         "speed": (0.25, 4, False),
         "fade_in": (0, 30, False),
         "fade_out": (0, 30, False),
@@ -3066,13 +2978,7 @@ for _timed_effect in VIDEO_TIMED_VISUAL_EFFECTS:
         }
     )
 
-# The standalone ``random`` command forwards its timing window to the effect
-# it selects. Keep the flags discoverable in help even though the concrete
-# range is applied after that selection.
-EFFECT_NUMERIC_BOUNDS["random"] = {
-    "start": (0, MAX_MEDIA_DURATION, False),
-    "stop": (0, MAX_MEDIA_DURATION, False),
-}
+audio_effect_catalog()  # Validate the bundled sound library at startup.
 
 EFFECT_CATEGORICAL_CHOICES: dict[str, dict[str, tuple[str, ...]]] = {
     "cube": {"axis": ("x", "y", "z")},
@@ -3096,9 +3002,6 @@ EFFECT_CATEGORICAL_CHOICES: dict[str, dict[str, tuple[str, ...]]] = {
                 if name not in {"rainbow", "gay", "bi", "nb", "ace", "aro"}
             )
         )
-    },
-    "soundeffect": {
-        "effect": tuple(str(effect.id) for effect in audio_effect_catalog())
     },
     "combine": {
         "position": ("top", "bottom", "left", "right"),
@@ -3217,6 +3120,39 @@ PIPELINE_TRIPLE_EFFECTS: dict[tuple[str, str, str], tuple[str, dict[str, Any]]] 
     ("remove", "outro", "reels"): ("removeoutroreels", {}),
 }
 MAX_PIPELINE_EFFECTS = 67
+
+
+def pipeline_target(command: str) -> tuple[str, dict[str, Any]]:
+    key = tuple(command.split())
+    if len(key) == 3 and key in PIPELINE_TRIPLE_EFFECTS:
+        return PIPELINE_TRIPLE_EFFECTS[key]
+    if len(key) == 2 and key in PIPELINE_QUALIFIED_EFFECTS:
+        return PIPELINE_QUALIFIED_EFFECTS[key]
+    if command == "text-effect":
+        return "text", {}
+    if command == "audio volume":
+        return "volume", {}
+    return PIPELINE_EFFECT_ALIASES.get(command, command), {}
+
+
+def pipeline_flags(effect: str) -> tuple[PipelineFlagValues, PipelineFlagSwitches]:
+    """Flags shared by text commands and run, including text-only controls."""
+    values: PipelineFlagValues
+    switches: PipelineFlagSwitches
+    _, values, switches = PIPELINE_EFFECTS[effect]
+    if effect == "soundeffect":
+        values = {
+            **values,
+            "count": ((), parse_sound_count, "1"),
+            "volume": (("v",), float, None),
+        }
+    elif effect == "adhd":
+        values = {"variation": ((), str, "")}
+    elif effect == "compress":
+        switches = {"strong": (), "smaller": ()}
+    return values, switches
+
+
 PIPELINE_REPEAT_RE = re.compile(r"^x(?P<count>\d+)$", re.IGNORECASE)
 PIPELINE_EFFECT_REPEAT_RE = re.compile(
     r"^(?P<effect>[a-z][a-z0-9_-]*?)x(?P<count>\d+)$", re.IGNORECASE
@@ -3233,6 +3169,7 @@ for _effect, (_, _defaults) in studio.SPECS.items():
     for _key, _default in _defaults.items():
         _aliases = {
             "second": ("with",),
+            "channel": ("channels",),
             "text": ("t",),
             "blur_type": ("type",),
             "colors": ("colours",),
@@ -3265,7 +3202,16 @@ PIPELINE_QUALIFIED_EFFECTS.update(
 PIPELINE_QUALIFIED_EFFECTS.update(
     {(name, "gif"): (name, {"animate": True}) for name in studio.RAMP}
 )
-PIPELINE_QUALIFIED_EFFECTS["wordcloud", "user"] = ("wordcloud", {"_target": True})
+PIPELINE_QUALIFIED_EFFECTS["wordcloud", "user"] = ("wordcloud", {})
+
+
+def _pop_media_source(tokens: list[str]) -> str:
+    for index, value in enumerate(tokens):
+        if value.startswith(("https://", "http://", "<http", "<@", "<:", "<a:")) or (
+            TwemojiConverter.is_unicode_emoji(value)
+        ):
+            return tokens.pop(index)
+    return ""
 
 
 def _studio_arguments(
@@ -3276,19 +3222,13 @@ def _studio_arguments(
     )
     tokens = rest.split()
     source = ""
+    if effect == "wordcloud":
+        channels = [v for v in tokens if v.startswith(("<#", "#"))]
+        if channels:
+            opts["channel"] = ",".join(filter(None, [opts.get("channel"), *channels]))
+            tokens = [v for v in tokens if v not in channels]
     if direct and effect not in studio.GENERATORS:
-        media = next(
-            (
-                v
-                for v in tokens
-                if v.startswith(("https://", "http://", "<http", "<@", "<:", "<a:"))
-                or TwemojiConverter.is_unicode_emoji(v)
-            ),
-            None,
-        )
-        if media:
-            tokens.remove(media)
-            source = media
+        source = _pop_media_source(tokens)
         if effect in studio.SECOND:
             opts["_skip"] = 0 if source else 1
         if (
@@ -3324,6 +3264,10 @@ def _prepare_sound_effect_options(
     rng: random_module.Random | random_module.SystemRandom | None = None,
 ) -> dict[str, Any]:
     prepared = options.copy()
+    if prepared.get("count") == "1":
+        del prepared["count"]
+    if "volume" in prepared and prepared["volume"] is None:
+        prepared["volume"] = 0.65 if "count" in prepared else 1.0
     if prepared.pop("norandom", False):
         prepared["random_time"] = False
     if prepared.pop("fullrandom", False):
@@ -3393,7 +3337,7 @@ def _parse_effect_pipeline(
             previous = current[1][-1].lstrip("-").casefold()
             if any(
                 previous in (key, *aliases)
-                for key, (aliases, _, _) in PIPELINE_EFFECTS[current[0]][1].items()
+                for key, (aliases, _, _) in pipeline_flags(current[0])[0].items()
             ):
                 current[1].append(token)
                 index += 1
@@ -3528,6 +3472,7 @@ def _parse_effect_pipeline(
         )
     parsed: list[tuple[str, dict[str, Any]]] = []
     skipped: list[str] = []
+    expanded = 0
     for effect, effect_tokens, qualified_defaults in segments:
         if effect in PIPELINE_DISALLOWED_EFFECTS:
             raise commands.BadArgument(
@@ -3548,7 +3493,7 @@ def _parse_effect_pipeline(
         ):
             _, options = _studio_arguments(effect, effect_argument, direct=False)
             remainder = ""
-        elif effect == "meme":
+        elif effect == "meme" and effect_tokens[:1] != ["-text"]:
             # Meme text is positional and has a special trailing scale flag;
             # parse it separately from the generic effect flags.  Media is
             # already selected by the pipeline source, so every token here is
@@ -3559,7 +3504,7 @@ def _parse_effect_pipeline(
             )
             remainder = ""
         else:
-            _, values, switches = PIPELINE_EFFECTS[effect]
+            values, switches = pipeline_flags(effect)
             remainder, options = _parse_effect_flags(
                 effect_argument,
                 values=values,
@@ -3627,7 +3572,17 @@ def _parse_effect_pipeline(
         if effect == "soundeffect":
             options = _prepare_sound_effect_options(options)
         parsed.extend((effect, options.copy()) for _ in range(repeat_count))
-        if len(parsed) > MAX_PIPELINE_EFFECTS:
+        # A counted sound sequence is one batch, but each sound consumes an input.
+        cost = 1
+        if effect == "soundeffect" and "count" in options:
+            count = options["count"]
+            cost = (
+                int(count)
+                if count.isdecimal()
+                else {"few": 3, "several": 6, "many": 12}[count]
+            )
+        expanded += repeat_count * cost
+        if expanded > MAX_PIPELINE_EFFECTS:
             raise commands.BadArgument(
                 "The expanded effect pipeline can contain up to "
                 f"{MAX_PIPELINE_EFFECTS} steps."
@@ -3717,40 +3672,13 @@ def _effect_name_from_qualified(qualified_name: str) -> str:
     qualified = qualified_name.casefold().split()
     leaf = qualified[-1]
     effect = PIPELINE_EFFECT_ALIASES.get(leaf, leaf)
-    if "audio" in qualified:
-        effect = {
-            "reverse": "audioreverse",
-            "reverb": "audioreverb",
-            "extract": "extract",
-            "replace": "audioreplace",
-            "overlay": "audiooverlay",
-            "sound-effect": "soundeffect",
-            "destroy": "audiodestroy",
-            "compress": "audiocompress",
-            "channels-combine": "channelscombine",
-            "pitch": "audiopitch",
-            "underwater": "audiounderwater",
-            "nightcore": "audionightcore",
-            "deepvoice": "audiodeepvoice",
-            "surround": "audiosurround",
-            "echo": "audioecho",
-        }.get(leaf, effect)
-    elif "overlay" in qualified:
-        effect = {
-            "flag": "overlayflag",
-            "image": "overlay",
-            "video": "overlay",
-        }.get(leaf, "overlay")
-    elif "bass" in qualified:
-        effect = {"boost": "bassboost", "lower": "basslower"}.get(leaf, effect)
-    elif "fade" in qualified:
-        effect = {"in": "fadein", "out": "fadeout"}.get(leaf, effect)
-    elif "remove" in qualified:
-        effect = {"bars": "removebars", "caption": "removecaption"}.get(
-            leaf,
-            effect,
-        )
-    elif "crop" in qualified:
+    for group in ("audio", "overlay", "bass", "fade", "remove"):
+        if group in qualified:
+            if group == "overlay":
+                return "overlayflag" if leaf == "flag" else "overlay"
+            match = PIPELINE_QUALIFIED_EFFECTS.get((group, leaf))
+            return match[0] if match else effect
+    if "crop" in qualified:
         effect = "crop"
     elif "mirror" in qualified:
         effect = "mirror"
@@ -3767,16 +3695,16 @@ def describe_text_numeric_ranges(command: Any) -> None:
     """
     if isinstance(command, commands.Group):
         return
-    ranges = EFFECT_NUMERIC_BOUNDS.get(
-        _effect_name_from_qualified(command.qualified_name),
-        {},
-    )
+    effect = _effect_name_from_qualified(command.qualified_name)
+    ranges = EFFECT_NUMERIC_BOUNDS.get(effect, {})
     if not ranges or not command.help:
         return
 
     extras = getattr(command, "extras", None)
 
     def range_description(name: str, minimum: float, maximum: float) -> str:
+        if effect == "speed" and name == "speed":
+            return "-5 to -1 or 1 to 5"
         if name in {"start", "stop", "at"}:
             return "0 to the media length"
         if name in {"source_start", "source_stop"}:
@@ -3850,17 +3778,7 @@ def _parse_overlay_text_argument(
 ) -> tuple[str, str, dict[str, Any]]:
     media, options = _parse_effect_flags(
         argument,
-        values={
-            "overlay": (("second", "o"), str, ""),
-            "opacity": (("alpha", "op"), float, 70.0),
-            "scale": (("s",), float, 1.0),
-            "size": (("dimensions", "dim"), str, ""),
-            "position": (("pos", "p"), str, "center"),
-            "x": (("left",), int, 0),
-            "y": (("top",), int, 0),
-            "start": (("from",), float, 0.0),
-            "stop": (("end",), float, 0.0),
-        },
+        values=PIPELINE_EFFECTS["overlay"][1],
         switches={
             "stretch": ("fill",),
             "extend": ("longer",),
@@ -3891,22 +3809,10 @@ def _parse_overlay_text_argument(
             overlay_source = candidate
             positional = positional[:1]
         elif len(positional) > 2:
-            raise commands.BadArgument(
-                "Overlay accepts `<media> <user|media|emoji|image|video|flag> "
-                "[name|random]`, or a second media URL. Provide one "
-                "background and one overlay media item."
-            )
-    if len(positional) > 2:
-        raise commands.BadArgument(
-            "Overlay accepts a background and one overlay media item."
-        )
+            raise commands.BadArgument("Choose one background and one overlay.")
     if not overlay_source and len(positional) >= 2:
         source, overlay_source = positional[:2]
         positional = positional[:1]
-    if len(positional) > 1:
-        raise commands.BadArgument(
-            "Overlay accepts a background and one overlay media item."
-        )
     source = positional[0] if positional else ""
     return source, overlay_source, options
 
@@ -3917,8 +3823,6 @@ def _studio_command(
     description, defaults = studio.SPECS[effect]
 
     async def callback(self: Images, ctx: Context, *, argument: str = "") -> None:
-        if parent is not None and effect == "wordcloud" and not argument.strip():
-            argument = str(ctx.author.id)
         await self._studio(ctx, effect, argument)
 
     callback.__name__ = f"studio_{effect}"
@@ -3931,7 +3835,7 @@ def _studio_command(
         )
     fields = [] if effect in studio.GENERATORS else ["[media]"]
     positional = studio.POSITIONAL.get(effect)
-    if positional:
+    if positional and effect != "wordcloud":
         fields.append(f"[{positional}]")
     for key, (_, _, default) in STUDIO_FLAGS[effect].items():
         if key != positional:
@@ -4162,27 +4066,13 @@ class Images(Cog):
             raise commands.BadArgument("That is not a valid overlay source.")
         kind, selector = parsed
 
-        if kind == "video":
-            if selector and _looks_like_url(selector):
-                media_url = await self._resolve_effect_media(
-                    ctx,
-                    selector,
-                    scan_messages=False,
-                )
-                return await self._fetch_effect_media(ctx, media_url), (
-                    f"video: {selector}"
-                )
-            return await self._approved_video_overlay(ctx, selector)
-
-        if kind == "image" and selector and _looks_like_url(selector):
+        if kind in {"image", "video"} and selector and _looks_like_url(selector):
             media_url = await self._resolve_effect_media(
-                ctx,
-                selector,
-                scan_messages=False,
+                ctx, selector, scan_messages=False
             )
-            return await self._fetch_effect_media(ctx, media_url), (
-                f"image: {selector}"
-            )
+            return await self._fetch_effect_media(ctx, media_url), f"{kind}: {selector}"
+        if kind == "video":
+            return await self._approved_video_overlay(ctx, selector)
 
         # `media <url>` is an explicit media source, while `media random`
         # shares the bundled image/video pool below.
@@ -4334,8 +4224,6 @@ class Images(Cog):
         for _ in range(min(12, max(1, len(candidates)))):
             candidate_kind, label, value = rng.choice(candidates)
             try:
-                if candidate_kind == "video-library":
-                    return await self._approved_video_overlay(ctx, None)
                 if candidate_kind in {"image", "video"}:
                     assert isinstance(value, (ImageAsset, VideoAsset))
                     if value.path.stat().st_size > 10 * 1024 * 1024:
@@ -4406,8 +4294,6 @@ class Images(Cog):
                     gif_only=gif_only,
                 )
             except commands.BadArgument as error:
-                if is_downloadable_media_page(source):
-                    return source
                 raise commands.BadArgument(
                     "That media URL is not supported."
                 ) from error
@@ -4449,12 +4335,31 @@ class Images(Cog):
                 raise commands.BadArgument(str(error)) from error
             return data
         url = await refresh_discord_attachment_url(self.bot, url)
-        result = await fetch_public_bytes(
-            ctx.session,
-            url,
-            max_bytes=50 * 1024 * 1024,
-            allowed_content_prefixes=("image/", "video/", "audio/"),
+        try:
+            parsed = urlsplit(url)
+        except ValueError as error:
+            raise commands.BadArgument("Invalid URL.") from error
+        discord_video = (
+            parsed.scheme == "https"
+            and parsed.netloc.casefold() in DISCORD_MEDIA_HOSTS
+            and parsed.path.startswith(("/attachments/", "/ephemeral-attachments/"))
+            and parsed.path.casefold().endswith(tuple(VIDEO_SUFFIXES))
         )
+        limit = DISCORD_VIDEO_MAX_BYTES if discord_video else MAX_MEDIA_BYTES
+        try:
+            result = await fetch_public_bytes(
+                ctx.session,
+                url,
+                max_bytes=limit,
+                allowed_content_prefixes=("video/",)
+                if discord_video
+                else ("image/", "video/", "audio/"),
+                allowed_hosts=DISCORD_MEDIA_HOSTS if discord_video else None,
+            )
+        except ResponseTooLarge as error:
+            raise commands.BadArgument(
+                f"That file exceeds the {limit // 1024**2} MiB input limit for media effects."
+            ) from error
         return result.data
 
     async def _send_effect_result(
@@ -4462,7 +4367,6 @@ class Images(Cog):
         ctx: Context,
         result: EffectResult,
         *,
-        started: float,
         note: str = "",
         original_size: int | None = None,
     ) -> None:
@@ -4471,7 +4375,6 @@ class Images(Cog):
                 self.bot,
                 ctx,
                 result,
-                started=started,
                 note=note,
                 original_size=original_size,
             )
@@ -4499,8 +4402,9 @@ class Images(Cog):
             except ValueError as error:
                 raise commands.BadArgument(str(error)) from error
         await ctx.send(
-            view=PaletteView(ctx, colors, palette.filename),
+            view=PaletteView(ctx, colors, palette),
             file=discord.File(BytesIO(palette.data), filename=palette.filename),
+            allowed_mentions=discord.AllowedMentions.none(),
             reference=ctx.message.to_reference(fail_if_not_exists=False),
         )
 
@@ -4508,16 +4412,9 @@ class Images(Cog):
         self,
         ctx: Context,
         results: list[EffectResult],
-        *,
-        started: float,
     ) -> None:
         try:
-            await send_effect_results(
-                self.bot,
-                ctx,
-                results,
-                started=started,
-            )
+            await send_effect_results(self.bot, ctx, results)
         except ValueError as error:
             raise commands.BadArgument(str(error)) from error
 
@@ -4586,6 +4483,26 @@ class Images(Cog):
             text,
         )
 
+    async def _secondary_media(
+        self,
+        ctx: Context,
+        source: str,
+        attachment: discord.Attachment | None,
+        data: bytes | None = None,
+        *,
+        use_attachments: bool = False,
+    ) -> tuple[str, bytes | None, str | None]:
+        if not source and attachment is None:
+            if not use_attachments or len(ctx.message.attachments) < 2:
+                return "", data, None
+        elif attachment is None and _random_overlay_kind(source) is not None:
+            data, label = await self._random_overlay_data(ctx, source)
+            return "", data, label
+        url = await self._resolve_effect_media(
+            ctx, source, attachment, attachment_index=1, scan_messages=False
+        )
+        return url, data, None
+
     @media_effect_timeout
     async def _apply_image_effect(
         self,
@@ -4603,9 +4520,6 @@ class Images(Cog):
         flag_name = str(options.pop("_flag_name", "")).strip()
         if flag_name:
             self._validate_flag_media(flag_name, source, media_url)
-        second_url = ""
-        second_data: bytes | None = None
-        random_overlay_label: str | None = None
         if (
             effect == "overlay"
             and not second_source
@@ -4613,35 +4527,10 @@ class Images(Cog):
             and "overlay_data" not in options
         ):
             second_source = "random"
-        if second_source or second_attachment is not None:
-            if (
-                second_attachment is None
-                and _random_overlay_kind(second_source) is not None
-            ):
-                second_data, random_overlay_label = await self._random_overlay_data(
-                    ctx,
-                    second_source,
-                )
-            else:
-                second_url = await self._resolve_effect_media(
-                    ctx,
-                    second_source,
-                    second_attachment,
-                    attachment_index=1,
-                    scan_messages=False,
-                )
-        elif (
-            effect == "overlay"
-            and "overlay_data" not in options
-            and len(ctx.message.attachments) > 1
-        ):
-            second_url = await self._resolve_effect_media(
-                ctx,
-                attachment_index=1,
-                scan_messages=False,
-            )
+        second_url, second_data, random_overlay_label = await self._secondary_media(
+            ctx, second_source, second_attachment
+        )
 
-        started = time.monotonic()
         async with self.bot.operations.media(self.bot.media_semaphore), ctx.typing():
             media_data = await self._fetch_effect_media(ctx, media_url)
             try:
@@ -4691,19 +4580,8 @@ class Images(Cog):
                     result = await _finalize_pipeline_result(result, media_url)
             except ValueError as error:
                 raise commands.BadArgument(str(error)) from error
-            random_note = (
-                _random_overlay_note(random_overlay_label)
-                if random_overlay_label is not None
-                else ""
-            )
-            combined_note = " | ".join(
-                part for part in (note, random_note, "; ".join(adjustments)) if part
-            )
             await self._send_effect_result(
-                ctx,
-                result,
-                started=started,
-                note=combined_note,
+                ctx, result, note=_effect_note(note, random_overlay_label, adjustments)
             )
 
     @media_effect_timeout
@@ -4721,36 +4599,14 @@ class Images(Cog):
         **options: Any,
     ) -> None:
         media_url = await self._resolve_effect_media(ctx, source, attachment)
-        second_url = ""
-        random_overlay_label: str | None = None
-        if second_source or second_attachment is not None:
-            if (
-                second_attachment is None
-                and _random_overlay_kind(second_source) is not None
-            ):
-                second_data, random_overlay_label = await self._random_overlay_data(
-                    ctx,
-                    second_source,
-                )
-            else:
-                second_url = await self._resolve_effect_media(
-                    ctx,
-                    second_source,
-                    second_attachment,
-                    attachment_index=1,
-                    scan_messages=False,
-                )
-        elif (
-            effect in {"overlay", "audioreplace", "audiooverlay"}
-            and len(ctx.message.attachments) > 1
-        ):
-            second_url = await self._resolve_effect_media(
-                ctx,
-                attachment_index=1,
-                scan_messages=False,
-            )
+        second_url, second_data, random_overlay_label = await self._secondary_media(
+            ctx,
+            second_source,
+            second_attachment,
+            second_data,
+            use_attachments=effect in {"overlay", "audioreplace", "audiooverlay"},
+        )
 
-        started = time.monotonic()
         async with self.bot.operations.media(self.bot.media_semaphore), ctx.typing():
             media_data = await self._fetch_effect_media(ctx, media_url)
             try:
@@ -4766,7 +4622,19 @@ class Images(Cog):
             )
             renderer_options = _renderer_effect_options(effect, options)
             try:
-                if effect == "overlay":
+                if effect == "soundeffect" and "count" in renderer_options:
+                    sounds = await asyncio.to_thread(
+                        sound_sequence,
+                        renderer_options.pop("selector"),
+                        renderer_options.pop("count"),
+                        _sound_window(media_data, media_probe),
+                        renderer_options,
+                    )
+                    result = await render_sound_effect_batch(
+                        media_data, sounds, media_probe=media_probe
+                    )
+                    note = f"{len(sounds)} sound effects"
+                elif effect == "overlay":
                     if not isinstance(second_data, bytes):
                         raise ValueError("A second image or video is required.")
                     result = await render_overlay_effect(
@@ -4785,19 +4653,8 @@ class Images(Cog):
                     result = await _finalize_pipeline_result(result, media_url)
             except ValueError as error:
                 raise commands.BadArgument(str(error)) from error
-            random_note = (
-                _random_overlay_note(random_overlay_label)
-                if random_overlay_label is not None
-                else ""
-            )
-            combined_note = " | ".join(
-                part for part in (note, random_note, "; ".join(adjustments)) if part
-            )
             await self._send_effect_result(
-                ctx,
-                result,
-                started=started,
-                note=combined_note,
+                ctx, result, note=_effect_note(note, random_overlay_label, adjustments)
             )
 
     @media_effect_timeout
@@ -4813,7 +4670,6 @@ class Images(Cog):
         if not text:
             raise commands.BadArgument('Add text with `-text "your text"`.')
         media_url = await self._resolve_effect_media(ctx, source, attachment)
-        started = time.monotonic()
         async with self.bot.operations.media(self.bot.media_semaphore), ctx.typing():
             media_data = await self._fetch_effect_media(ctx, media_url)
             options["inline_images"] = await resolve_inline_images(ctx.session, [text])
@@ -4826,7 +4682,6 @@ class Images(Cog):
             await self._send_effect_result(
                 ctx,
                 result,
-                started=started,
                 note="; ".join(adjustments),
             )
 
@@ -4847,8 +4702,7 @@ class Images(Cog):
                 second_attachment = ctx.message.attachments[1]
             else:
                 raise commands.BadArgument(
-                    "Add a second User/Emoji/Media URL with `-second`, or attach "
-                    "two files."
+                    "Attach two files or use `-second` for the second file."
                 )
         second_url = await self._resolve_effect_media(
             ctx,
@@ -4857,7 +4711,6 @@ class Images(Cog):
             attachment_index=1,
             scan_messages=False,
         )
-        started = time.monotonic()
         async with self.bot.operations.media(self.bot.media_semaphore), ctx.typing():
             first_data, second_data = await asyncio.gather(
                 self._fetch_effect_media(ctx, first_url),
@@ -4876,7 +4729,6 @@ class Images(Cog):
             await self._send_effect_result(
                 ctx,
                 result,
-                started=started,
                 note="; ".join(adjustments),
             )
 
@@ -4889,10 +4741,9 @@ class Images(Cog):
         source: str = "",
         attachments: list[discord.Attachment] | None = None,
     ) -> None:
-        selected = list(attachments or [])
-        if not selected:
-            selected = list(ctx.message.attachments[:5])
-        if len(selected) > 5:
+        selected = attachments or ctx.message.attachments
+        source = source.strip()
+        if len(selected) + bool(source) > 5:
             raise commands.BadArgument("You can convert up to 5 files at a time.")
 
         urls: list[str] = []
@@ -4900,13 +4751,15 @@ class Images(Cog):
             urls.append(await self._resolve_effect_media(ctx, source))
         for attachment in selected:
             candidate = MediaConverter._attachment_url(attachment)
-            if candidate:
-                urls.append(candidate)
-        urls = list(dict.fromkeys(urls))[:5]
+            if not candidate:
+                raise commands.BadArgument(
+                    f"File {len(urls) + 1} is not a supported media attachment."
+                )
+            urls.append(candidate)
+        urls = list(dict.fromkeys(urls))
         if not urls:
             urls.append(await self._resolve_effect_media(ctx))
 
-        started = time.monotonic()
         async with self.bot.operations.media(self.bot.media_semaphore), ctx.typing():
             results: list[EffectResult] = []
             for index, url in enumerate(urls, start=1):
@@ -4921,7 +4774,7 @@ class Images(Cog):
                     raise commands.BadArgument(
                         f"File {index} could not be converted: {error}"
                     ) from error
-            await self._send_effect_results(ctx, results, started=started)
+            await self._send_effect_results(ctx, results)
 
     async def _flag_data(self, ctx: Context, flag: str) -> bytes:
         local = make_flag_asset(flag)
@@ -4980,7 +4833,6 @@ class Images(Cog):
             ) from error
 
         async with self.bot.operations.media(self.bot.media_semaphore), ctx.typing():
-            started = time.monotonic()
             image_data = await self._fetch_effect_media(ctx, media_url)
             try:
                 output = await make_globe(
@@ -4997,7 +4849,6 @@ class Images(Cog):
             await self._send_effect_result(
                 ctx,
                 EffectResult(output.getvalue(), "globe.gif"),
-                started=started,
                 note="; ".join(adjustments),
             )
 
@@ -5025,7 +4876,6 @@ class Images(Cog):
             ) from error
 
         async with self.bot.operations.media(self.bot.media_semaphore), ctx.typing():
-            started = time.monotonic()
             image_data = await self._fetch_effect_media(ctx, media_url)
             try:
                 output = await make_spin3d(
@@ -5042,7 +4892,6 @@ class Images(Cog):
             await self._send_effect_result(
                 ctx,
                 EffectResult(output.getvalue(), "spin3d.gif"),
-                started=started,
                 note="; ".join(adjustments),
             )
 
@@ -5056,7 +4905,7 @@ class Images(Cog):
         user: Optional[discord.User] = None,
         attachment: Optional[discord.Attachment] = None,
     ):
-        """Add a caption to a User/Emoji/Media URL."""
+        """Add a caption."""
 
         image_url = ""
         caption_text = text
@@ -5145,7 +4994,6 @@ class Images(Cog):
             raise commands.BadArgument("Captions are limited to 1,000 characters.")
 
         async with self.bot.operations.media(self.bot.media_semaphore), ctx.typing():
-            started = time.monotonic()
             img_data = await self._fetch_effect_media(ctx, image_url)
             inline_images = await resolve_inline_images(
                 ctx.session,
@@ -5170,7 +5018,6 @@ class Images(Cog):
             await self._send_effect_result(
                 ctx,
                 EffectResult(buf.read(), filename),
-                started=started,
             )
 
     @media_effect_timeout
@@ -5212,11 +5059,8 @@ class Images(Cog):
                 "stop": options["stop"],
             },
         )
-        speed_val = float(normalized["speed"])
-        start = float(normalized["start"])
-        stop = float(normalized["stop"])
         try:
-            _playback_factor(speed_val)
+            _playback_factor(float(normalized["speed"]))
         except ValueError as error:
             raise commands.BadArgument(str(error)) from error
 
@@ -5238,41 +5082,19 @@ class Images(Cog):
                 "Could not resolve an image, video, or audio source."
             )
         async with self.bot.operations.media(self.bot.media_semaphore), ctx.typing():
-            started = time.monotonic()
             img_data = await self._fetch_effect_media(ctx, image_str)
             try:
-                probe = await probe_media(img_data)
-                if probe.has_video:
-                    result = EffectResult(
-                        await _speed_video(
-                            img_data,
-                            speed_val,
-                            start=start,
-                            stop=stop,
-                        ),
-                        "speed.mp4",
-                    )
+                result = await self._run_pipeline_special_effect(
+                    ctx, img_data, "speed", normalized
+                )
+                if result.filename == "speed.mp4":
                     result = await _finalize_pipeline_result(result, image_str)
-                elif probe.has_audio:
-                    result = EffectResult(
-                        await _speed_audio(
-                            img_data,
-                            speed_val,
-                            start=start,
-                            stop=stop,
-                        ),
-                        "speed.mp3",
-                        displayable=False,
-                    )
-                else:
-                    raise ValueError("Speed requires video, GIF, or audio media.")
             except ValueError as error:
                 raise commands.BadArgument(str(error)) from error
 
             await self._send_effect_result(
                 ctx,
                 result,
-                started=started,
                 note="; ".join(adjustments),
             )
 
@@ -5282,7 +5104,7 @@ class Images(Cog):
         extras={"usage": "<media> [-speed 1 -axis y -rotation 0 -clockwise]"},
     )
     async def globe(self, ctx: Context, *, argument: str = "") -> None:
-        """Wrap a User/Emoji/Media URL around a rotating globe.
+        """Wrap an image around a spinning globe.
 
         -# -speed        Change the rotation speed. Defaults to 1.
         -# -axis         Rotate around the x, y, or z axis. Defaults to y.
@@ -5297,7 +5119,7 @@ class Images(Cog):
         extras={"usage": "<media> [-tilt 15 -zoom 1.5 -speed 1 -clockwise]"},
     )
     async def spin3d(self, ctx: Context, *, argument: str = "") -> None:
-        """Spin a User/Emoji/Media URL in 3D space.
+        """Spin an image in 3D.
 
         -# -tilt         Change the vertical tilt. Defaults to 15.
         -# -zoom         Change the media zoom. Defaults to 1.5.
@@ -5319,7 +5141,7 @@ class Images(Cog):
         user: Optional[discord.User] = None,
         attachment: Optional[discord.Attachment] = None,
     ) -> None:
-        """Add a caption to a User/Emoji/Media URL."""
+        """Add a caption."""
         await self._caption_effect(
             ctx,
             text=text,
@@ -5333,7 +5155,10 @@ class Images(Cog):
         extras={"usage": "<media> <speed> [-start 0 -stop 0]"},
     )
     async def speed(self, ctx: Context, *, input: str = "") -> None:
-        """Change a User/Emoji/Media URL from -5 to -1 (slower) or 1 to 5 (faster)."""
+        """Slow down or speed up playback.
+
+        Use `2` for double speed or `-2` for half speed.
+        """
         await self._speed_effect(ctx, input=input)
 
     @commands.command(
@@ -5341,57 +5166,36 @@ class Images(Cog):
         extras={"usage": "<media> [-preserve-transparency]"},
     )
     async def invert(self, ctx: Context, *, argument: str = "") -> None:
-        """Invert the colors of a User/Emoji/Media URL.
+        """Invert the colors.
 
         -# -preserve-transparency    Keep transparent backgrounds transparent.
         """
         if await self._studio_variant(ctx, "invert", argument):
             return
-        media, options = _parse_effect_flags(
-            argument,
-            switches={
-                "preserve_transparency": (
-                    "preserve-transparency",
-                    "preserve",
-                    "transparent",
-                    "keep-alpha",
-                    "pt",
-                )
-            },
-        )
-        await self._apply_image_effect(ctx, "invert", source=media, **options)
+        await self._parsed_effect(ctx, "invert", argument)
 
     @commands.command(
         name="spin",
         extras={"usage": "<media> [-speed 1 -clockwise]"},
     )
     async def spin(self, ctx: Context, *, argument: str = "") -> None:
-        """Rotate a User/Emoji/Media URL in a flat animated loop.
+        """Spin an image in a loop.
 
         -# -speed        Change the rotation speed. Defaults to 1.
         -# -clockwise    Rotate clockwise instead of counterclockwise.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values={"speed": (("s",), float, 1.0)},
-            switches={"clockwise": ("c",)},
-        )
-        await self._apply_image_effect(ctx, "spin", source=media, **options)
+        await self._parsed_effect(ctx, "spin", argument)
 
     @commands.command(
         name="magik",
         extras={"usage": "<media> [-strength 20]"},
     )
     async def magik(self, ctx: Context, *, argument: str = "") -> None:
-        """Distort a User/Emoji/Media URL with a liquid effect.
+        """Add a liquid distortion.
 
         -# -strength    Change the distortion strength. Defaults to 20.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values={"strength": (("amount", "s"), float, 20.0)},
-        )
-        await self._apply_image_effect(ctx, "magik", source=media, **options)
+        await self._parsed_effect(ctx, "magik", argument)
 
     @commands.command(
         name="amagik",
@@ -5399,26 +5203,19 @@ class Images(Cog):
         extras={"usage": "<media> [-strength 20 -speed 1]"},
     )
     async def amagik(self, ctx: Context, *, argument: str = "") -> None:
-        """Animate a liquid distortion over a User/Emoji/Media URL.
+        """Add an animated liquid distortion.
 
         -# -strength    Change the distortion strength. Defaults to 20.
         -# -speed       Change the animation speed. Defaults to 1.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values={
-                "strength": (("amount",), float, 20.0),
-                "speed": (("s",), float, 1.0),
-            },
-        )
-        await self._apply_image_effect(ctx, "gifmagik", source=media, **options)
+        await self._parsed_effect(ctx, "gifmagik", argument)
 
     @commands.command(
         name="flip",
         extras={"usage": "<media> [-horizontal | -vertical]"},
     )
     async def flip(self, ctx: Context, *, argument: str = "") -> None:
-        """Flip a User/Emoji/Media URL horizontally or vertically.
+        """Flip horizontally or vertically.
 
         -# -horizontal    Flip the media horizontally. This is the default.
         -# -vertical      Flip the media vertically.
@@ -5443,46 +5240,28 @@ class Images(Cog):
         extras={"usage": "<media> [-speed 1 -axis y -rotation 0 -clockwise]"},
     )
     async def cube(self, ctx: Context, *, argument: str = "") -> None:
-        """Wrap a User/Emoji/Media URL around a rotating cube.
+        """Wrap an image around a spinning cube.
 
         -# -speed        Change the rotation speed. Defaults to 1.
         -# -axis         Rotate around the x, y, or z axis. Defaults to y.
         -# -rotation     Set the starting rotation in degrees. Defaults to 0.
         -# -clockwise    Rotate clockwise instead of counterclockwise.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values={
-                "speed": (("s",), float, 1.0),
-                "axis": (("a",), str, "y"),
-                "rotation": (("rotate", "r"), float, 0.0),
-            },
-            switches={"clockwise": ("c",)},
-        )
-        await self._apply_image_effect(ctx, "cube", source=media, **options)
+        await self._parsed_effect(ctx, "cube", argument)
 
     @commands.command(
         name="pyramid",
         extras={"usage": "<media> [-speed 1 -axis y -rotation 0 -clockwise]"},
     )
     async def pyramid(self, ctx: Context, *, argument: str = "") -> None:
-        """Wrap a User/Emoji/Media URL around a rotating pyramid.
+        """Wrap an image around a spinning pyramid.
 
         -# -speed        Change the rotation speed. Defaults to 1.
         -# -axis         Rotate around the x, y, or z axis. Defaults to y.
         -# -rotation     Set the starting rotation in degrees. Defaults to 0.
         -# -clockwise    Rotate clockwise instead of counterclockwise.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values={
-                "speed": (("s",), float, 1.0),
-                "axis": (("a",), str, "y"),
-                "rotation": (("rotate", "r"), float, 0.0),
-            },
-            switches={"clockwise": ("c",)},
-        )
-        await self._apply_image_effect(ctx, "pyramid", source=media, **options)
+        await self._parsed_effect(ctx, "pyramid", argument)
 
     @commands.command(
         name="blur",
@@ -5491,7 +5270,7 @@ class Images(Cog):
         },
     )
     async def blur(self, ctx: Context, *, argument: str = "") -> None:
-        """Blur a User/Emoji/Media URL.
+        """Blur an image or video.
 
         -# -radius    Change the blur strength. Defaults to 5.
         -# -type      Choose gaussian, box, motion or pixel.
@@ -5501,36 +5280,19 @@ class Images(Cog):
         """
         if await self._studio_variant(ctx, "blur", argument):
             return
-        media, options = _parse_effect_flags(
-            argument,
-            values=PIPELINE_EFFECTS["blur"][1],
-        )
-        await self._apply_image_effect(ctx, "blur", source=media, **options)
+        await self._parsed_effect(ctx, "blur", argument)
 
     @commands.command(
         name="deepfry",
         extras={"usage": "<media> [-intensity 1] [-preserve-transparency]"},
     )
     async def deepfry(self, ctx: Context, *, argument: str = "") -> None:
-        """Deep-fry a User/Emoji/Media URL.
+        """Deep-fry an image or video.
 
         -# -intensity                Change the effect intensity. Defaults to 1.
         -# -preserve-transparency    Keep transparent backgrounds transparent.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values={"intensity": (("amount", "i"), float, 1.0)},
-            switches={
-                "preserve_transparency": (
-                    "preserve-transparency",
-                    "preserve",
-                    "transparent",
-                    "keep-alpha",
-                    "pt",
-                )
-            },
-        )
-        await self._apply_image_effect(ctx, "deepfry", source=media, **options)
+        await self._parsed_effect(ctx, "deepfry", argument)
 
     @commands.command(
         name="grayscale",
@@ -5538,23 +5300,11 @@ class Images(Cog):
         extras={"usage": "<media> [-preserve-transparency]"},
     )
     async def grayscale(self, ctx: Context, *, argument: str = "") -> None:
-        """Convert a User/Emoji/Media URL to grayscale.
+        """Turn the colors to grayscale.
 
         -# -preserve-transparency    Keep transparent backgrounds transparent.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            switches={
-                "preserve_transparency": (
-                    "preserve-transparency",
-                    "preserve",
-                    "transparent",
-                    "keep-alpha",
-                    "pt",
-                )
-            },
-        )
-        await self._apply_image_effect(ctx, "grayscale", source=media, **options)
+        await self._parsed_effect(ctx, "grayscale", argument)
 
     @commands.command(
         name="jpeg",
@@ -5562,30 +5312,22 @@ class Images(Cog):
         extras={"usage": "<media> [-quality 8]"},
     )
     async def jpeg(self, ctx: Context, *, argument: str = "") -> None:
-        """Make a User/Emoji/Media URL look heavily JPEG-compressed.
+        """Add heavy JPEG compression.
 
         -# -quality    Change the JPEG quality from 1 to 50. Defaults to 8.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values={"quality": (("q",), int, 8)},
-        )
-        await self._apply_image_effect(ctx, "jpeg", source=media, **options)
+        await self._parsed_effect(ctx, "jpeg", argument)
 
     @commands.command(
         name="swirl",
         extras={"usage": "<media> [-strength 180]"},
     )
     async def swirl(self, ctx: Context, *, argument: str = "") -> None:
-        """Swirl a User/Emoji/Media URL.
+        """Add a swirl.
 
         -# -strength    Change the swirl in degrees. Defaults to 180.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values={"strength": (("degrees", "s"), float, 180.0)},
-        )
-        await self._apply_image_effect(ctx, "swirl", source=media, **options)
+        await self._parsed_effect(ctx, "swirl", argument)
 
     @commands.command(
         name="aswirl",
@@ -5593,31 +5335,22 @@ class Images(Cog):
         extras={"usage": "<media> [-strength 180 -speed 1]"},
     )
     async def aswirl(self, ctx: Context, *, argument: str = "") -> None:
-        """Wind up a swirling distortion across a User/Emoji/Media URL.
+        """Animate a swirl.
 
         -# -strength    Change the swirl in degrees. Defaults to 180.
         -# -speed       Change the animation speed. Defaults to 1.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values={
-                "strength": (("degrees",), float, 180.0),
-                "speed": (("s",), float, 1.0),
-            },
-        )
-        await self._apply_image_effect(ctx, "gifswirl", source=media, **options)
+        await self._parsed_effect(ctx, "gifswirl", argument)
 
     @commands.command(name="hallway", extras={"usage": "<media>"})
     async def hallway(self, ctx: Context, *, argument: str = "") -> None:
-        """Animate a User/Emoji/Media URL into a hallway effect."""
-        await self._parsed_effect(ctx, "hallway", argument)
+        """Create an endless hallway."""
+        await self._parsed_effect(ctx, "hallway", argument, values={})
 
     @commands.command(name="parallax", extras={"usage": "<media> [-speed 1]"})
     async def parallax(self, ctx: Context, *, argument: str = "") -> None:
-        """Add a moving parallax effect to a User/Emoji/Media URL."""
-        await self._parsed_effect(
-            ctx, "parallax", argument, values={"speed": (("s",), float, 1.0)}
-        )
+        """Add a moving parallax effect."""
+        await self._parsed_effect(ctx, "parallax", argument)
 
     @commands.command(
         name="huerotate",
@@ -5625,22 +5358,17 @@ class Images(Cog):
         extras={"usage": "<media> [-degrees 180]"},
     )
     async def huerotate(self, ctx: Context, *, argument: str = "") -> None:
-        """Rotate the colors of a User/Emoji/Media URL.
+        """Shift the colors.
 
         -# -degrees    Change the hue rotation. Defaults to 180.
         """
         if await self._studio_variant(ctx, "huerotate", argument):
             return
-        await self._parsed_effect(
-            ctx,
-            "huerotate",
-            argument,
-            values={"degrees": (("angle", "d"), float, 180.0)},
-        )
+        await self._parsed_effect(ctx, "huerotate", argument)
 
     @commands.command(name="zoom", extras={"usage": "<media> [amount|forever]"})
     async def zoom(self, ctx: Context, *, argument: str = "") -> None:
-        """Zoom a User/Emoji/Media URL, or loop the zoom forever.
+        """Zoom in once or on a loop.
 
         -# -amount     Change the zoom factor. Defaults to 2.
         -# -forever    Keep the zoom looping back and forth.
@@ -5675,38 +5403,27 @@ class Images(Cog):
 
     @commands.command(name="squishy", extras={"usage": "<media> [-amount 0.18]"})
     async def squishy(self, ctx: Context, *, argument: str = "") -> None:
-        """Make a User/Emoji/Media URL pulse and squash."""
+        """Add a pulsing squash effect."""
         if await self._studio_variant(ctx, "squishy", argument):
             return
-        await self._parsed_effect(
-            ctx,
-            "squishy",
-            argument,
-            values={"amount": (("strength", "a"), float, 0.18)},
-        )
+        await self._parsed_effect(ctx, "squishy", argument)
 
     @commands.command(name="glitch", extras={"usage": "<media> [-amount 12]"})
     async def glitch(self, ctx: Context, *, argument: str = "") -> None:
-        """Add a glitch effect to a User/Emoji/Media URL."""
-        await self._parsed_effect(
-            ctx, "glitch", argument, values={"amount": (("strength", "a"), float, 12.0)}
-        )
+        """Add a glitch effect."""
+        await self._parsed_effect(ctx, "glitch", argument)
 
     @commands.command(name="tremble", extras={"usage": "<media> [-amount 8]"})
     async def tremble(self, ctx: Context, *, argument: str = "") -> None:
-        """Make a User/Emoji/Media URL tremble."""
-        await self._parsed_effect(
-            ctx, "tremble", argument, values={"amount": (("strength", "a"), float, 8.0)}
-        )
+        """Add a shaking effect."""
+        await self._parsed_effect(ctx, "tremble", argument)
 
     @commands.command(name="quilt", extras={"usage": "<media> [-tiles 3]"})
     async def quilt(self, ctx: Context, *, argument: str = "") -> None:
-        """Turn a User/Emoji/Media URL into a tiled quilt."""
+        """Turn an image into a tiled quilt."""
         if await self._studio_variant(ctx, "quilt", argument):
             return
-        await self._parsed_effect(
-            ctx, "quilt", argument, values={"tiles": (("grid", "t"), int, 3)}
-        )
+        await self._parsed_effect(ctx, "quilt", argument)
 
     @commands.command(
         name="removebars",
@@ -5714,12 +5431,11 @@ class Images(Cog):
         extras={"usage": "<media>"},
     )
     async def remove_bars(self, ctx: Context, *, argument: str = "") -> None:
-        """Remove black bars from a User/Emoji/Media URL.
+        """Remove black bars.
 
         Crops the whole media. Trim it first to process a specific section.
         """
-        media, options = _parse_effect_flags(argument)
-        await self._apply_image_effect(ctx, "removebars", source=media, **options)
+        await self._parsed_effect(ctx, "removebars", argument)
 
     @commands.command(
         name="removecaption",
@@ -5727,35 +5443,32 @@ class Images(Cog):
         extras={"usage": "<media>"},
     )
     async def remove_caption(self, ctx: Context, *, argument: str = "") -> None:
-        """Remove caption bars from a User/Emoji/Media URL.
+        """Remove caption bars.
 
         Crops the whole media. Trim it first to process a specific section.
         """
-        media, options = _parse_effect_flags(argument)
-        await self._apply_image_effect(ctx, "removecaption", source=media, **options)
+        await self._parsed_effect(ctx, "removecaption", argument)
 
     @commands.group(name="remove", invoke_without_command=True)
     async def remove_group(self, ctx: Context) -> None:
-        """Remove bars or captions from a User/Emoji/Media URL."""
+        """Remove black bars or captions."""
         await ctx.send_help(ctx.command)
 
     @remove_group.command(name="bars", extras={"usage": "<media>"})
     async def remove_group_bars(self, ctx: Context, *, argument: str = "") -> None:
-        """Remove black bars from a User/Emoji/Media URL.
+        """Remove black bars.
 
         Crops the whole media. Trim it first to process a specific section.
         """
-        media, options = _parse_effect_flags(argument)
-        await self._apply_image_effect(ctx, "removebars", source=media, **options)
+        await self._parsed_effect(ctx, "removebars", argument)
 
     @remove_group.command(name="caption", extras={"usage": "<media>"})
     async def remove_group_caption(self, ctx: Context, *, argument: str = "") -> None:
-        """Remove caption bars from a User/Emoji/Media URL.
+        """Remove caption bars.
 
         Crops the whole media. Trim it first to process a specific section.
         """
-        media, options = _parse_effect_flags(argument)
-        await self._apply_image_effect(ctx, "removecaption", source=media, **options)
+        await self._parsed_effect(ctx, "removecaption", argument)
 
     @remove_group.group(name="outro", invoke_without_command=True)
     async def remove_group_outro(self, ctx: Context) -> None:
@@ -5769,7 +5482,7 @@ class Images(Cog):
         *,
         media: str = "",
     ) -> None:
-        """Detect and remove a TikTok outro from a User/Emoji/Media URL."""
+        """Remove the TikTok outro."""
         await self._apply_video_effect(ctx, "removeoutrotiktok", source=media)
 
     @remove_group_outro.command(name="reels", extras={"usage": "<media>"})
@@ -5779,7 +5492,7 @@ class Images(Cog):
         *,
         media: str = "",
     ) -> None:
-        """Detect and remove a Reels outro from a User/Emoji/Media URL."""
+        """Remove the Reels outro."""
         await self._apply_video_effect(ctx, "removeoutroreels", source=media)
 
     @commands.command(
@@ -5788,30 +5501,26 @@ class Images(Cog):
         extras={"usage": "<media> [-amount 2]"},
     )
     async def enlarge(self, ctx: Context, *, argument: str = "") -> None:
-        """Enlarge a User/Emoji/Media URL with a preset scale."""
-        await self._parsed_effect(
-            ctx, "enlarge", argument, values={"amount": (("factor", "s"), float, 2.0)}
-        )
+        """Enlarge an image by a preset amount."""
+        await self._parsed_effect(ctx, "enlarge", argument)
 
     @commands.command(name="falsecolor", extras={"usage": "<media> [-start 0 -stop 0]"})
     async def falsecolor(self, ctx: Context, *, argument: str = "") -> None:
-        """Apply a false-color palette to a User/Emoji/Media URL.
+        """Apply a false-color palette.
 
         -# -start   Start the effect at this time in seconds.
         -# -stop    Stop the effect at this time in seconds.
         """
-        media, options = _parse_effect_flags(argument)
-        await self._apply_image_effect(ctx, "falsecolor", source=media, **options)
+        await self._parsed_effect(ctx, "falsecolor", argument)
 
     @commands.command(name="watercolor", extras={"usage": "<media> [-start 0 -stop 0]"})
     async def watercolor(self, ctx: Context, *, argument: str = "") -> None:
-        """Give a User/Emoji/Media URL a watercolor look.
+        """Add a watercolor effect.
 
         -# -start   Start the effect at this time in seconds.
         -# -stop    Stop the effect at this time in seconds.
         """
-        media, options = _parse_effect_flags(argument)
-        await self._apply_image_effect(ctx, "watercolor", source=media, **options)
+        await self._parsed_effect(ctx, "watercolor", argument)
 
     @commands.command(
         name="oilpaint",
@@ -5819,21 +5528,20 @@ class Images(Cog):
         extras={"usage": "<media> [-start 0 -stop 0] [-animate] [-reverse] [-loop]"},
     )
     async def oilpaint(self, ctx: Context, *, argument: str = "") -> None:
-        """Give a User/Emoji/Media URL an oil-paint look.
+        """Add an oil painting effect.
 
         -# -start   Start the effect at this time in seconds.
         -# -stop    Stop the effect at this time in seconds.
         """
         if await self._studio_variant(ctx, "oilpaint", argument):
             return
-        media, options = _parse_effect_flags(argument)
-        await self._apply_image_effect(ctx, "oilpaint", source=media, **options)
+        await self._parsed_effect(ctx, "oilpaint", argument)
 
     @commands.command(
         name="random", extras={"usage": "<media> [-start 0 -stop 0] [-fullrandom]"}
     )
     async def random_effect(self, ctx: Context, *, argument: str = "") -> None:
-        """Apply a random compatible effect to a User/Emoji/Media URL.
+        """Apply a random effect.
 
         -# -fullrandom   Randomize the settings too, including generated animations.
         -# -start   Start the effect at this time in seconds.
@@ -5866,7 +5574,7 @@ class Images(Cog):
         name="meme", extras={"usage": "<text> [media] [-scale 5 [bottom-scale]]"}
     )
     async def meme(self, ctx: Context, *, argument: str = "") -> None:
-        """Add impact-style top and bottom text to a User/Emoji/Media URL.
+        """Add meme text at the top and bottom.
 
         Text and media may be supplied in either order. Use `|` to split top
         and bottom text, or quote the full caption to keep it on one line.
@@ -5885,19 +5593,12 @@ class Images(Cog):
         extras={"usage": "<media> [-amount 8 -speed 1]"},
     )
     async def wiggle(self, ctx: Context, *, argument: str = "") -> None:
-        """Make a User/Emoji/Media URL wiggle.
+        """Add a wiggle effect.
 
         -# -amount    Change how far the media moves. Defaults to 8.
         -# -speed     Change the animation speed. Defaults to 1.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values={
-                "amount": (("strength",), float, 8.0),
-                "speed": (("s",), float, 1.0),
-            },
-        )
-        await self._apply_image_effect(ctx, "wiggle", source=media, **options)
+        await self._parsed_effect(ctx, "wiggle", argument)
 
     async def _parsed_effect(
         self,
@@ -5905,15 +5606,19 @@ class Images(Cog):
         effect: str,
         argument: str,
         *,
-        values: dict[str, tuple[tuple[str, ...], type, Any]] | None = None,
-        switches: dict[str, tuple[str, ...]] | None = None,
+        values: PipelineFlagValues | None = None,
+        switches: PipelineFlagSwitches | None = None,
     ) -> None:
+        engine, default_values, default_switches = PIPELINE_EFFECTS[effect]
         media, options = _parse_effect_flags(
             argument,
-            values=values,
-            switches=switches,
+            values=default_values if values is None else values,
+            switches=default_switches if switches is None else switches,
         )
-        await self._apply_image_effect(ctx, effect, source=media, **options)
+        apply = (
+            self._apply_video_effect if engine == "video" else self._apply_image_effect
+        )
+        await apply(ctx, effect, source=media, **options)
 
     @commands.command(
         name="lag",
@@ -5925,7 +5630,7 @@ class Images(Cog):
         },
     )
     async def lag(self, ctx: Context, *, argument: str = "") -> None:
-        """Make a User/Emoji/Media URL lag at randomized moments.
+        """Make playback lag at random.
 
         -# -method    Pick random, freeze, stutter, drop, or jitter.
         -# -multi     Combine more than one lag method.
@@ -5975,8 +5680,7 @@ class Images(Cog):
             await cast(Callable[..., Awaitable[Any]], shuffle_queue)(ctx)
             return
 
-        media, options = _parse_effect_flags(argument)
-        await self._apply_image_effect(ctx, "shuffle", source=media, **options)
+        await self._parsed_effect(ctx, "shuffle", argument)
 
     @commands.command(
         name="average-colors",
@@ -6014,50 +5718,27 @@ class Images(Cog):
         extras={"usage": "<media> [-color #5865f2 -amount 0.35]"},
     )
     async def tint(self, ctx: Context, *, argument: str = "") -> None:
-        """Tint a User/Emoji/Media URL with a CSS color or hex value."""
-        await self._parsed_effect(
-            ctx,
-            "tint",
-            argument,
-            values={
-                "color": (("c",), str, "#5865f2"),
-                "amount": (("strength", "a"), float, 0.35),
-            },
-        )
+        """Tint with a color name or hex code."""
+        await self._parsed_effect(ctx, "tint", argument)
 
     @commands.command(name="implode", extras={"usage": "<media> [-strength 0.5]"})
     async def implode(self, ctx: Context, *, argument: str = "") -> None:
-        """Pull a User/Emoji/Media URL inward toward its center."""
+        """Pull the image toward the center."""
         if await self._studio_variant(ctx, "implode", argument):
             return
-        await self._parsed_effect(
-            ctx,
-            "implode",
-            argument,
-            values={"strength": (("amount", "s"), float, 0.5)},
-        )
+        await self._parsed_effect(ctx, "implode", argument)
 
     @commands.command(name="explode", extras={"usage": "<media> [-strength 0.5]"})
     async def explode(self, ctx: Context, *, argument: str = "") -> None:
-        """Push a User/Emoji/Media URL outward from its center."""
+        """Push the image out from the center."""
         if await self._studio_variant(ctx, "explode", argument):
             return
-        await self._parsed_effect(
-            ctx,
-            "explode",
-            argument,
-            values={"strength": (("amount", "s"), float, 0.5)},
-        )
+        await self._parsed_effect(ctx, "explode", argument)
 
     @commands.command(name="sharpen", extras={"usage": "<media> [-amount 2]"})
     async def sharpen(self, ctx: Context, *, argument: str = "") -> None:
-        """Sharpen a User/Emoji/Media URL."""
-        await self._parsed_effect(
-            ctx,
-            "sharpen",
-            argument,
-            values={"amount": (("strength", "a"), float, 2.0)},
-        )
+        """Sharpen an image or video."""
+        await self._parsed_effect(ctx, "sharpen", argument)
 
     @commands.command(
         name="legoify",
@@ -6065,61 +5746,33 @@ class Images(Cog):
         extras={"usage": "<media> [-size 12]"},
     )
     async def legoify(self, ctx: Context, *, argument: str = "") -> None:
-        """Turn a User/Emoji/Media URL into a grid of Lego-like studs."""
-        await self._parsed_effect(
-            ctx,
-            "legoify",
-            argument,
-            values={"size": (("block", "s"), int, 12)},
-        )
+        """Recreate an image with Lego studs."""
+        await self._parsed_effect(ctx, "legoify", argument)
 
     @commands.command(
         name="bounce",
         extras={"usage": "<media> [-amount 20 -speed 1]"},
     )
     async def bounce(self, ctx: Context, *, argument: str = "") -> None:
-        """Bounce a User/Emoji/Media URL in an animated loop."""
-        await self._parsed_effect(
-            ctx,
-            "bounce",
-            argument,
-            values={
-                "amount": (("height", "a"), float, 20.0),
-                "speed": (("s",), float, 1.0),
-            },
-        )
+        """Make an image bounce in a loop."""
+        await self._parsed_effect(ctx, "bounce", argument)
 
     @commands.command(name="fisheye", extras={"usage": "<media> [-strength 0.65]"})
     async def fisheye(self, ctx: Context, *, argument: str = "") -> None:
-        """Apply a fisheye distortion to a User/Emoji/Media URL."""
-        await self._parsed_effect(
-            ctx,
-            "fisheye",
-            argument,
-            values={"strength": (("amount", "s"), float, 0.65)},
-        )
+        """Add a fisheye effect."""
+        await self._parsed_effect(ctx, "fisheye", argument)
 
     @commands.command(name="sepia", extras={"usage": "<media> [-amount 1]"})
     async def sepia(self, ctx: Context, *, argument: str = "") -> None:
-        """Apply a sepia effect to a User/Emoji/Media URL."""
-        await self._parsed_effect(
-            ctx,
-            "sepia",
-            argument,
-            values={"amount": (("strength", "a"), float, 1.0)},
-        )
+        """Add a sepia tint."""
+        await self._parsed_effect(ctx, "sepia", argument)
 
     @commands.command(name="pixelate", extras={"usage": "<media> [-size 12]"})
     async def pixelate(self, ctx: Context, *, argument: str = "") -> None:
-        """Pixelate a User/Emoji/Media URL."""
+        """Pixelate an image or video."""
         if await self._studio_variant(ctx, "pixelate", argument):
             return
-        await self._parsed_effect(
-            ctx,
-            "pixelate",
-            argument,
-            values={"size": (("block", "s"), int, 12)},
-        )
+        await self._parsed_effect(ctx, "pixelate", argument)
 
     @commands.command(
         name="slidein",
@@ -6127,16 +5780,8 @@ class Images(Cog):
         extras={"usage": "<media> [-direction left -duration 1]"},
     )
     async def slide_in(self, ctx: Context, *, argument: str = "") -> None:
-        """Slide a User/Emoji/Media URL into frame."""
-        await self._parsed_effect(
-            ctx,
-            "slidein",
-            argument,
-            values={
-                "direction": (("dir",), str, "left"),
-                "duration": (("d",), float, 1.0),
-            },
-        )
+        """Slide into frame."""
+        await self._parsed_effect(ctx, "slidein", argument)
 
     @commands.command(
         name="slideout",
@@ -6144,26 +5789,13 @@ class Images(Cog):
         extras={"usage": "<media> [-direction left -duration 1]"},
     )
     async def slide_out(self, ctx: Context, *, argument: str = "") -> None:
-        """Slide a User/Emoji/Media URL out of frame."""
-        await self._parsed_effect(
-            ctx,
-            "slideout",
-            argument,
-            values={
-                "direction": (("dir",), str, "left"),
-                "duration": (("d",), float, 1.0),
-            },
-        )
+        """Slide out of frame."""
+        await self._parsed_effect(ctx, "slideout", argument)
 
     @commands.command(name="vignette", extras={"usage": "<media> [-amount 0.65]"})
     async def vignette(self, ctx: Context, *, argument: str = "") -> None:
-        """Darken the edges of a User/Emoji/Media URL."""
-        await self._parsed_effect(
-            ctx,
-            "vignette",
-            argument,
-            values={"amount": (("strength", "a"), float, 0.65)},
-        )
+        """Darken the edges."""
+        await self._parsed_effect(ctx, "vignette", argument)
 
     @commands.command(
         name="resize",
@@ -6171,7 +5803,7 @@ class Images(Cog):
         extras={"usage": "<media> [-scale 1 -ratio 16:9]"},
     )
     async def resize(self, ctx: Context, *, argument: str = "") -> None:
-        """Resize a User/Emoji/Media URL.
+        """Resize an image or video.
 
         -# -scale  Scale both dimensions by a multiplier.
         -# -ratio  Crop to an aspect ratio such as 16:9.
@@ -6181,11 +5813,7 @@ class Images(Cog):
             return
         media, options = _parse_effect_flags(
             argument,
-            values={
-                "scale": (("s",), float, 1.0),
-                "ratio": (("aspect", "r"), str, ""),
-                "size": (("dimensions", "dim"), str, ""),
-            },
+            values=PIPELINE_EFFECTS["resize"][1],
         )
         if not options["size"]:
             tokens = shlex.split(media)
@@ -6210,7 +5838,7 @@ class Images(Cog):
         },
     )
     async def text_effect(self, ctx: Context, *, argument: str = "") -> None:
-        """Add styled Unicode and emoji text to a User/Emoji/Media URL.
+        """Add styled text and emojis.
 
         -# -text      Text to draw, including Unicode or Discord emoji.
         -# -font      One of the bundled font family names.
@@ -6239,7 +5867,7 @@ class Images(Cog):
         },
     )
     async def combine_effect(self, ctx: Context, *, argument: str = "") -> None:
-        """Combine two User/Emoji/Media URLs on one extended canvas.
+        """Combine two files on one canvas.
 
         -# -second    The second item to place beside the first.
         -# -position  Place it at top, bottom, left, or right.
@@ -6260,23 +5888,13 @@ class Images(Cog):
 
     @commands.command(name="distort", extras={"usage": "<media> [-amount 0.25]"})
     async def distort(self, ctx: Context, *, argument: str = "") -> None:
-        """Shear and distort a User/Emoji/Media URL."""
-        await self._parsed_effect(
-            ctx,
-            "distort",
-            argument,
-            values={"amount": (("strength", "a"), float, 0.25)},
-        )
+        """Skew an image or video."""
+        await self._parsed_effect(ctx, "distort", argument)
 
     @commands.command(name="grain", extras={"usage": "<media> [-amount 20]"})
     async def grain(self, ctx: Context, *, argument: str = "") -> None:
-        """Add monochrome grain to a User/Emoji/Media URL."""
-        await self._parsed_effect(
-            ctx,
-            "grain",
-            argument,
-            values={"amount": (("strength", "a"), float, 20.0)},
-        )
+        """Add film grain."""
+        await self._parsed_effect(ctx, "grain", argument)
 
     @commands.command(
         name="rotate",
@@ -6284,143 +5902,96 @@ class Images(Cog):
         extras={"usage": "<media> [-degrees 90]"},
     )
     async def rotate(self, ctx: Context, *, argument: str = "") -> None:
-        """Rotate a User/Emoji/Media URL by a number of degrees."""
+        """Rotate by a chosen angle."""
         if await self._studio_variant(ctx, "rotate", argument):
             return
-        await self._parsed_effect(
-            ctx,
-            "rotate",
-            argument,
-            values={"degrees": (("angle", "d"), float, 90.0)},
-        )
+        await self._parsed_effect(ctx, "rotate", argument)
 
     @commands.command(name="noise", extras={"usage": "<media> [-amount 20]"})
     async def noise(self, ctx: Context, *, argument: str = "") -> None:
-        """Add colored noise to a User/Emoji/Media URL."""
-        await self._parsed_effect(
-            ctx,
-            "noise",
-            argument,
-            values={"amount": (("strength", "a"), float, 20.0)},
-        )
+        """Add colored noise."""
+        await self._parsed_effect(ctx, "noise", argument)
 
     @commands.command(name="brightness", extras={"usage": "<media> [-amount 1]"})
     async def brightness(self, ctx: Context, *, argument: str = "") -> None:
-        """Adjust the brightness of a User/Emoji/Media URL."""
-        await self._parsed_effect(
-            ctx,
-            "brightness",
-            argument,
-            values={"amount": (("value", "a"), float, 1.0)},
-        )
+        """Adjust brightness."""
+        await self._parsed_effect(ctx, "brightness", argument)
 
     @commands.command(name="contrast", extras={"usage": "<media> [-amount 1]"})
     async def contrast(self, ctx: Context, *, argument: str = "") -> None:
-        """Adjust the contrast of a User/Emoji/Media URL."""
-        await self._parsed_effect(
-            ctx,
-            "contrast",
-            argument,
-            values={"amount": (("value", "a"), float, 1.0)},
-        )
+        """Adjust contrast."""
+        await self._parsed_effect(ctx, "contrast", argument)
 
     @commands.command(name="saturation", extras={"usage": "<media> [-amount 1]"})
     async def saturation(self, ctx: Context, *, argument: str = "") -> None:
-        """Adjust the saturation of a User/Emoji/Media URL."""
-        await self._parsed_effect(
-            ctx,
-            "saturation",
-            argument,
-            values={"amount": (("value", "a"), float, 1.0)},
-        )
+        """Adjust color intensity."""
+        await self._parsed_effect(ctx, "saturation", argument)
 
     @commands.command(name="exposure", extras={"usage": "<media> [-stops 0]"})
     async def exposure(self, ctx: Context, *, argument: str = "") -> None:
-        """Adjust the exposure of a User/Emoji/Media URL."""
-        await self._parsed_effect(
-            ctx,
-            "exposure",
-            argument,
-            values={"stops": (("amount", "s"), float, 0.0)},
-        )
+        """Adjust exposure."""
+        await self._parsed_effect(ctx, "exposure", argument)
 
     @commands.command(
         name="reverse",
         extras={"usage": "<media> [-start 0 -stop 0 -duration 0]"},
     )
     async def reverse(self, ctx: Context, *, argument: str = "") -> None:
-        """Reverse a User/Emoji/Media URL.
+        """Reverse playback.
 
         -# -start     Start reversing at this time in seconds.
         -# -stop      Stop reversing at this time in seconds.
         -# -duration  Reverse for this many seconds.
         """
-        media, options = _parse_effect_flags(argument, values=_audio_values())
-        await self._apply_video_effect(ctx, "reverse", source=media, **options)
+        await self._parsed_effect(ctx, "reverse", argument)
 
-    @commands.command(name="adhd", extras={"usage": "<media>"})
+    @commands.command(
+        name="adhd", extras={"usage": "<media> [-variation gentle|normal|strong]"}
+    )
     async def adhd(self, ctx: Context, *, media: str = "") -> None:
-        """Randomly speed up and slow down a User/Emoji/Media URL."""
-        await self._apply_video_effect(ctx, "adhd", source=media)
+        """Randomly change playback speed."""
+        await self._vary_speed(ctx, media)
+
+    async def _vary_speed(self, ctx: Context, media: str) -> None:
+        source, options = _parse_effect_flags(media, values=pipeline_flags("adhd")[0])
+        variation = options["variation"].casefold()
+        if variation and variation not in SPEED_VARIATIONS:
+            raise commands.BadArgument(
+                "Choose gentle, normal or strong speed variation."
+            )
+        await self._apply_video_effect(ctx, "adhd", source=source, variation=variation)
 
     @commands.command(
         name="convert",
         aliases=("covert",),
-        extras={"usage": "<media> [-format mp4] | <amount> <unit> [to|into] <unit>"},
+        extras={
+            "usage": "<value> [to <unit>] | [format] [media] [-format mp4]",
+            "help_category": "Tools",
+        },
     )
     async def convert_command(self, ctx: Context, *, argument: str = "") -> None:
-        """Convert media files, currencies, or measurements.
+        """Convert files, currencies, measurements, colors or times.
 
-        Media conversion accepts a User/Emoji/Media URL and can use
-        ``-format`` to choose another file format. Values can be converted
-        between supported currencies, Robux, crypto, stocks, temperatures,
-        distances, and time units, for example ``10 usd to pounds``,
-        ``1btc``, ``100 robux``, or ``5m into sec``. A bare ``100f``/``100c``
-        swaps Fahrenheit and Celsius automatically; specify a target for
-        Kelvin or another unit.
+        Try `67 mph to km/h`, `2 cups to ml`, `#5865F2 to rgb`, `22 USD to EUR`,
+        `1pm PST` (your time) or `4pm me to @friend`. Cups default to US units.
+        For files, attach up to five and use `convert png` or `convert -format gif`.
 
-        Accepted media output formats:
-        - ``mp4``, ``mov``, and ``webm`` for video.
-        - ``gif`` for images, animations, video, or an audio waveform.
-        - ``mp3``, ``wav``, ``ogg``, and ``opus`` for audio.
-        Input can be a User/Emoji/Media URL or an attachment. Video outputs
-        require video input, while audio outputs require an audio track.
-
-        -# -format    Choose the output format for media. Defaults to MP4.
+        -# -format    MP4 (default), MOV, WebM, GIF, PNG, JPG/JPEG, WebP, MP3, WAV, OGG or Opus.
+        PNG and JPG take the first frame. JPG flattens transparency onto white.
+        GIF and WebP support animation.
         """
-        conversion = parse_conversion_expression(argument)
-        if conversion is not None:
-            try:
-                async with ctx.typing():
-                    result = await convert_request(ctx, conversion)
-            except ConversionError as error:
-                raise commands.BadArgument(str(error)) from error
-            await ctx.send(result, allowed_mentions=discord.AllowedMentions.none())
+        if await _send_value_conversion(ctx, argument):
             return
 
         media, options = _parse_effect_flags(
             argument,
-            values={"format": (("f",), str, "mp4")},
+            values={"format": (("f",), str, None)},
         )
-        # The text command also accepts the concise ``convert gif`` form.
-        # Without this normalization, ``gif`` is treated as a media source
-        # and the resolver quite correctly rejects it as an unsupported URL;
-        # an attached (or replied-to) video is therefore never reached.
-        # Only consume a positional format when ``-format`` was not supplied,
-        # preserving the existing flag form and allowing URLs/filenames that
-        # happen to contain a format-like token later in the input.
-        if str(options.get("format", "mp4")).casefold() == "mp4" and media:
-            try:
-                positional = shlex.split(media)
-            except ValueError:
-                positional = []
-            if positional and positional[0].casefold() in MEDIA_OUTPUT_FORMATS:
-                options["format"] = positional[0].casefold()
-                # Keep URLs intact. ``shlex.join`` would add shell quotes
-                # around query strings, which would then become part of the
-                # media URL passed to the resolver.
-                media = " ".join(positional[1:])
-        await self._convert_effect(ctx, str(options["format"]), source=media)
+        # A leading format is shorthand for -format when no flag was supplied.
+        first, _, rest = media.partition(" ")
+        if options["format"] is None and first.casefold() in MEDIA_OUTPUT_FORMATS:
+            options["format"], media = first.casefold(), rest
+        await self._convert_effect(ctx, options["format"] or "mp4", source=media)
 
     @commands.command(
         name="togif",
@@ -6434,11 +6005,11 @@ class Images(Cog):
     @commands.command(
         name="currency",
         aliases=("money",),
-        extras={"usage": "<amount><asset> [to <asset>]"},
+        extras={"usage": "<amount><asset> [to <asset>]", "help_category": "Tools"},
     )
     async def currency_command(self, ctx: Context, *, argument: str = "") -> None:
         """Convert fiat, virtual currencies, crypto, or supported stocks to USD."""
-        conversion = parse_conversion_expression(argument)
+        conversion = _conversion_expression(argument)
         if conversion is None or conversion.kind != "currency":
             raise commands.BadArgument(
                 "Use a currency value such as `1btc`, `100 robux`, or `10 usd to eur`."
@@ -6452,7 +6023,7 @@ class Images(Cog):
 
     @commands.group(name="crop", invoke_without_command=True)
     async def crop_group(self, ctx: Context) -> None:
-        """Crop a User/Emoji/Media URL into a shape."""
+        """Crop to a shape."""
         await ctx.send_help(ctx.command)
 
     @crop_group.command(
@@ -6460,7 +6031,7 @@ class Images(Cog):
         extras={"usage": "<media> [-start 0 -stop 0]"},
     )
     async def crop_group_circle(self, ctx: Context, *, argument: str = "") -> None:
-        """Crop a User/Emoji/Media URL into a circle.
+        """Crop to a circle.
 
         -# -start   Start the effect at this time in seconds.
         -# -stop    Stop the effect at this time in seconds.
@@ -6479,7 +6050,7 @@ class Images(Cog):
         extras={"usage": "<media> [-start 0 -stop 0]"},
     )
     async def crop_group_triangle(self, ctx: Context, *, argument: str = "") -> None:
-        """Crop a User/Emoji/Media URL into a triangle.
+        """Crop to a triangle.
 
         -# -start   Start the effect at this time in seconds.
         -# -stop    Stop the effect at this time in seconds.
@@ -6495,7 +6066,7 @@ class Images(Cog):
 
     @commands.group(name="fade", invoke_without_command=True)
     async def fade_group(self, ctx: Context) -> None:
-        """Fade a User/Emoji/Media URL in or out."""
+        """Fade in or out."""
         await ctx.send_help(ctx.command)
 
     @fade_group.command(
@@ -6503,7 +6074,7 @@ class Images(Cog):
         extras={"usage": "<media> [-duration 1]"},
     )
     async def fade_group_in(self, ctx: Context, *, argument: str = "") -> None:
-        """Fade a User/Emoji/Media URL in from transparent or black."""
+        """Fade in from black or transparency."""
         await self._parsed_effect(
             ctx,
             "fadein",
@@ -6516,7 +6087,7 @@ class Images(Cog):
         extras={"usage": "<media> [-duration 1]"},
     )
     async def fade_group_out(self, ctx: Context, *, argument: str = "") -> None:
-        """Fade a User/Emoji/Media URL out to transparent or black."""
+        """Fade out to black or transparency."""
         await self._parsed_effect(
             ctx,
             "fadeout",
@@ -6526,7 +6097,7 @@ class Images(Cog):
 
     @commands.group(name="mirror", invoke_without_command=True)
     async def mirror_group(self, ctx: Context) -> None:
-        """Mirror one side of a User/Emoji/Media URL onto the other."""
+        """Mirror one side onto the other."""
         await ctx.send_help(ctx.command)
 
     @mirror_group.command(
@@ -6534,7 +6105,7 @@ class Images(Cog):
         extras={"usage": "<media> [-start 0 -stop 0]"},
     )
     async def mirror_group_bottom(self, ctx: Context, *, argument: str = "") -> None:
-        """Mirror the bottom half of a User/Emoji/Media URL.
+        """Mirror the bottom half.
 
         -# -start   Start the effect at this time in seconds.
         -# -stop    Stop the effect at this time in seconds.
@@ -6553,7 +6124,7 @@ class Images(Cog):
         extras={"usage": "<media> [-start 0 -stop 0]"},
     )
     async def mirror_group_right(self, ctx: Context, *, argument: str = "") -> None:
-        """Mirror the right half of a User/Emoji/Media URL.
+        """Mirror the right half.
 
         -# -start   Start the effect at this time in seconds.
         -# -stop    Stop the effect at this time in seconds.
@@ -6572,7 +6143,7 @@ class Images(Cog):
         extras={"usage": "<media> [-start 0 -stop 0]"},
     )
     async def mirror_group_left(self, ctx: Context, *, argument: str = "") -> None:
-        """Mirror the left half of a User/Emoji/Media URL.
+        """Mirror the left half.
 
         -# -start   Start the effect at this time in seconds.
         -# -stop    Stop the effect at this time in seconds.
@@ -6591,7 +6162,7 @@ class Images(Cog):
         extras={"usage": "<media> [-start 0 -stop 0]"},
     )
     async def mirror_group_top(self, ctx: Context, *, argument: str = "") -> None:
-        """Mirror the top half of a User/Emoji/Media URL.
+        """Mirror the top half.
 
         -# -start   Start the effect at this time in seconds.
         -# -stop    Stop the effect at this time in seconds.
@@ -6655,17 +6226,14 @@ class Images(Cog):
         extras={"usage": "<media> [-flag pride -opacity 35]"},
     )
     async def overlay_group_flag(self, ctx: Context, *, argument: str = "") -> None:
-        """Overlay a pride, country, or pirate flag on a User/Emoji/Media URL.
+        """Overlay a pride, country or pirate flag.
 
         -# -flag       Choose a pride flag, pirate flag, country name, or code.
         -# -opacity/-op Change the flag opacity from 0 to 100%. Defaults to 35.
         """
         media, options = _parse_effect_flags(
             argument,
-            values={
-                "flag": (("f",), str, "pride"),
-                "opacity": (("o", "op"), float, 35.0),
-            },
+            values=PIPELINE_EFFECTS["overlayflag"][1],
         )
         flag = str(options.pop("flag"))
         if flag == "pride" and not re.search(
@@ -6681,7 +6249,7 @@ class Images(Cog):
 
     @commands.group(name="bass", invoke_without_command=True)
     async def bass_group(self, ctx: Context) -> None:
-        """Change the bass of a User/Emoji/Media URL."""
+        """Adjust the bass."""
         await ctx.send_help(ctx.command)
 
     @bass_group.command(
@@ -6689,36 +6257,28 @@ class Images(Cog):
         extras={"usage": "<media> [-gain 12 -start 0 -stop 0 -duration 0]"},
     )
     async def bass_group_boost(self, ctx: Context, *, argument: str = "") -> None:
-        """Boost the bass of a User/Emoji/Media URL.
+        """Boost the bass.
 
         -# -gain    Change the bass gain in decibels. Defaults to 12.
         -# -start   Start the effect at this time in seconds.
         -# -stop    Stop the effect at this time in seconds.
         -# -duration  Apply the effect for this many seconds.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values=_audio_values(gain=(("amount", "g"), float, 12.0)),
-        )
-        await self._apply_video_effect(ctx, "bassboost", source=media, **options)
+        await self._parsed_effect(ctx, "bassboost", argument)
 
     @bass_group.command(
         name="lower",
         extras={"usage": "<media> [-gain 12 -start 0 -stop 0 -duration 0]"},
     )
     async def bass_group_lower(self, ctx: Context, *, argument: str = "") -> None:
-        """Lower the bass of a User/Emoji/Media URL.
+        """Reduce the bass.
 
         -# -gain    Change the bass reduction in decibels. Defaults to 12.
         -# -start   Start the effect at this time in seconds.
         -# -stop    Stop the effect at this time in seconds.
         -# -duration  Apply the effect for this many seconds.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values=_audio_values(gain=(("amount", "g"), float, 12.0)),
-        )
-        await self._apply_video_effect(ctx, "basslower", source=media, **options)
+        await self._parsed_effect(ctx, "basslower", argument)
 
     @commands.command(
         name="sound-effects",
@@ -6737,67 +6297,60 @@ class Images(Cog):
 
     @commands.group(name="audio", invoke_without_command=True)
     async def audio_group(self, ctx: Context) -> None:
-        """Apply an audio effect to a User/Emoji/Media URL."""
+        """Apply an audio effect."""
         await ctx.send_help(ctx.command)
 
-    @audio_group.command(name="adhd", extras={"usage": "<media>"})
+    @audio_group.command(
+        name="adhd", extras={"usage": "<media> [-variation gentle|normal|strong]"}
+    )
     async def audio_group_adhd(self, ctx: Context, *, media: str = "") -> None:
-        """Randomly speed up and slow down a User/Emoji/Media URL."""
-        await self._apply_video_effect(ctx, "adhd", source=media)
+        """Randomly change playback speed."""
+        await self._vary_speed(ctx, media)
 
     @audio_group.command(
         name="volume",
         extras={"usage": "<media> [-volume 1 -start 0 -stop 0 -duration 0]"},
     )
     async def audio_group_volume(self, ctx: Context, *, argument: str = "") -> None:
-        """Change the volume of a User/Emoji/Media URL.
+        """Adjust the volume.
 
         -# -volume    Change the volume multiplier. Defaults to 1.
         -# -start     Start the effect at this time in seconds.
         -# -stop      Stop the effect at this time in seconds.
         -# -duration  Apply the effect for this many seconds.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values=_audio_values(volume=(("amount", "v"), float, 1.0)),
-        )
-        await self._apply_video_effect(ctx, "volume", source=media, **options)
+        await self._parsed_effect(ctx, "volume", argument)
 
     @audio_group.command(
         name="reverse",
         extras={"usage": "<media> [-start 0 -stop 0 -duration 0]"},
     )
     async def audio_group_reverse(self, ctx: Context, *, argument: str = "") -> None:
-        """Reverse the audio of a User/Emoji/Media URL.
+        """Reverse the audio.
 
         -# -start     Start the effect at this time in seconds.
         -# -stop      Stop the effect at this time in seconds.
         -# -duration  Apply the effect for this many seconds.
         """
-        media, options = _parse_effect_flags(argument, values=_audio_values())
-        await self._apply_video_effect(ctx, "audioreverse", source=media, **options)
+        await self._parsed_effect(ctx, "audioreverse", argument)
 
     @audio_group.command(
         name="reverb",
         extras={"usage": "<media> [-room 0.5 -start 0 -stop 0 -duration 0]"},
     )
     async def audio_group_reverb(self, ctx: Context, *, argument: str = "") -> None:
-        """Add reverb to a User/Emoji/Media URL.
+        """Add reverb.
 
         -# -room    Change the reverb room size. Defaults to 0.5.
         -# -start   Start the effect at this time in seconds.
         -# -stop    Stop the effect at this time in seconds.
         -# -duration  Apply the effect for this many seconds.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values=_audio_values(room=(("amount", "r"), float, 0.5)),
-        )
-        await self._apply_video_effect(ctx, "audioreverb", source=media, **options)
+        await self._parsed_effect(ctx, "audioreverb", argument)
 
     @audio_group.command(name="extract", extras={"usage": "<media>"})
     async def audio_group_extract(self, ctx: Context, *, media: str = "") -> None:
-        """Extract audio tracks from a User/Emoji/Media URL."""
+        """Extract audio from a video."""
         await self._apply_video_effect(ctx, "extract", source=media)
 
     @audio_group.command(
@@ -6805,13 +6358,13 @@ class Images(Cog):
         extras={"usage": "<media> -audio <media>"},
     )
     async def audio_group_replace(self, ctx: Context, *, argument: str = "") -> None:
-        """Replace the audio of a User/Emoji/Media URL.
+        """Replace the audio in a video.
 
         -# -audio    The audio file that replaces the original audio.
         """
         media, options = _parse_effect_flags(
             argument,
-            values={"audio": (("second", "a"), str, "")},
+            values=PIPELINE_EFFECTS["audioreplace"][1],
         )
         second_source = str(options.pop("audio"))
         await self._apply_video_effect(
@@ -6831,7 +6384,7 @@ class Images(Cog):
         },
     )
     async def audio_group_overlay(self, ctx: Context, *, argument: str = "") -> None:
-        """Mix audio into a User/Emoji/Media URL.
+        """Mix in another audio track.
 
         -# -audio        Choose the audio or video source to mix in.
         -# -at           Place the inserted audio at this time in seconds.
@@ -6861,7 +6414,7 @@ class Images(Cog):
         aliases=("soundeffect", "sfx"),
         extras={
             "usage": (
-                "[media] [id|name|random] [-at 0 -start 0 -stop 0 "
+                "[media] [id|name|random] [-count 1 -at 0 -start 0 -stop 0 "
                 "-duration 0 -volume 1 -pitch 0 -speed 1 "
                 "-random-time true -loop -fade-in 0 -fade-out 0 -fr]"
             )
@@ -6873,9 +6426,10 @@ class Images(Cog):
         *,
         argument: str = "",
     ) -> None:
-        """Mix a bundled sound effect into a User/Emoji/Media URL.
+        """Mix one or more bundled sound effects into an image or clip.
 
         -# -effect       Choose a catalog ID, name, or random.
+        -# -count        Spread 1–24 sounds, few, several or many across the clip.
         -# -at           Place the sound at this time in seconds.
         -# -start        Trim the start of the sound effect.
         -# -stop         Stop the sound effect at this source time.
@@ -6889,11 +6443,8 @@ class Images(Cog):
         -# -fade-out     Fade the sound out for this many seconds.
         -# -fr           Randomize the sound pitch and speed.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values=PIPELINE_EFFECTS["soundeffect"][1],
-            switches=PIPELINE_EFFECTS["soundeffect"][2],
-        )
+        values, switches = pipeline_flags("soundeffect")
+        media, options = _parse_effect_flags(argument, values=values, switches=switches)
         selector = str(options.pop("effect", "random"))
         media, selector = _extract_sound_effect_selector(media, selector)
         await self._mix_sound(ctx, media, selector, options)
@@ -6902,6 +6453,11 @@ class Images(Cog):
         self, ctx: Context, media: str, selector: str, options: dict[str, Any]
     ) -> None:
         options = _prepare_sound_effect_options(options)
+        if "count" in options:
+            await self._apply_video_effect(
+                ctx, "soundeffect", source=media, selector=selector, **options
+            )
+            return
         try:
             selected = find_audio_effect(selector)
         except ValueError as error:
@@ -6921,36 +6477,28 @@ class Images(Cog):
         extras={"usage": "<media> [-amount 6 -start 0 -stop 0 -duration 0]"},
     )
     async def audio_group_destroy(self, ctx: Context, *, argument: str = "") -> None:
-        """Destroy the audio quality of a User/Emoji/Media URL.
+        """Distort the audio.
 
         -# -amount    Change how heavily the audio is destroyed. Defaults to 6.
         -# -start     Start the effect at this time in seconds.
         -# -stop      Stop the effect at this time in seconds.
         -# -duration  Apply the effect for this many seconds.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values=_audio_values(amount=(("strength", "a"), int, 6)),
-        )
-        await self._apply_video_effect(ctx, "audiodestroy", source=media, **options)
+        await self._parsed_effect(ctx, "audiodestroy", argument)
 
     @audio_group.command(
         name="compress",
         extras={"usage": "<media> [-ratio 4 -start 0 -stop 0 -duration 0]"},
     )
     async def audio_group_compress(self, ctx: Context, *, argument: str = "") -> None:
-        """Compress the audio of a User/Emoji/Media URL.
+        """Even out loud and quiet sounds.
 
         -# -ratio    Change the compression ratio. Defaults to 4.
         -# -start    Start the effect at this time in seconds.
         -# -stop     Stop the effect at this time in seconds.
         -# -duration  Apply the effect for this many seconds.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values=_audio_values(ratio=(("r",), float, 4.0)),
-        )
-        await self._apply_video_effect(ctx, "audiocompress", source=media, **options)
+        await self._parsed_effect(ctx, "audiocompress", argument)
 
     @audio_group.command(
         name="channels-combine",
@@ -6960,54 +6508,47 @@ class Images(Cog):
     async def audio_group_channels_combine(
         self, ctx: Context, *, argument: str = ""
     ) -> None:
-        """Combine the audio channels of a User/Emoji/Media URL.
+        """Combine the audio channels.
 
         -# -start     Start the effect at this time in seconds.
         -# -stop      Stop the effect at this time in seconds.
         -# -duration  Apply the effect for this many seconds.
         """
-        media, options = _parse_effect_flags(argument, values=_audio_values())
-        await self._apply_video_effect(ctx, "channelscombine", source=media, **options)
+        await self._parsed_effect(ctx, "channelscombine", argument)
 
     @audio_group.command(
         name="pitch",
         extras={"usage": "<media> [-semitones 3 -start 0 -stop 0 -duration 0]"},
     )
     async def audio_group_pitch(self, ctx: Context, *, argument: str = "") -> None:
-        """Change the pitch of a User/Emoji/Media URL.
+        """Raise or lower the pitch.
 
         -# -semitones  Change pitch from -12 to 12 semitones.
         -# -start      Start the effect at this time in seconds.
         -# -stop       Stop the effect at this time in seconds.
         -# -duration   Apply the effect for this many seconds.
         """
-        media, options = _parse_effect_flags(
-            argument,
-            values=_audio_values(semitones=(("amount", "s"), float, 3.0)),
-        )
-        await self._apply_video_effect(ctx, "audiopitch", source=media, **options)
+        await self._parsed_effect(ctx, "audiopitch", argument)
 
     @audio_group.command(name="underwater", extras={"usage": "<media> [timing flags]"})
     async def audio_group_underwater(self, ctx: Context, *, argument: str = "") -> None:
-        """Apply an underwater effect to a User/Emoji/Media URL.
+        """Make audio sound underwater.
 
         -# -start     Start the effect at this time in seconds.
         -# -stop      Stop the effect at this time in seconds.
         -# -duration  Apply the effect for this many seconds.
         """
-        media, options = _parse_effect_flags(argument, values=_audio_values())
-        await self._apply_video_effect(ctx, "audiounderwater", source=media, **options)
+        await self._parsed_effect(ctx, "audiounderwater", argument)
 
     @audio_group.command(name="nightcore", extras={"usage": "<media> [timing flags]"})
     async def audio_group_nightcore(self, ctx: Context, *, argument: str = "") -> None:
-        """Apply a nightcore effect to a User/Emoji/Media URL.
+        """Apply a nightcore effect.
 
         -# -start     Start the effect at this time in seconds.
         -# -stop      Stop the effect at this time in seconds.
         -# -duration  Apply the effect for this many seconds.
         """
-        media, options = _parse_effect_flags(argument, values=_audio_values())
-        await self._apply_video_effect(ctx, "audionightcore", source=media, **options)
+        await self._parsed_effect(ctx, "audionightcore", argument)
 
     @audio_group.command(
         name="deepvoice",
@@ -7015,36 +6556,33 @@ class Images(Cog):
         extras={"usage": "<media> [timing flags]"},
     )
     async def audio_group_deepvoice(self, ctx: Context, *, argument: str = "") -> None:
-        """Lower the voice of a User/Emoji/Media URL.
+        """Deepen a voice.
 
         -# -start     Start the effect at this time in seconds.
         -# -stop      Stop the effect at this time in seconds.
         -# -duration  Apply the effect for this many seconds.
         """
-        media, options = _parse_effect_flags(argument, values=_audio_values())
-        await self._apply_video_effect(ctx, "audiodeepvoice", source=media, **options)
+        await self._parsed_effect(ctx, "audiodeepvoice", argument)
 
     @audio_group.command(name="surround", extras={"usage": "<media> [timing flags]"})
     async def audio_group_surround(self, ctx: Context, *, argument: str = "") -> None:
-        """Widen the stereo field of a User/Emoji/Media URL.
+        """Widen the stereo sound.
 
         -# -start     Start the effect at this time in seconds.
         -# -stop      Stop the effect at this time in seconds.
         -# -duration  Apply the effect for this many seconds.
         """
-        media, options = _parse_effect_flags(argument, values=_audio_values())
-        await self._apply_video_effect(ctx, "audiosurround", source=media, **options)
+        await self._parsed_effect(ctx, "audiosurround", argument)
 
     @audio_group.command(name="echo", extras={"usage": "<media> [timing flags]"})
     async def audio_group_echo(self, ctx: Context, *, argument: str = "") -> None:
-        """Add an echo to a User/Emoji/Media URL.
+        """Add an echo.
 
         -# -start     Start the effect at this time in seconds.
         -# -stop      Stop the effect at this time in seconds.
         -# -duration  Apply the effect for this many seconds.
         """
-        media, options = _parse_effect_flags(argument, values=_audio_values())
-        await self._apply_video_effect(ctx, "audioecho", source=media, **options)
+        await self._parsed_effect(ctx, "audioecho", argument)
 
     @commands.command()
     async def mediainfo(self, ctx: Context, *, media: str = "") -> None:
@@ -7142,7 +6680,12 @@ class Images(Cog):
         safe = discord.utils.escape_markdown(text)
         if srt or len(safe) > 1950:
             filename = "subtitles.srt" if srt else action + ".txt"
-            await ctx.send(file=discord.File(BytesIO(text.encode()), filename=filename))
+            document = text.encode()
+            await ctx.send(
+                media_footer(ctx, len(document)),
+                file=discord.File(BytesIO(document), filename=filename),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
         else:
             await ctx.send(
                 safe,
@@ -7212,8 +6755,6 @@ class Images(Cog):
         opts = studio.settings(effect, options)
         second_data = None
         if effect == "wordcloud":
-            if opts.get("_target") and not opts["user"]:
-                opts["user"] = str(ctx.author.id)
             opts["_counts"] = await studio.wordcloud.frequencies(ctx, opts)
         elif effect == "recaption":
             stripped = await render_image_effect(data, "removecaption")
@@ -7277,6 +6818,12 @@ class Images(Cog):
             return palette
         if effect == "compress":
             options["limit"] = compression_limit(ctx, options["size"])
+            # "Compress it" should shrink an existing upload, even when the
+            # server limit alone would allow returning the original bytes.
+            if options.get("strong"):
+                options["limit"] = min(options["limit"], max(64 * 1024, len(data) // 4))
+            elif options.get("smaller") and len(data) <= options["limit"]:
+                options["limit"] = max(64 * 1024, len(data) * 3 // 4)
         if effect in {"dvd", "morph", "slideshow"}:
             values = options.get("second", "").split()
             if options.get("sprite"):
@@ -7311,20 +6858,9 @@ class Images(Cog):
             options["_skip"] = 0 if source else 1
             options["second"] = " ".join([*tokens, options.get("second", "")])
         elif effect in POSITIONAL:
-            media = next(
-                (
-                    v
-                    for v in tokens
-                    if v.startswith(("https://", "http://", "<http", "<@", "<:", "<a:"))
-                    or TwemojiConverter.is_unicode_emoji(v)
-                ),
-                None,
-            )
-            if media:
-                tokens.remove(media)
+            source = _pop_media_source(tokens)
             if tokens:
                 options[POSITIONAL[effect]] = " ".join(tokens)
-            source = media or ""
         await self._apply_extra(ctx, effect, source, options)
 
     @media_effect_timeout
@@ -7337,7 +6873,6 @@ class Images(Cog):
             url = await self._typewriter_media(ctx, source, options)
         else:
             url = await self._resolve_effect_media(ctx, source)
-        started = time.monotonic()
         async with self.bot.operations.media(self.bot.media_semaphore), ctx.typing():
             try:
                 data = await self._fetch_effect_media(ctx, url) if url else b""
@@ -7353,7 +6888,6 @@ class Images(Cog):
             await self._send_effect_result(
                 ctx,
                 result,
-                started=started,
                 original_size=len(data) if effect == "compress" else None,
             )
 
@@ -7454,7 +6988,7 @@ class Images(Cog):
         },
     )
     async def typewriter_command(self, ctx: Context, *, argument: str = "") -> None:
-        """Type centered text over an image or a tightly cropped transparent canvas.
+        """Animate typing over an image, GIF, video or transparent canvas.
 
         -# -background blue or -transparent   Choose a solid or transparent canvas.
         -# -size 480x270   Set the canvas width and height in pixels.
@@ -7481,6 +7015,27 @@ class Images(Cog):
     @commands.command(name="compress", extras={"usage": "[media] [size]"})
     async def compress_command(self, ctx: Context, *, argument: str = "") -> None:
         """Fit media to the server upload limit or a specific size, e.g. 8mb."""
+        if size := compression_reply_size(argument):
+            source = (
+                ctx.message
+                if ctx.message.attachments
+                or MediaConverter._message_urls(ctx.message.content)
+                else await MediaConverter.reply_message(ctx)
+            )
+            url = await MediaConverter().message_media(ctx, source) if source else None
+            if not url:
+                raise commands.BadArgument("Reply to media or attach a file first.")
+            await self._apply_extra(
+                ctx,
+                "compress",
+                url,
+                {
+                    "size": "auto" if size == "strong" else size,
+                    "smaller": size == "auto",
+                    "strong": size == "strong",
+                },
+            )
+            return
         await self._extra(ctx, "compress", argument)
 
     @commands.command(name="stabilize", extras={"usage": "[media]"})
@@ -7549,13 +7104,13 @@ class Images(Cog):
                 )
         except ValueError as exc:
             raise commands.BadArgument(str(exc)) from exc
-        await ctx.send(file=discord.File(image, filename="emojify.png"))
+        await self._send_effect_result(ctx, EffectResult(image.getvalue(), "emojify.png"))
 
     @crop_group.command(
         name="rectangle", extras={"usage": "[media] <x,y,width,height>"}
     )
     async def croprectangle_command(self, ctx: Context, *, argument: str = "") -> None:
-        """Crop to x,y,width,height measured from the top left."""
+        """Crop from the top left using pixels or percentages, e.g. 0%,0%,100%,50%."""
         await self._extra(ctx, "croprectangle", argument)
 
     @crop_group.command(name="ratio", extras={"usage": "[media] <16:9>"})
@@ -7698,10 +7253,7 @@ class Images(Cog):
         if effect == "overlay":
             overlay_source = str(options.pop("overlay")).strip()
             if not overlay_source:
-                raise ValueError(
-                    "Overlay requires `-overlay` followed by a second "
-                    "User/Emoji/Media URL."
-                )
+                raise ValueError("Use `-overlay` to choose the overlay.")
             overlay_data = options.pop("_overlay_data", None)
             if (
                 not isinstance(overlay_data, bytes)
@@ -7725,52 +7277,20 @@ class Images(Cog):
                 **renderer_options,
             )
 
-        if effect == "audioreplace":
+        if effect in {"audioreplace", "audiooverlay"}:
             audio_source = str(options.pop("audio")).strip()
             if not audio_source:
-                raise ValueError(
-                    "Audio replace requires `-audio` followed by a second "
-                    "User/Emoji/Media URL."
-                )
+                if effect == "audioreplace":
+                    raise ValueError("Use `-audio` to choose the replacement track.")
+                raise ValueError("Use `-audio` to choose a track to mix in.")
             audio_url = await self._resolve_effect_media(
-                ctx,
-                audio_source,
-                scan_messages=False,
+                ctx, audio_source, scan_messages=False
             )
             audio_data = await self._fetch_effect_media(ctx, audio_url)
-            return await render_video_effect(
-                current_data,
-                effect,
-                second_data=audio_data,
-            )
-
-        if effect == "audiooverlay":
-            audio_source = str(options.pop("audio")).strip()
-            if not audio_source:
-                raise ValueError(
-                    "Audio overlay requires `-audio` followed by another "
-                    "User/Emoji/Media URL."
+            if effect == "audioreplace":
+                return await render_video_effect(
+                    current_data, effect, second_data=audio_data
                 )
-            audio_url = await self._resolve_effect_media(
-                ctx,
-                audio_source,
-                scan_messages=False,
-            )
-            audio_data = await self._fetch_effect_media(ctx, audio_url)
-            return await render_video_effect(
-                current_data,
-                effect,
-                second_data=audio_data,
-                media_probe=media_probe,
-                **options,
-            )
-
-        if effect == "soundeffect":
-            try:
-                selected = find_audio_effect(str(options.pop("effect", "random")))
-            except ValueError as error:
-                raise ValueError(str(error)) from error
-            audio_data = audio_effect_data(selected.id)
             return await render_video_effect(
                 current_data,
                 effect,
@@ -7789,10 +7309,7 @@ class Images(Cog):
         if effect == "combine":
             second_source = str(options.pop("second", "")).strip()
             if not second_source:
-                raise ValueError(
-                    "Combine requires `-second` followed by another "
-                    "User/Emoji/Media URL."
-                )
+                raise ValueError("Use `-second` to choose the second file.")
             second_url = await self._resolve_effect_media(
                 ctx,
                 second_source,
@@ -7838,27 +7355,28 @@ class Images(Cog):
                 attachment,
                 gif_only=any(effect in {"globe", "spin3d"} for effect, _ in effects),
             )
-        started = time.monotonic()
         async with self.bot.operations.media(self.bot.media_semaphore), ctx.typing():
             current_data = (
                 await self._fetch_effect_media(ctx, media_url) if media_url else b""
             )
-            try:
-                media_probe = await probe_media(current_data) if current_data else None
-            except ValueError:
-                media_probe = None
-            is_image, media_animated = _image_animation_state(current_data)
-            media_is_video = bool(
-                media_probe
-                and getattr(media_probe, "has_video", False)
-                and not is_image
+            (
+                media_probe,
+                is_image,
+                media_animated,
+                media_is_video,
+            ) = await _pipeline_media_state(current_data)
+            # Compression and other intermediate edits can change both axes.
+            original_size = (
+                f"{media_probe.width}x{media_probe.height}"
+                if media_probe and media_probe.width and media_probe.height
+                else None
             )
             result: EffectResult | None = None
             completed: list[str] = []
             adjustments: list[str] = []
             used_sound_effect_ids: set[int] = set()
             pending_sound_effects: list[
-                tuple[str, AudioEffect, bytes, dict[str, Any], list[str]]
+                tuple[str, list[SoundEffectBatchItem], list[str]]
             ] = []
 
             pending_frame: Image.Image | None = None
@@ -7885,10 +7403,7 @@ class Images(Cog):
                     async with asyncio.timeout(MEDIA_EFFECT_TIMEOUT):
                         result = await render_sound_effect_batch(
                             current_data,
-                            [
-                                (data, selected.duration, options)
-                                for _, selected, data, options, _ in entries
-                            ],
+                            [sound for _, batch, _ in entries for sound in batch],
                             media_probe=media_probe,
                         )
                 except TimeoutError:
@@ -7901,16 +7416,12 @@ class Images(Cog):
                     return
 
                 current_data = result.data
-                try:
-                    media_probe = await probe_media(current_data)
-                except ValueError:
-                    media_probe = None
-                is_image, media_animated = _image_animation_state(current_data)
-                media_is_video = bool(
-                    media_probe
-                    and getattr(media_probe, "has_video", False)
-                    and not is_image
-                )
+                (
+                    media_probe,
+                    is_image,
+                    media_animated,
+                    media_is_video,
+                ) = await _pipeline_media_state(current_data)
                 completed.extend(labels)
                 for *_, notes in entries:
                     adjustments.extend(notes)
@@ -7939,6 +7450,11 @@ class Images(Cog):
                     engine = "special"
                 if effect in {"dvd", "morph", "slideshow", *studio.SECOND}:
                     options["_skip"] = 0 if source and not attachment else 1
+                if effect == "resize" and options["size"].casefold() == "original":
+                    if not original_size:
+                        skipped.append("resize (unknown original dimensions)")
+                        continue
+                    options["size"] = original_size
                 normalized_options, normalized_notes = _normalize_effect_options(
                     effect,
                     options,
@@ -7962,27 +7478,33 @@ class Images(Cog):
                     await flush_image()
                 if effect == "soundeffect":
                     try:
-                        selected = _select_pipeline_sound_effect(
-                            str(normalized_options.get("effect", "random")),
-                            used_sound_effect_ids,
-                        )
+                        selector = str(normalized_options.pop("effect", "random"))
+                        if count := normalized_options.pop("count", None):
+                            batch = await asyncio.to_thread(
+                                sound_sequence,
+                                selector,
+                                count,
+                                _sound_window(current_data, media_probe),
+                                normalized_options,
+                            )
+                            label = f"{len(batch)} sound effects"
+                        else:
+                            selected = _select_pipeline_sound_effect(
+                                selector, used_sound_effect_ids
+                            )
+                            used_sound_effect_ids.add(selected.id)
+                            label = f"{label}: {selected.display_name}"
+                            audio_data = await asyncio.to_thread(
+                                audio_effect_data, selected.id
+                            )
+                            batch = [
+                                (audio_data, selected.duration, normalized_options)
+                            ]
                     except ValueError as error:
                         skipped.append(f"{label} ({error})")
                         continue
-                    used_sound_effect_ids.add(selected.id)
-                    normalized_options["effect"] = str(selected.id)
-                    label = f"{label}: {selected.display_name}"
                     progress.update(step, label)
-                    audio_data = audio_effect_data(selected.id)
-                    pending_sound_effects.append(
-                        (
-                            label,
-                            selected,
-                            audio_data,
-                            normalized_options.copy(),
-                            normalized_notes,
-                        )
-                    )
+                    pending_sound_effects.append((label, batch, normalized_notes))
                     continue
                 await flush_sound_effects()
                 progress.update(step, label)
@@ -8047,16 +7569,12 @@ class Images(Cog):
                     skipped.append(f"{label} ({error})")
                     continue
                 current_data = result.data
-                try:
-                    media_probe = await probe_media(current_data)
-                except ValueError:
-                    media_probe = None
-                is_image, media_animated = _image_animation_state(current_data)
-                media_is_video = bool(
-                    media_probe
-                    and getattr(media_probe, "has_video", False)
-                    and not is_image
-                )
+                (
+                    media_probe,
+                    is_image,
+                    media_animated,
+                    media_is_video,
+                ) = await _pipeline_media_state(current_data)
                 if random_overlay_label is not None:
                     label = _random_overlay_display(random_overlay_label)
                 completed.append(label)
@@ -8087,10 +7605,8 @@ class Images(Cog):
             await self._send_effect_result(
                 ctx,
                 result,
-                started=started,
                 note=" | ".join(note_parts),
             )
-        progress.close()
 
     @commands.command(
         name="run",
@@ -8100,11 +7616,10 @@ class Images(Cog):
         },
     )
     async def run_effects(self, ctx: Context, *, pipeline: str) -> None:
-        """Run several effects on a User/Emoji/Media URL.
+        """Apply up to 67 effects in order.
 
-        Each effect keeps its normal flags. Effects that cannot process the
-        current result are skipped and listed under the finished file. Up to
-        67 effects can run in one pipeline.
+        Use `resize -size original` to restore the original size.
+        Skipped effects appear below the result.
         """
         await self._run_effect_pipeline(ctx, pipeline)
 
@@ -8154,7 +7669,7 @@ class Images(Cog):
         invoke_without_command=True,
     )
     async def effect_2(self, ctx: Context) -> None:
-        """Apply additional effects to a User/Emoji/Media URL."""
+        """Browse more media effects."""
         await ctx.send_help(ctx.command)
 
     @effect_2.command(name="fade-in")
@@ -8165,7 +7680,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         duration: float = 1.0,
     ) -> None:
-        """Fade a User/Emoji/Media URL in from transparent or black."""
+        """Fade in from black or transparency."""
         await self._application_effect(
             ctx, "fadein", media, attachment, duration=duration
         )
@@ -8178,7 +7693,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         duration: float = 1.0,
     ) -> None:
-        """Fade a User/Emoji/Media URL out to transparent or black."""
+        """Fade out to black or transparency."""
         await self._application_effect(
             ctx, "fadeout", media, attachment, duration=duration
         )
@@ -8193,7 +7708,7 @@ class Images(Cog):
         method: Literal["random", "freeze", "stutter", "drop", "jitter"] = "random",
         multi: bool = False,
     ) -> None:
-        """Make a User/Emoji/Media URL lag at randomized moments."""
+        """Make playback lag at random."""
         await self._application_effect(
             ctx,
             "lag",
@@ -8211,7 +7726,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Shuffle the frame order of a User/Emoji/Media URL."""
+        """Shuffle the frames."""
         await self._application_effect(ctx, "shuffle", media, attachment)
 
     @effect_2.command(name="tint")
@@ -8223,7 +7738,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Tint a User/Emoji/Media URL with a CSS color or hex value."""
+        """Tint with a color name or hex code."""
         await self._application_effect(
             ctx,
             "tint",
@@ -8241,7 +7756,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Pull a User/Emoji/Media URL inward toward its center."""
+        """Pull the image toward the center."""
         await self._application_effect(
             ctx, "implode", media, attachment, strength=strength
         )
@@ -8254,7 +7769,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Push a User/Emoji/Media URL outward from its center."""
+        """Push the image out from the center."""
         await self._application_effect(
             ctx, "explode", media, attachment, strength=strength
         )
@@ -8267,7 +7782,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Sharpen a User/Emoji/Media URL."""
+        """Sharpen an image or video."""
         await self._application_effect(ctx, "sharpen", media, attachment, amount=amount)
 
     @effect_2.command(name="legoify")
@@ -8278,7 +7793,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Turn a User/Emoji/Media URL into Lego-like blocks."""
+        """Recreate an image with Lego blocks."""
         await self._application_effect(ctx, "legoify", media, attachment, size=size)
 
     @effect_2.command(name="bounce")
@@ -8290,7 +7805,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Bounce a User/Emoji/Media URL in an animated loop."""
+        """Make an image bounce in a loop."""
         await self._application_effect(
             ctx,
             "bounce",
@@ -8308,7 +7823,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Apply a fisheye distortion to a User/Emoji/Media URL."""
+        """Add a fisheye effect."""
         await self._application_effect(
             ctx, "fisheye", media, attachment, strength=strength
         )
@@ -8321,7 +7836,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Apply a sepia effect to a User/Emoji/Media URL."""
+        """Add a sepia tint."""
         await self._application_effect(ctx, "sepia", media, attachment, amount=amount)
 
     @effect_2.command(name="pixelate")
@@ -8332,7 +7847,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Pixelate a User/Emoji/Media URL."""
+        """Pixelate an image or video."""
         await self._application_effect(ctx, "pixelate", media, attachment, size=size)
 
     @effect_2.command(name="slide-in")
@@ -8344,7 +7859,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Slide a User/Emoji/Media URL into frame."""
+        """Slide into frame."""
         await self._application_effect(
             ctx,
             "slidein",
@@ -8363,7 +7878,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Slide a User/Emoji/Media URL out of frame."""
+        """Slide out of frame."""
         await self._application_effect(
             ctx,
             "slideout",
@@ -8381,7 +7896,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Darken the edges of a User/Emoji/Media URL."""
+        """Darken the edges."""
         await self._application_effect(
             ctx, "vignette", media, attachment, amount=amount
         )
@@ -8396,7 +7911,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Resize a User/Emoji/Media URL."""
+        """Resize an image or video."""
         await self._application_effect(
             ctx,
             "resize",
@@ -8415,7 +7930,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Shear and distort a User/Emoji/Media URL."""
+        """Skew an image or video."""
         await self._application_effect(ctx, "distort", media, attachment, amount=amount)
 
     @effect_2.command(name="grain")
@@ -8426,7 +7941,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Add monochrome grain to a User/Emoji/Media URL."""
+        """Add film grain."""
         await self._application_effect(ctx, "grain", media, attachment, amount=amount)
 
     @effect_2.command(name="rotate")
@@ -8437,7 +7952,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Rotate a User/Emoji/Media URL by a number of degrees."""
+        """Rotate by a chosen angle."""
         await self._application_effect(
             ctx, "rotate", media, attachment, degrees=degrees
         )
@@ -8450,7 +7965,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Add colored noise to a User/Emoji/Media URL."""
+        """Add colored noise."""
         await self._application_effect(ctx, "noise", media, attachment, amount=amount)
 
     @effect_2.command(name="brightness")
@@ -8461,7 +7976,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Adjust the brightness of a User/Emoji/Media URL."""
+        """Adjust brightness."""
         await self._application_effect(
             ctx, "brightness", media, attachment, amount=amount
         )
@@ -8474,7 +7989,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Adjust the contrast of a User/Emoji/Media URL."""
+        """Adjust contrast."""
         await self._application_effect(
             ctx, "contrast", media, attachment, amount=amount
         )
@@ -8487,7 +8002,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Adjust the saturation of a User/Emoji/Media URL."""
+        """Adjust color intensity."""
         await self._application_effect(
             ctx, "saturation", media, attachment, amount=amount
         )
@@ -8500,7 +8015,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Adjust the exposure of a User/Emoji/Media URL."""
+        """Adjust exposure."""
         await self._application_effect(ctx, "exposure", media, attachment, stops=stops)
 
     @commands.group(
@@ -8509,7 +8024,7 @@ class Images(Cog):
         invoke_without_command=True,
     )
     async def effect_3(self, ctx: Context) -> None:
-        """Apply more effects to a User/Emoji/Media URL."""
+        """Browse more media effects."""
         await ctx.send_help(ctx.command)
 
     @effect_3.command(name="text")
@@ -8526,7 +8041,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Add styled Unicode and emoji text to a User/Emoji/Media URL."""
+        """Add styled text and emojis."""
         await self._apply_text_effect(
             ctx,
             source=media or "",
@@ -8552,7 +8067,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         second_attachment: discord.Attachment | None = None,
     ) -> None:
-        """Combine two User/Emoji/Media URLs on one extended canvas."""
+        """Combine two files on one canvas."""
         await self._apply_combine_effect(
             ctx,
             source=media or "",
@@ -8571,7 +8086,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Animate a User/Emoji/Media URL into a hallway effect."""
+        """Create an endless hallway."""
         await self._application_effect(ctx, "hallway", media, attachment)
 
     @effect_3.command(name="parallax")
@@ -8582,7 +8097,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         speed: float = 1.0,
     ) -> None:
-        """Add a moving parallax effect to a User/Emoji/Media URL."""
+        """Add a moving parallax effect."""
         await self._application_effect(
             ctx,
             "parallax",
@@ -8599,7 +8114,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         degrees: float = 180.0,
     ) -> None:
-        """Rotate the colors of a User/Emoji/Media URL."""
+        """Shift the colors."""
         await self._application_effect(
             ctx,
             "huerotate",
@@ -8617,7 +8132,7 @@ class Images(Cog):
         amount: float = 2.0,
         forever: bool = False,
     ) -> None:
-        """Zoom a User/Emoji/Media URL, optionally looping forever."""
+        """Zoom in once or on a loop."""
         await self._application_effect(
             ctx,
             "zoom",
@@ -8635,7 +8150,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         amount: float = 0.18,
     ) -> None:
-        """Make a User/Emoji/Media URL pulse and squash."""
+        """Add a pulsing squash effect."""
         await self._application_effect(
             ctx,
             "squishy",
@@ -8652,7 +8167,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         amount: float = 12.0,
     ) -> None:
-        """Add a glitch effect to a User/Emoji/Media URL."""
+        """Add a glitch effect."""
         await self._application_effect(
             ctx,
             "glitch",
@@ -8669,7 +8184,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         amount: float = 8.0,
     ) -> None:
-        """Make a User/Emoji/Media URL tremble."""
+        """Add a shaking effect."""
         await self._application_effect(
             ctx,
             "tremble",
@@ -8686,7 +8201,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         tiles: int = 3,
     ) -> None:
-        """Turn a User/Emoji/Media URL into a tiled quilt."""
+        """Turn an image into a tiled quilt."""
         await self._application_effect(
             ctx,
             "quilt",
@@ -8697,7 +8212,7 @@ class Images(Cog):
 
     @effect_3.group(name="remove", invoke_without_command=True)
     async def effect_3_remove(self, ctx: Context) -> None:
-        """Remove bars or captions from a User/Emoji/Media URL."""
+        """Remove black bars or captions."""
         await ctx.send_help(ctx.command)
 
     @effect_3_remove.command(name="bars")
@@ -8707,7 +8222,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Remove black bars from a User/Emoji/Media URL."""
+        """Remove black bars."""
         await self._application_effect(ctx, "removebars", media, attachment)
 
     @effect_3_remove.command(name="caption")
@@ -8717,7 +8232,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Remove caption bars from a User/Emoji/Media URL."""
+        """Remove caption bars."""
         await self._application_effect(ctx, "removecaption", media, attachment)
 
     @effect_3_remove.command(name="outro-tiktok")
@@ -8758,7 +8273,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         amount: float = 2.0,
     ) -> None:
-        """Enlarge a User/Emoji/Media URL with a preset scale."""
+        """Enlarge an image by a preset amount."""
         await self._application_effect(
             ctx,
             "enlarge",
@@ -8774,7 +8289,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Apply a false-color palette to a User/Emoji/Media URL."""
+        """Apply a false-color palette."""
         await self._application_effect(ctx, "falsecolor", media, attachment)
 
     @effect_3.command(name="watercolor")
@@ -8784,7 +8299,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Give a User/Emoji/Media URL a watercolor look."""
+        """Add a watercolor effect."""
         await self._application_effect(ctx, "watercolor", media, attachment)
 
     @effect_3.command(name="oilpaint")
@@ -8794,7 +8309,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Give a User/Emoji/Media URL an oil-paint look."""
+        """Add an oil painting effect."""
         await self._application_effect(ctx, "oilpaint", media, attachment)
 
     @effect_3.command(name="random")
@@ -8804,7 +8319,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Apply a random compatible effect to a User/Emoji/Media URL."""
+        """Apply a random effect."""
         chosen = _random_effect_choices(1)[0]
         await self._apply_image_effect(
             ctx,
@@ -8823,7 +8338,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         scale: str | None = None,
     ) -> None:
-        """Add impact-style text to a User/Emoji/Media URL."""
+        """Add meme text at the top and bottom."""
         options: dict[str, Any] = {"text": text}
         if scale:
             top_scale, bottom_scale = _parse_meme_scale_values(
@@ -8852,7 +8367,7 @@ class Images(Cog):
         invoke_without_command=True,
     )
     async def image_effect(self, ctx: Context) -> None:
-        """Apply an effect to a User/Emoji/Media URL."""
+        """Browse media effects."""
         await ctx.send_help(ctx.command)
 
     @image_effect.command(name="globe")
@@ -8866,7 +8381,7 @@ class Images(Cog):
         rotation: float = 0.0,
         clockwise: bool = False,
     ) -> None:
-        """Wrap a User/Emoji/Media URL around a rotating globe."""
+        """Wrap an image around a spinning globe."""
         source = media or (attachment.url if attachment else "")
         argument = f"{source} -speed {speed:g} -axis {axis} -rotation {rotation:g}"
         if clockwise:
@@ -8884,7 +8399,7 @@ class Images(Cog):
         speed: float = 1.0,
         clockwise: bool = False,
     ) -> None:
-        """Spin a User/Emoji/Media URL in 3D space."""
+        """Spin an image in 3D."""
         source = media or (attachment.url if attachment else "")
         argument = f"{source} -tilt {tilt:g} -zoom {zoom:g} -speed {speed:g}"
         if clockwise:
@@ -8900,7 +8415,7 @@ class Images(Cog):
         user: Optional[discord.User] = None,
         attachment: Optional[discord.Attachment] = None,
     ) -> None:
-        """Add a caption to a User/Emoji/Media URL."""
+        """Add a caption."""
         await self._caption_effect(
             ctx,
             text=text,
@@ -8919,7 +8434,7 @@ class Images(Cog):
         start: float = 0.0,
         stop: float = 0.0,
     ) -> None:
-        """Change the playback speed of a User/Emoji/Media URL."""
+        """Slow down or speed up playback."""
         source = media or (attachment.url if attachment else "")
         input_value = (
             f"{source} -speed {speed:g} -start {start:g} -stop {stop:g}".strip()
@@ -8934,7 +8449,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         preserve_transparency: bool = False,
     ) -> None:
-        """Invert the colors of a User/Emoji/Media URL."""
+        """Invert the colors."""
         await self._apply_image_effect(
             ctx,
             "invert",
@@ -8964,7 +8479,7 @@ class Images(Cog):
         speed: float = 1.0,
         clockwise: bool = False,
     ) -> None:
-        """Rotate a User/Emoji/Media URL in a flat animated loop."""
+        """Spin an image in a loop."""
         await self._apply_image_effect(
             ctx,
             "spin",
@@ -8982,7 +8497,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         strength: float = 20.0,
     ) -> None:
-        """Distort a User/Emoji/Media URL with a liquid effect."""
+        """Add a liquid distortion."""
         await self._apply_image_effect(
             ctx,
             "magik",
@@ -9000,7 +8515,7 @@ class Images(Cog):
         strength: float = 20.0,
         speed: float = 1.0,
     ) -> None:
-        """Animate a liquid distortion over a User/Emoji/Media URL."""
+        """Add an animated liquid distortion."""
         await self._apply_image_effect(
             ctx,
             "gifmagik",
@@ -9018,7 +8533,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         direction: Literal["horizontal", "vertical"] = "horizontal",
     ) -> None:
-        """Flip a User/Emoji/Media URL horizontally or vertically."""
+        """Flip horizontally or vertically."""
         await self._apply_image_effect(
             ctx,
             "flip",
@@ -9038,7 +8553,7 @@ class Images(Cog):
         rotation: float = 0.0,
         clockwise: bool = False,
     ) -> None:
-        """Wrap a User/Emoji/Media URL around a rotating cube."""
+        """Wrap an image around a spinning cube."""
         await self._apply_image_effect(
             ctx,
             "cube",
@@ -9061,7 +8576,7 @@ class Images(Cog):
         rotation: float = 0.0,
         clockwise: bool = False,
     ) -> None:
-        """Wrap a User/Emoji/Media URL around a rotating pyramid."""
+        """Wrap an image around a spinning pyramid."""
         await self._apply_image_effect(
             ctx,
             "pyramid",
@@ -9084,7 +8599,7 @@ class Images(Cog):
         position: str = "",
         shape: Literal["square", "circle", "triangle"] = "square",
     ) -> None:
-        """Blur a User/Emoji/Media URL."""
+        """Blur an image or video."""
         await self._apply_image_effect(
             ctx,
             "blur",
@@ -9105,7 +8620,7 @@ class Images(Cog):
         intensity: float = 1.0,
         preserve_transparency: bool = False,
     ) -> None:
-        """Deep-fry a User/Emoji/Media URL."""
+        """Deep-fry an image or video."""
         await self._apply_image_effect(
             ctx,
             "deepfry",
@@ -9123,7 +8638,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         preserve_transparency: bool = False,
     ) -> None:
-        """Convert a User/Emoji/Media URL to grayscale."""
+        """Turn the colors to grayscale."""
         await self._apply_image_effect(
             ctx,
             "grayscale",
@@ -9140,7 +8655,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         quality: int = 8,
     ) -> None:
-        """Make a User/Emoji/Media URL look heavily JPEG-compressed."""
+        """Add heavy JPEG compression."""
         await self._apply_image_effect(
             ctx,
             "jpeg",
@@ -9157,7 +8672,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         strength: float = 180.0,
     ) -> None:
-        """Swirl a User/Emoji/Media URL."""
+        """Add a swirl."""
         await self._apply_image_effect(
             ctx,
             "swirl",
@@ -9175,7 +8690,7 @@ class Images(Cog):
         strength: float = 180.0,
         speed: float = 1.0,
     ) -> None:
-        """Wind up a swirl across a User/Emoji/Media URL."""
+        """Animate a swirl."""
         await self._apply_image_effect(
             ctx,
             "gifswirl",
@@ -9194,7 +8709,7 @@ class Images(Cog):
         amount: float = 8.0,
         speed: float = 1.0,
     ) -> None:
-        """Make a User/Emoji/Media URL wiggle."""
+        """Add a wiggle effect."""
         await self._apply_image_effect(
             ctx,
             "wiggle",
@@ -9206,7 +8721,7 @@ class Images(Cog):
 
     @image_effect.group(name="crop", invoke_without_command=True)
     async def image_effect_crop(self, ctx: Context) -> None:
-        """Crop a User/Emoji/Media URL into a shape."""
+        """Crop to a shape."""
         await ctx.send_help(ctx.command)
 
     @image_effect_crop.command(name="circle")
@@ -9216,7 +8731,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Crop a User/Emoji/Media URL into a circle."""
+        """Crop to a circle."""
         await self._apply_image_effect(
             ctx,
             "crop",
@@ -9232,7 +8747,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Crop a User/Emoji/Media URL into a triangle."""
+        """Crop to a triangle."""
         await self._apply_image_effect(
             ctx,
             "crop",
@@ -9243,7 +8758,7 @@ class Images(Cog):
 
     @effect_3.group(name="mirror", invoke_without_command=True)
     async def image_effect_mirror(self, ctx: Context) -> None:
-        """Mirror one side of a User/Emoji/Media URL onto the other."""
+        """Mirror one side onto the other."""
         await ctx.send_help(ctx.command)
 
     @image_effect_mirror.command(name="bottom")
@@ -9253,7 +8768,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Mirror the bottom half of a User/Emoji/Media URL."""
+        """Mirror the bottom half."""
         await self._apply_image_effect(
             ctx,
             "mirror",
@@ -9269,7 +8784,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Mirror the right half of a User/Emoji/Media URL."""
+        """Mirror the right half."""
         await self._apply_image_effect(
             ctx,
             "mirror",
@@ -9285,7 +8800,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Mirror the left half of a User/Emoji/Media URL."""
+        """Mirror the left half."""
         await self._apply_image_effect(
             ctx,
             "mirror",
@@ -9301,7 +8816,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Mirror the top half of a User/Emoji/Media URL."""
+        """Mirror the top half."""
         await self._apply_image_effect(
             ctx,
             "mirror",
@@ -9404,7 +8919,7 @@ class Images(Cog):
         stop: float = 0.0,
         duration: float = 0.0,
     ) -> None:
-        """Reverse a User/Emoji/Media URL.
+        """Reverse playback.
 
         -# -start     Start reversing at this time in seconds.
         -# -stop      Stop reversing at this time in seconds.
@@ -9420,11 +8935,12 @@ class Images(Cog):
             duration=duration,
         )
 
-    @app_commands.command(name="convert")
+    @app_commands.command(name="convert", extras={"help_category": "Tools"})
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(
-        output_format="The format to convert every file into",
+        output_format="Output file format. PNG and JPG take the first frame.",
+        value="Amount, color or time, e.g. 2 cups to ml, #5865F2 to RGB, 1pm PST or 4pm me to @friend",
         media=MEDIA_INPUT_DESCRIPTION,
         attachment_1="First media file",
         attachment_2="Second media file",
@@ -9435,16 +8951,8 @@ class Images(Cog):
     async def video_effects_convert(
         self,
         interaction: discord.Interaction["Fishie"],
-        output_format: Literal[
-            "mp4",
-            "mov",
-            "webm",
-            "gif",
-            "mp3",
-            "wav",
-            "ogg",
-            "opus",
-        ],
+        output_format: MediaOutputFormat | None = None,
+        value: str | None = None,
         media: str | None = None,
         attachment_1: discord.Attachment | None = None,
         attachment_2: discord.Attachment | None = None,
@@ -9452,10 +8960,11 @@ class Images(Cog):
         attachment_4: discord.Attachment | None = None,
         attachment_5: discord.Attachment | None = None,
     ) -> None:
-        """Convert up to five media files to another format.
+        """Convert files, currencies, measurements, colors or times.
 
-        Choose GIF for images, animations, videos, or audio waveforms;
-        MP4, MOV, or WebM for video; or MP3, WAV, OGG, or Opus for audio.
+        Choose PNG or JPG for the first frame, WebP or GIF for animation,
+        MP4, MOV or WebM for video, or MP3, WAV, OGG or Opus for audio.
+        Audio-only files become silent waveforms when converted to GIF.
         """
         ctx = cast("Context", await self.bot.get_context(interaction))
         attachments = [
@@ -9469,6 +8978,14 @@ class Images(Cog):
             )
             if attachment is not None
         ]
+        if value is not None:
+            if output_format or media or attachments:
+                raise commands.BadArgument("Use a value or a file, not both.")
+            if not await _send_value_conversion(ctx, value):
+                raise commands.BadArgument("Try `67 mph to km/h`, `#5865F2 to rgb` or `1pm PST`.")
+            return
+        if not output_format:
+            raise commands.BadArgument("Enter a value or choose a file format.")
         await self._convert_effect(
             ctx,
             output_format,
@@ -9478,7 +8995,7 @@ class Images(Cog):
 
     @image_effect.group(name="bass", invoke_without_command=True)
     async def video_effects_bass(self, ctx: Context) -> None:
-        """Change the bass of a User/Emoji/Media URL."""
+        """Adjust the bass."""
         await ctx.send_help(ctx.command)
 
     @video_effects_bass.command(name="boost")
@@ -9492,7 +9009,7 @@ class Images(Cog):
         stop: float = 0.0,
         duration: float = 0.0,
     ) -> None:
-        """Boost the bass of a User/Emoji/Media URL."""
+        """Boost the bass."""
         await self._apply_video_effect(
             ctx,
             "bassboost",
@@ -9515,7 +9032,7 @@ class Images(Cog):
         stop: float = 0.0,
         duration: float = 0.0,
     ) -> None:
-        """Lower the bass of a User/Emoji/Media URL."""
+        """Reduce the bass."""
         await self._apply_video_effect(
             ctx,
             "basslower",
@@ -9529,7 +9046,7 @@ class Images(Cog):
 
     @image_effect.group(name="audio", invoke_without_command=True)
     async def video_effects_audio(self, ctx: Context) -> None:
-        """Apply an audio effect to a User/Emoji/Media URL."""
+        """Apply an audio effect."""
         await ctx.send_help(ctx.command)
 
     @video_effects_audio.command(name="volume")
@@ -9543,7 +9060,7 @@ class Images(Cog):
         stop: float = 0.0,
         duration: float = 0.0,
     ) -> None:
-        """Change the volume of a User/Emoji/Media URL."""
+        """Adjust the volume."""
         await self._apply_video_effect(
             ctx,
             "volume",
@@ -9580,7 +9097,7 @@ class Images(Cog):
         stop: float = 0.0,
         duration: float = 0.0,
     ) -> None:
-        """Reverse the audio of a User/Emoji/Media URL."""
+        """Reverse the audio."""
         await self._apply_video_effect(
             ctx,
             "audioreverse",
@@ -9602,7 +9119,7 @@ class Images(Cog):
         stop: float = 0.0,
         duration: float = 0.0,
     ) -> None:
-        """Add reverb to a User/Emoji/Media URL."""
+        """Add reverb."""
         await self._apply_video_effect(
             ctx,
             "audioreverb",
@@ -9621,7 +9138,7 @@ class Images(Cog):
         media: str | None = None,
         attachment: discord.Attachment | None = None,
     ) -> None:
-        """Extract audio tracks from a User/Emoji/Media URL."""
+        """Extract audio from a video."""
         await self._apply_video_effect(
             ctx,
             "extract",
@@ -9638,7 +9155,7 @@ class Images(Cog):
         attachment: discord.Attachment | None = None,
         audio_attachment: discord.Attachment | None = None,
     ) -> None:
-        """Replace the audio of a User/Emoji/Media URL."""
+        """Replace the audio in a video."""
         await self._apply_video_effect(
             ctx,
             "audioreplace",
@@ -9701,8 +9218,11 @@ class Images(Cog):
         fade_out: float = 0.0,
         full_random: bool = False,
     ) -> None:
-        """Mix a bundled sound effect into a User/Emoji/Media URL."""
-        options = _prepare_sound_effect_options(
+        """Add a sound effect."""
+        await self._mix_sound(
+            ctx,
+            media or "",
+            effect,
             {
                 "random_time": random_time,
                 "loop": loop,
@@ -9711,26 +9231,13 @@ class Images(Cog):
                 "pitch": pitch,
                 "speed": speed,
                 "fullrandom": full_random,
-            }
-        )
-        try:
-            selected = find_audio_effect(effect)
-        except ValueError as error:
-            raise commands.BadArgument(str(error)) from error
-        sound_data = await asyncio.to_thread(selected.path.read_bytes)
-        await self._apply_video_effect(
-            ctx,
-            "soundeffect",
-            source=media or "",
-            attachment=attachment,
-            second_data=sound_data,
-            note=f"Sound effect: {selected.label}",
-            at=at,
-            source_start=source_start,
-            source_stop=source_stop,
-            duration=duration,
-            volume=volume,
-            **options,
+                "at": at,
+                "source_start": source_start,
+                "source_stop": source_stop,
+                "duration": duration,
+                "volume": volume,
+                "attachment": attachment,
+            },
         )
 
     @video_effects_audio.command(name="destroy")
@@ -9744,7 +9251,7 @@ class Images(Cog):
         stop: float = 0.0,
         duration: float = 0.0,
     ) -> None:
-        """Destroy the audio quality of a User/Emoji/Media URL."""
+        """Distort the audio."""
         await self._apply_video_effect(
             ctx,
             "audiodestroy",
@@ -9767,7 +9274,7 @@ class Images(Cog):
         stop: float = 0.0,
         duration: float = 0.0,
     ) -> None:
-        """Compress the audio of a User/Emoji/Media URL."""
+        """Even out loud and quiet sounds."""
         await self._apply_video_effect(
             ctx,
             "audiocompress",
@@ -9789,7 +9296,7 @@ class Images(Cog):
         stop: float = 0.0,
         duration: float = 0.0,
     ) -> None:
-        """Combine the audio channels of a User/Emoji/Media URL."""
+        """Combine the audio channels."""
         await self._apply_video_effect(
             ctx,
             "channelscombine",
@@ -9811,7 +9318,7 @@ class Images(Cog):
         stop: float = 0.0,
         duration: float = 0.0,
     ) -> None:
-        """Change the pitch of a User/Emoji/Media URL."""
+        """Raise or lower the pitch."""
         await self._apply_video_effect(
             ctx,
             "audiopitch",
@@ -9833,7 +9340,7 @@ class Images(Cog):
         stop: float = 0.0,
         duration: float = 0.0,
     ) -> None:
-        """Apply an underwater effect to a User/Emoji/Media URL."""
+        """Make audio sound underwater."""
         await self._apply_video_effect(
             ctx,
             "audiounderwater",
@@ -9854,7 +9361,7 @@ class Images(Cog):
         stop: float = 0.0,
         duration: float = 0.0,
     ) -> None:
-        """Apply a nightcore effect to a User/Emoji/Media URL."""
+        """Apply a nightcore effect."""
         await self._apply_video_effect(
             ctx,
             "audionightcore",
@@ -9875,7 +9382,7 @@ class Images(Cog):
         stop: float = 0.0,
         duration: float = 0.0,
     ) -> None:
-        """Lower the voice of a User/Emoji/Media URL."""
+        """Deepen a voice."""
         await self._apply_video_effect(
             ctx,
             "audiodeepvoice",
@@ -9896,7 +9403,7 @@ class Images(Cog):
         stop: float = 0.0,
         duration: float = 0.0,
     ) -> None:
-        """Widen the stereo field of a User/Emoji/Media URL."""
+        """Widen the stereo sound."""
         await self._apply_video_effect(
             ctx,
             "audiosurround",
@@ -9917,7 +9424,7 @@ class Images(Cog):
         stop: float = 0.0,
         duration: float = 0.0,
     ) -> None:
-        """Add an echo to a User/Emoji/Media URL."""
+        """Add an echo."""
         await self._apply_video_effect(
             ctx,
             "audioecho",

@@ -34,7 +34,7 @@ class DownloadFlags(commands.FlagConverter, delimiter=" ", prefix="-"):
     url: str | None = commands.flag(
         positional=True,
         default=None,
-        description="Optional media URL. Otherwise use a reply or recent message.",
+        description="Media link. Leave blank to use a reply or recent link.",
     )
 
     @classmethod
@@ -53,7 +53,7 @@ class DownloadFlags(commands.FlagConverter, delimiter=" ", prefix="-"):
         default=None, description="End time in seconds or M:SS."
     )
     last: str | None = commands.flag(
-        default=None, description="Only keep the last N seconds or M:SS."
+        default=None, description="Keep the last part, in seconds or M:SS."
     )
     mute: bool = commands.flag(
         default=False, description="Remove audio from the video.", max_args=1
@@ -63,11 +63,11 @@ class DownloadFlags(commands.FlagConverter, delimiter=" ", prefix="-"):
         description="Use auto for the server upload limit or enter a size, e.g. 8mb.",
     )
     format: Literal["mp4", "mp3", "webm", "gif", "mkv"] = commands.flag(
-        description="What format to download as (Klipy and Tenor videos are sent as GIFs).",
+        description="File format. Klipy and Tenor videos are always GIFs.",
         default="mp4",
     )
     title: str | None = commands.flag(
-        description="The title of the video to save as.",
+        description="File name.",
         default=None,
     )
     ignore_checks: bool = commands.flag(
@@ -75,7 +75,7 @@ class DownloadFlags(commands.FlagConverter, delimiter=" ", prefix="-"):
         default=False,
     )
     hidden: bool = commands.flag(
-        description="Hides the download (only for app commands)", default=False
+        description="Only show the download to you.", default=False
     )
 
 
@@ -94,7 +94,7 @@ class Downloads(Cog):
             if not url:
                 interaction.command_failed = True
                 await ctx.send(
-                    "I couldn't find a supported media link in that message.",
+                    "No supported media link in that message.",
                     ephemeral=True,
                 )
                 return
@@ -199,12 +199,12 @@ class Downloads(Cog):
     ):
         """Download media from a supported website.
 
-        -# -format    Choose MP4, MP3, WEBM, GIF, or MKV. Videos default to MP4, audio to MP3. Images and GIFs keep their format.
+        -# -format    MP4, MP3, WebM, GIF or MKV.
         -# -start and -end   Keep a section, e.g. -start 1:20 -end 1:45.
         -# -last      Keep the last N seconds instead.
         -# -mute      Remove audio.
         -# -compress  Fit the server upload limit, or set a size with -compress 8mb.
-        -# -title     Change the downloaded file name.
+        -# -title     Rename the file.
         -# -ignore_checks  Owner only. Allow temporary hosting above Discord's limit.
         -# -hidden    Hide the response when using the app command.
         """
@@ -216,7 +216,9 @@ class Downloads(Cog):
                 if flags.compress is not None
                 else None
             )
-            edit = MediaEdit.parse(flags.start, flags.end, flags.last, flags.mute, limit)
+            edit = MediaEdit.parse(
+                flags.start, flags.end, flags.last, flags.mute, limit
+            )
         except ValueError as exc:
             raise commands.BadArgument(str(exc)) from exc
         if flags.format == "mp3" and flags.mute:
@@ -225,13 +227,32 @@ class Downloads(Cog):
         if ignore_checks and not await ctx.bot.is_owner(ctx.author):
             raise commands.BadArgument("Only the bot owner can use **-ignore_checks**.")
 
+        # A leading bot mention is also a command prefix. "Download this"
+        # must use the specified link or reply, never unrelated channel history.
+        target = re.fullmatch(
+            r"(?:this|that|it)(?: (?:video|vid|clip|shorts?|reel|file|link|image))?"
+            r"(?:[:\s]+(?P<link><?https?://\S+))?(?:,? (?:for me )?(?:please|pls|plz)| for me)?[?!.]*",
+            (url or "").strip(),
+            re.I,
+        )
+        if target and not ctx.interaction:
+            if ctx.message.edited_at:
+                raise commands.BadArgument("Send a new message to do that.")
+            url = target["link"]
+            if not url:
+                ref = ctx.message.reference
+                if not ref or not ref.message_id or ref.channel_id != ctx.channel.id:
+                    raise commands.BadArgument("Send the link or reply to it.")
+                source = await MediaConverter.reply_message(ctx)
+                if source is None:
+                    raise commands.BadArgument("I can't see that message anymore.")
+                url = await self._message_url(ctx, source)
+                if not url:
+                    raise commands.BadArgument("Reply to a supported download link.")
         if not url:
             url = await self._find_recent_url(ctx)
             if not url:
-                raise commands.BadArgument(
-                    "Provide a supported media URL, reply to one, or send one in "
-                    "your five most recent messages."
-                )
+                raise commands.BadArgument("Send the link or reply to it.")
 
         url = url.strip().strip("<>")
         if is_discord_media_url(url):

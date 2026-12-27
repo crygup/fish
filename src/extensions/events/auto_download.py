@@ -21,9 +21,7 @@ if TYPE_CHECKING:
 
 
 class AutoDownload(Cog):
-    cd_mapping = commands.CooldownMapping.from_cooldown(
-        1, 5, commands.BucketType.member
-    )
+    cd_mapping: commands.CooldownMapping[discord.Message]
 
     @commands.Cog.listener("on_message")
     async def auto_download(self, message: discord.Message):
@@ -47,7 +45,11 @@ class AutoDownload(Cog):
     async def _auto_download(self, message: discord.Message, source: str) -> None:
         # A link in a command belongs to that command, not the channel listener.
         ctx: Context = await self.bot.get_context(message)  # type: ignore
-        if ctx.command is not None:
+        if ctx.command is not None or any(
+            handles(message)
+            for cog in self.bot.cogs.values()
+            if (handles := getattr(cog, "handles_download_message", None))
+        ):
             return
 
         bucket = self.cd_mapping.get_bucket(message)

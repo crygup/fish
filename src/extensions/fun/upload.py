@@ -310,8 +310,6 @@ class UploadCommands:
                     message = str(video_error) or str(post_error)
                     raise commands.BadArgument(message) from video_error
 
-            if temporary is None:
-                raise commands.BadArgument("The media could not be prepared.")
             suffix = Path(filename).suffix.casefold()
             content_type = mimetypes.guess_type(filename)[0] or (
                 "image/gif"
@@ -376,17 +374,8 @@ class UploadCommands:
             url = await MediaConverter()._message_content_media_url(ctx, replied)
         except commands.BadArgument:
             url = None
-        if url:
-            normalized = normalize_download_url(url)
-            if normalized not in urls:
-                urls.append(normalized)
-            return [], urls, replied
-        embedded_url = MediaConverter._message_media_url(replied)
-        if embedded_url:
-            normalized = normalize_download_url(embedded_url)
-            if normalized not in urls:
-                urls.append(normalized)
-        return [], urls, replied
+        url = url or MediaConverter._message_media_url(replied)
+        return [], [normalize_download_url(url)] if url else [], replied
 
     @cast(Any, commands.command)(name="upload")
     async def upload(self, ctx: Context, *, media: str | None = None) -> None:

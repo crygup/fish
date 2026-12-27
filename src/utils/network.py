@@ -13,6 +13,7 @@ from discord.ext import commands
 from discord.http import Route
 
 MAX_MEDIA_BYTES = 50 * 1024 * 1024
+MAX_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 DISCORD_ATTACHMENT_HOSTS = frozenset(
     {
@@ -187,6 +188,46 @@ async def validate_public_url(
     return url
 
 
+async def refresh_discord_attachment_urls(
+    bot: Any, urls: list[str], *, deduplicate: bool = False
+) -> list[str]:
+    """Refresh CDN URLs in order, retaining the original signed URL on failure."""
+    if not bot or not urls:
+        return urls
+
+    originals = [url.partition("?")[0] for url in urls]
+    pending = [url for url in originals if url]
+    if deduplicate:
+        pending = list(dict.fromkeys(pending))
+
+    mapping: dict[str, str] = {}
+    for batch in discord.utils.as_chunks(pending, max_size=50):
+        try:
+            response = await bot.http.request(
+                Route("POST", "/attachments/refresh-urls"),
+                json={"attachment_urls": batch},
+            )
+        except (discord.HTTPException, aiohttp.ClientError, OSError):
+            continue
+        except Exception:
+            bot.logger.exception("Unexpected Discord attachment refresh failure")
+            continue
+        if not isinstance(response, dict):
+            continue
+        items = response.get("refreshed_urls")
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            original = str(item.get("original") or "").partition("?")[0]
+            refreshed = str(item.get("refreshed") or "")
+            if original and refreshed:
+                mapping[original] = refreshed
+
+    return [mapping.get(key, url) for key, url in zip(originals, urls, strict=True)]
+
+
 async def refresh_discord_attachment_url(bot: Any, url: str) -> str:
     """Refresh a signed Discord CDN URL when its query has expired."""
 
@@ -221,19 +262,31 @@ class FetchedBytes:
     content_type: str
 
 
+class ResponseTooLarge(commands.BadArgument):
+    def __init__(self) -> None:
+        super().__init__("The response was too large.")
+
+
 async def read_bounded_response(
     response: aiohttp.ClientResponse, max_bytes: int
 ) -> bytes:
     if response.content_length is not None and response.content_length > max_bytes:
-        raise commands.BadArgument("The response was too large.")
+        raise ResponseTooLarge()
     chunks: list[bytes] = []
     size = 0
     async for chunk in response.content.iter_chunked(64 * 1024):
         size += len(chunk)
         if size > max_bytes:
-            raise commands.BadArgument("The response was too large.")
+            raise ResponseTooLarge()
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+async def read_remote_image(response: aiohttp.ClientResponse) -> bytes | None:
+    try:
+        return await read_bounded_response(response, MAX_REMOTE_IMAGE_BYTES)
+    except ResponseTooLarge:
+        return None
 
 
 def validate_connected_peer(
@@ -350,8 +403,6 @@ async def fetch_public_bytes(
 
                 data = await read_bounded_response(response, max_bytes)
                 return FetchedBytes(data, str(response.url), content_type)
-        except commands.CommandError:
-            raise
         except (aiohttp.ClientError, asyncio.TimeoutError) as error:
             raise commands.BadArgument("The media URL could not be fetched.") from error
 

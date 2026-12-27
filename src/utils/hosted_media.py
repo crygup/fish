@@ -15,7 +15,7 @@ from discord import ui
 from .emojis import loading
 from .media_edits import format_file_size, size_bytes
 from .paths import DOWNLOADS_ROOT
-from .temp_media import TEMP_MEDIA_TTL, TemporaryMediaError, read_temporary_media
+from .temp_media import TemporaryMedia, TemporaryMediaError, read_temporary_media
 
 if TYPE_CHECKING:
     from core import Fishie
@@ -36,23 +36,26 @@ def compression_limit(ctx: Context, target: str) -> int:
     return size_bytes(target)
 
 
-def media_footer(
-    mention: str, size: int, elapsed: float, *, original_size: int | None = None
-) -> str:
+def media_footer(ctx: Context, size: int, *, original_size: int | None = None) -> str:
+    invoker = ctx.interaction.user if ctx.interaction is not None else ctx.author
     sizes = format_file_size(size, compact=True)
     if original_size is not None:
         sizes = f"{format_file_size(original_size, compact=True)} → {sizes}"
-    duration = f"{elapsed:.1f}"
+    duration = f"{time.monotonic() - ctx.invoked_at:.1f}"
     unit = "second" if duration == "1.0" else "seconds"
-    return f"-# Invoked by {mention}, {sizes}, took {duration} {unit}"
+    return f"-# Invoked by {invoker.mention}, {sizes}, took {duration} {unit}"
 
 
 @dataclass(frozen=True)
 class MediaItem:
     filename: str
     size: int
-    url: str | None
+    hosted: TemporaryMedia | None
     gallery: bool
+
+    @property
+    def url(self) -> str | None:
+        return self.hosted.url if self.hosted else None
 
 
 @dataclass(frozen=True)
@@ -63,26 +66,32 @@ class MediaPost:
     limit: int
     footer: str = ""
     plain: bool = False
-    notice: str = "Oversized files are hosted for 30 minutes"
+    notice: str = "Links expire in {duration}"
 
     def oversized(self, item: MediaItem) -> bool:
         return item.url is not None and item.size > self.limit
 
-    def render(
-        self, color: discord.Colour | int, *, expires: float | None = None
-    ) -> dict[str, Any]:
-        expires = expires if expires is not None else time.monotonic() + TEMP_MEDIA_TTL
-        remaining = max(0, expires - time.monotonic())
+    def render(self, color: discord.Colour | int) -> dict[str, Any]:
+        # A retry or partial Nitro save must not restart any hosted file's clock.
+        first = min(
+            (i.hosted for i in self.items if i.hosted is not None),
+            key=lambda file: file.expires,
+            default=None,
+        )
+        remaining = max(0, first.expires - time.monotonic()) if first else 0
         button = (
-            SaveUsingNitro(self, expires)
-            if remaining and any(map(self.oversized, self.items))
+            SaveUsingNitro(self, first.expires)
+            if first and remaining and any(map(self.oversized, self.items))
             else None
         )
         if self.plain:
             # MKV files must never be embedded.
             view = ui.View(timeout=remaining).add_item(button) if button else None
+            lines = [i.url for i in self.items if i.url]
+            if self.footer:
+                lines.append(self.footer)
             return {
-                "content": "\n".join(i.url for i in self.items if i.url) or None,
+                "content": "\n".join(lines) or None,
                 "view": view,
             }
 
@@ -103,8 +112,9 @@ class MediaPost:
                 else:
                     container.add_item(ui.File(f"attachment://{item.filename}"))
         text = self.footer
-        if any(i.url for i in self.items):
-            text = f"{text} · {self.notice}" if text else f"-# {self.notice}"
+        if first:
+            notice = self.notice.format(duration=first.duration)
+            text = f"{text} · {notice}" if text else f"-# {notice}"
         if text:
             container.add_item(ui.TextDisplay(text))
         if button:
@@ -187,7 +197,7 @@ class SaveUsingNitro(ui.Button):
                     updated = replace(
                         self.post,
                         items=tuple(
-                            replace(i, url=None) if i in eligible else i
+                            replace(i, hosted=None) if i in eligible else i
                             for i in self.post.items
                         ),
                     )
@@ -200,8 +210,7 @@ class SaveUsingNitro(ui.Button):
                         **updated.render(
                             color
                             if color is not None
-                            else interaction.client.embedcolor,
-                            expires=self.expires,
+                            else interaction.client.embedcolor
                         ),
                         attachments=[*message.attachments, *files],
                         allowed_mentions=discord.AllowedMentions.none(),
