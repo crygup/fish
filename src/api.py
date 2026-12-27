@@ -5,7 +5,9 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from web_api import (
     accounts,
+    activity,
     auth,
+    giveaways,
     guilds,
     health,
     history,
@@ -30,6 +32,8 @@ for router in (
     media.router,
     webhooks.router,
     history.router,
+    activity.router,
+    giveaways.router,
     guilds.router,
     auth.router,
     accounts.router,
