@@ -9,13 +9,14 @@ import discord
 from cachetools import TTLCache
 from discord import MediaGalleryItem, app_commands, ui
 from discord.ext import commands
-from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from core import Cog
 from utils import (
     LastfmTimeConverter,
     lastfm_command,
     lastfm_period,
+    require_lastfm,
     to_image,
     to_thread,
 )
@@ -102,24 +103,6 @@ def _prepare_topster_cover(data: bytes) -> bytes | None:
         return None
 
 
-def _topster_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    return text_font("", size, mono=True)
-
-
-def _fit_topster_text(
-    draw: ImageDraw.ImageDraw,
-    text: str,
-    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
-    width: int,
-) -> str:
-    if draw.textlength(text, font=font) <= width:
-        return text
-    suffix = "…"
-    while text and draw.textlength(f"{text}{suffix}", font=font) > width:
-        text = text[:-1]
-    return f"{text.rstrip()}{suffix}"
-
-
 @to_thread
 def _render_topster(
     entries: list[tuple[str, str, bytes]],
@@ -132,6 +115,7 @@ def _render_topster(
     )
     text_x = TOPSTER_MARGIN + grid_width + 12
     text_width = TOPSTER_WIDTH - text_x - TOPSTER_MARGIN
+    font = text_font("", 15, mono=True)
 
     for index, (artist, album, cover_data) in enumerate(entries[:TOPSTER_COUNT]):
         row, column = divmod(index, TOPSTER_COLUMNS)
@@ -141,7 +125,6 @@ def _render_topster(
             canvas.paste(cover.convert("RGB"), (x, y))
 
         label_text = f"{artist} - {album}"
-        font = _topster_font(15)
         label = fit_inline_text(
             label_text,
             font,
@@ -251,13 +234,7 @@ class Topster(Cog):
     ):
         """Display the user's top albums as a Topster."""
         target = _topster_target_user(ctx, user)
-        try:
-            lfm_user = self.bot.db_cache.lastfm[target.id]
-        except KeyError:
-            raise commands.BadArgument(
-                "This user has not connected their Last.fm account. "
-                "Use `fish accounts` to connect it."
-            )
+        lfm_user = require_lastfm(ctx, target.id)
 
         async with ctx.typing():
             entries = await self._topster_entries(ctx, lfm_user, time_period)
@@ -284,7 +261,6 @@ class Topster(Cog):
                 details,
                 accent_color=self.bot.embedcolor,
             )
-            view_type = type("TopsterView", (ui.LayoutView,), {})
-            view = view_type(timeout=None)
+            view = ui.LayoutView(timeout=None)
             view.add_item(container)
             await ctx.send(file=file, view=view)

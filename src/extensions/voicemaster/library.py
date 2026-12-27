@@ -45,7 +45,7 @@ async def search(cog: VoiceMaster, ctx: Context, source: str, query: str) -> Non
         raise commands.BadArgument(
             "Search for a song or artist using up to 200 characters."
         )
-    cog._require_voice_caller(ctx)
+    cog._require_voice_member(ctx.author)
     await ctx.defer()
     tracks: list[VoiceTrack] = []
     try:
@@ -250,7 +250,8 @@ async def playlists(
         if not updates:
             raise commands.BadArgument("There's no song to save.")
     elif action == "add":
-        updates.append(_save(await cog._track_from_query(ctx, track)))
+        resolved = await cog._resolve_query(ctx, track)
+        updates.append(_save(await cog._track_from_query(ctx, resolved)))
 
     async with pool.acquire() as conn, conn.transaction():
         if action in ("create", "save"):

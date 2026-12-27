@@ -5,7 +5,6 @@ import datetime
 import random
 import re
 import shlex
-import time
 from importlib import import_module
 from io import BytesIO
 from typing import TYPE_CHECKING, Annotated, Any, Dict, List, Optional, cast
@@ -16,7 +15,6 @@ from discord import app_commands
 from discord.ext import commands
 from discord.utils import escape_markdown
 
-from core.handoff import is_legacy_instance
 from extensions.context import Context
 from extensions.media_effects.delivery import send_effect_result
 from extensions.media_effects.processing import repair_gif
@@ -37,7 +35,9 @@ from utils import (
 )
 from utils.converters import is_gif_page
 from utils.discovery import Results, label, lookup
-from utils.network import refresh_discord_attachment_url
+from utils.hosted_media import upload_limit
+from utils.media_sites import IMAGE_SUFFIXES
+from utils.network import MAX_MEDIA_BYTES, refresh_discord_attachment_url
 from utils.recognition import sample
 
 from .calculator import Calculator
@@ -50,9 +50,21 @@ from .tags import Tags
 
 if TYPE_CHECKING:
     from core import Fishie
-    from extensions.context import Context
 
-param = commands.param
+
+def pick_number(choices: str) -> int | None:
+    """Only treat a complete integer range as a request for a number."""
+    text = " ".join(choices.casefold().split()).rstrip(" .?!")
+    match = re.fullmatch(
+        r"(?:me )?(?:(?:a )?(?:random )?(?:number|integer) )?"
+        r"(?:(from|between) )?([+-]?\d{1,18})( *[-–—] *| to | through | and )([+-]?\d{1,18})"
+        r"(?: for me)?(?:,? (?:please|pls|plz))?",
+        text,
+    )
+    if not match or (match[3] == " and " and match[1] != "between"):
+        return None
+    low, high = sorted((int(match[2]), int(match[4])))
+    return random.randint(low, high)
 
 
 class DictionaryPages:
@@ -87,7 +99,7 @@ class DictionaryPages:
         return items
 
 
-def _qr_safe_text(value: object, limit: int = 1_500) -> str:
+def _display_text(value: object, limit: int) -> str:
     text = discord.utils.escape_mentions(escape_markdown(str(value or ""))).strip()
     if len(text) > limit:
         text = text[: limit - 1].rstrip() + "…"
@@ -131,12 +143,8 @@ def _decode_qr_values(data: bytes) -> list[str]:
     return list(dict.fromkeys(values))
 
 
-def _translate_display_text(value: object, limit: int = 3_500) -> str:
-    """Keep translated text from becoming a mention or overflowing a display."""
-    text = discord.utils.escape_mentions(escape_markdown(str(value or ""))).strip()
-    if len(text) > limit:
-        text = text[: limit - 1].rstrip() + "…"
-    return text or "(empty)"
+async def _send_transformed(ctx: Context, text: str) -> None:
+    await ctx.send(text[:2000], allowed_mentions=discord.AllowedMentions.none())
 
 
 class TranslateView(discord.ui.LayoutView):
@@ -144,10 +152,10 @@ class TranslateView(discord.ui.LayoutView):
 
     def __init__(self, ctx: Context, result: Any) -> None:
         super().__init__(timeout=120)
-        source = _translate_display_text(result.source_language, 100)
-        target = _translate_display_text(result.target_language, 100)
-        original = _translate_display_text(result.original)
-        translated = _translate_display_text(result.translated)
+        source = _display_text(result.source_language, 100)
+        target = _display_text(result.target_language, 100)
+        original = _display_text(result.original, 3_500)
+        translated = _display_text(result.translated, 3_500)
         self.add_item(
             discord.ui.Container(
                 discord.ui.TextDisplay("## Translated"),
@@ -208,12 +216,32 @@ class Tools(
 
     emoji = discord.PartialEmoji(name="\U0001f6e0")
 
-    @commands.hybrid_command(aliases=["pick"], usage="<choice> | <choice> [| ...]")
-    @app_commands.describe(
-        choices="At least two options. Use | to separate multi-word choices."
+    @commands.hybrid_command(
+        aliases=["pick"], usage="<min>-<max> or [choice | choice | ...] [images]"
     )
-    async def choose(self, ctx: Context, *, choices: str) -> None:
-        """Pick one option. Separate choices with spaces, commas, pipes or newlines."""
+    @app_commands.describe(
+        choices="A range like 1-25 or text choices. Use | to separate multi-word choices.",
+        image="Include an image as a choice.",
+        image2="Include a second image.",
+        image3="Include a third image.",
+    )
+    async def choose(
+        self,
+        ctx: Context,
+        *,
+        choices: str = "",
+        image: discord.Attachment | None = None,
+        image2: discord.Attachment | None = None,
+        image3: discord.Attachment | None = None,
+    ) -> None:
+        """Pick a number in a range or choose randomly from text and attached images.
+
+        Separate text choices with spaces, commas, pipes or newlines.
+        """
+        number = pick_number(choices)
+        if number is not None:
+            await ctx.send(str(number), allowed_mentions=discord.AllowedMentions.none())
+            return
         delimiter = next((s for s in ("|", "\n", ",") if s in choices), None)
         try:
             parts = (
@@ -225,14 +253,47 @@ class Tools(
             raise commands.BadArgument(
                 "Close the quote or separate choices with |."
             ) from None
-        options = [v.strip().strip('"') for v in parts if v.strip().strip('"')]
+        options: list[str | discord.Attachment] = [
+            v.strip().strip('"') for v in parts if v.strip().strip('"')
+        ]
+        attachments = (
+            (image, image2, image3) if ctx.interaction else ctx.message.attachments
+        )
+        for item in attachments:
+            if item is None:
+                continue
+            mime = (item.content_type or "").lower()
+            if mime.startswith("image/") or (
+                mime in {"", "application/octet-stream"}
+                and item.filename.lower().endswith(
+                    (*IMAGE_SUFFIXES, ".gif", ".apng", ".bmp")
+                )
+            ):
+                options.append(item)
         if len(options) < 2:
             raise commands.BadArgument(
-                "Give me at least two choices, e.g. `fish choose pizza | ice cream`."
+                "Give me at least two choices using text, attached images, or both."
             )
-        await ctx.send(
-            random.choice(options), allowed_mentions=discord.AllowedMentions.none()
-        )
+        picked = random.choice(options)
+        mentions = discord.AllowedMentions.none()
+        if isinstance(picked, str):
+            await ctx.send(picked, allowed_mentions=mentions)
+            return
+        if (
+            picked.size <= min(upload_limit(ctx), MAX_MEDIA_BYTES)
+            and ctx.bot_permissions.attach_files
+        ):
+            if ctx.interaction:
+                await ctx.defer()
+            try:
+                file = await picked.to_file(spoiler=picked.is_spoiler())
+            except discord.HTTPException:
+                pass
+            else:
+                await ctx.send(file=file, allowed_mentions=mentions)
+                return
+        url = f"||<{picked.url}>||" if picked.is_spoiler() else picked.url
+        await ctx.send(url, allowed_mentions=mentions)
 
     @commands.hybrid_command(aliases=["define"])
     @app_commands.describe(word="English word or phrase to look up.")
@@ -316,18 +377,12 @@ class Tools(
     @text.command(name="merica", aliases=("cm",))
     async def text_merica(self, ctx: Context, *, words: str) -> None:
         """Separate words with United States flag emojis."""
-        await ctx.send(
-            re.sub(" ", " \U0001f1fa\U0001f1f8 ", words)[:2000],
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await _send_transformed(ctx, re.sub(" ", " \U0001f1fa\U0001f1f8 ", words))
 
     @text.command(name="reverse")
     async def text_reverse(self, ctx: Context, *, words: str) -> None:
         """Reverse the supplied text."""
-        await ctx.send(
-            words[::-1][:2000],
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await _send_transformed(ctx, words[::-1])
 
     @text.command(name="uwu", aliases=("uwuify", "owo"))
     async def text_uwu(self, ctx: Context, *, words: str) -> None:
@@ -343,10 +398,7 @@ class Tools(
             transformed,
             flags=re.IGNORECASE,
         )
-        await ctx.send(
-            transformed[:2000],
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await _send_transformed(ctx, transformed)
 
     @text.command(name="random-caps")
     async def text_random_caps(self, ctx: Context, *, words: str) -> None:
@@ -355,28 +407,19 @@ class Tools(
             character.upper() if random.choice((True, False)) else character.lower()
             for character in words
         )
-        await ctx.send(
-            transformed[:2000],
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await _send_transformed(ctx, transformed)
 
     @text.command(name="title")
     async def text_title(self, ctx: Context, *, words: str) -> None:
         """Apply title case to the supplied text."""
-        await ctx.send(
-            words.title()[:2000],
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await _send_transformed(ctx, words.title())
 
     @text.command(name="swap-words")
     async def text_swap_words(self, ctx: Context, *, words: str) -> None:
         """Randomly reorder all words in the supplied text."""
         split_words = words.split()
         random.shuffle(split_words)
-        await ctx.send(
-            " ".join(split_words)[:2000],
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await _send_transformed(ctx, " ".join(split_words))
 
     @cast(Any, commands.hybrid_group)(
         name="pokemon",
@@ -456,7 +499,7 @@ class Tools(
         view = discord.ui.LayoutView(timeout=300)
         view.add_item(
             discord.ui.Container(
-                discord.ui.TextDisplay(f"## QR code\n**Text:** {_qr_safe_text(text)}"),
+                discord.ui.TextDisplay(f"## QR code\n**Text:** {_display_text(text, 1_500)}"),
                 discord.ui.Separator(),
                 discord.ui.MediaGallery(
                     discord.MediaGalleryItem("attachment://qrcode.png")
@@ -516,7 +559,7 @@ class Tools(
 
         lines = ["## QR code contents"]
         lines.extend(
-            f"{index}. `{_qr_safe_text(value, 1_800)}`"
+            f"{index}. `{_display_text(value, 1_800)}`"
             for index, value in enumerate(values, 1)
         )
         lines.append("\n*Decoded with OpenCV.*")
@@ -624,25 +667,11 @@ class Tools(
         )
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
-    @staticmethod
-    def _resolve_guild(bot: Fishie, value: str) -> discord.Guild | None:
-        value = value.strip()
-        if value.isdigit():
-            return bot.get_guild(int(value))
-
-        matches = [
-            guild for guild in bot.guilds if guild.name.casefold() == value.casefold()
-        ]
-        return matches[0] if len(matches) == 1 else None
-
     def _highlight_task_done(self, task: asyncio.Task[None]) -> None:
         self._highlight_tasks.discard(task)
         if task.cancelled():
             return
-        try:
-            error = task.exception()
-        except asyncio.CancelledError:
-            return
+        error = task.exception()
         if error:
             self.bot.logger.error("Highlight notification failed", exc_info=error)
 
@@ -697,7 +726,7 @@ class Tools(
         # During the handoff the replacement instance owns all tracking and
         # notification side effects.  Keep the legacy process read-only so it
         # cannot duplicate highlight activity or DMs.
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         guild = message.guild
         if guild is None or message.author.bot:
@@ -736,7 +765,7 @@ class Tools(
         user: discord.User | discord.Member,
         when: datetime.datetime,
     ) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         guild = getattr(channel, "guild", None)
         if guild is not None and not user.bot:
@@ -844,7 +873,7 @@ class Tools(
         if ctx.guild is None:
             raise commands.NoPrivateMessage()
 
-        source_guild = self._resolve_guild(self.bot, source)
+        source_guild = self._resolve_guild(source)
         if source_guild is None:
             raise commands.BadArgument(
                 "I could not find one unique server matching that ID or name."
@@ -979,9 +1008,8 @@ class Tools(
 
     @commands.command(name="embedfix", aliases=("embed-fix",))
     async def embedfix(self, ctx: Context, *, media: str | None = None) -> None:
-        """Re-encode an animated GIF that renders incorrectly in Discord."""
+        """Fix a GIF that doesn't display correctly in Discord."""
 
-        started = time.monotonic()
         async with ctx.typing():
             source = await MediaConverter(gif_limit=50 * 1024 * 1024).convert(
                 ctx, media or ""
@@ -998,13 +1026,7 @@ class Tools(
             except ValueError as error:
                 raise commands.BadArgument(str(error)) from error
 
-        await send_effect_result(
-            self.bot,
-            ctx,
-            result,
-            started=started,
-            note="Re-encoded for Discord's GIF renderer",
-        )
+        await send_effect_result(self.bot, ctx, result)
 
     @commands.command(name="urban")
     async def urban(self, ctx: Context, *, word: str):
@@ -1065,11 +1087,20 @@ class Tools(
                 resolved = get_member(int(user_id))
         return str(getattr(resolved, "name", user_id))
 
-    @commands.hybrid_group(name="leaderboard", aliases=("lb",), fallback="xp")
+    @commands.hybrid_group(
+        name="leaderboard",
+        aliases=("lb",),
+        ignore_extra=False,
+    )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def leaderboard(self, ctx: Context):
         """Check the global XP leaderboard"""
+        await self.leaderboard_xp(ctx)
+
+    @leaderboard.command(name="xp", ignore_extra=False)
+    async def leaderboard_xp(self, ctx: Context):
+        """Check the global XP leaderboard."""
         async with ctx.typing():
             xp = await self.bot.pool.fetch(
                 "SELECT user_id, xp FROM message_xp "
@@ -1201,7 +1232,7 @@ class Tools(
 
         url = f"https://img.pokemondb.net/artwork/large/{name}.jpg"
 
-        img_data: bytes | None = None
+        img_data: bytes
         async with ctx.typing():
             for attempt in range(3):
                 try:
@@ -1227,9 +1258,6 @@ class Tools(
                     name = row["pokemon_name"]
                     display = name.capitalize()
                     url = f"https://img.pokemondb.net/artwork/large/{name}.jpg"
-
-        if img_data is None:
-            raise commands.BadArgument("Couldn't load an image.")
 
         embed = discord.Embed(
             color=self.bot.embedcolor, title="What Pokémon is this? You have 5 guesses."

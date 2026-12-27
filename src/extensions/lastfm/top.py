@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, Union, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import discord
 from cachetools import TTLCache
@@ -20,18 +20,18 @@ from utils import (
     lastfm_command,
     lastfm_period,
     plural,
+    require_lastfm,
 )
+
+from .charts import modeName, topMode
+from .lyrics import _discord_user_id as _track_target_id
+from .lyrics import _lastfm_value as _track_value
 
 if TYPE_CHECKING:
     from extensions.context import Context
 
 
 period: str = commands.param(converter=LastfmTimeConverter, default="overall")
-topMode: TypeAlias = Union[
-    Literal["gettopartists"], Literal["gettopalbums"], Literal["gettoptracks"]
-]
-modeName = {"gettopartists": "artist", "gettopalbums": "album", "gettoptracks": "track"}
-DISCORD_USER_RE = re.compile(r"^(?:<@!?(?P<mention>\d{15,22})>|(?P<id>\d{15,22}))$")
 TRACK_PERIODS = {
     "overall": "overall",
     "alltime": "overall",
@@ -71,16 +71,6 @@ ARTIST_TRACK_CACHE = TTLCache[tuple[str, str], list[dict[str, Any]]](
 )
 
 
-def _track_value(value: Any, *keys: str) -> str:
-    if isinstance(value, dict):
-        for key in keys:
-            item = value.get(key)
-            if item:
-                return str(item)
-        return ""
-    return str(value or "")
-
-
 def _track_playcount(value: Any) -> int:
     if not isinstance(value, dict):
         return 0
@@ -98,19 +88,12 @@ def _sorted_tracks(tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     )
 
 
-def _track_target_id(value: str) -> int | None:
-    match = DISCORD_USER_RE.fullmatch(value.strip())
-    if not match:
-        return None
-    return int(match.group("mention") or match.group("id"))
-
-
 class TrackListPageSource:
     def __init__(
         self,
         *,
         heading: str,
-        subtitle: str,
+        subtitle: str = "",
         tracks: list[dict[str, Any]],
         per_page: int = 10,
     ) -> None:
@@ -185,7 +168,7 @@ class Top(Cog):
             )
             if not dates:
                 raise commands.BadArgument(
-                    "Use hourly, daily, weekly, monthly, quarterly, half-yearly, yearly, biyearly, overall, or YYYY-MM-DD to YYYY-MM-DD."
+                    "Try a period like `weekly` or a date range like `2026-01-01 to 2026-01-22`."
                 )
             try:
                 start = datetime.fromisoformat(dates[1]).replace(tzinfo=timezone.utc)
@@ -252,8 +235,11 @@ class Top(Cog):
         return query, time_period
 
     def _track_arguments(
-        self, query: str | None, time_period: str, user_id: int
+        self, query: str | None, time_period: str, user_id: int, *, prefix: bool = False
     ) -> tuple[str, str, int]:
+        if prefix and time_period != "overall":
+            query = f"{time_period} {query or ''}"
+            time_period = "overall"
         remaining = []
         periods = []
         users = []
@@ -297,10 +283,6 @@ class Top(Cog):
                     "page": page,
                 }
             )
-            if response.get("error"):
-                raise commands.BadArgument(
-                    "Last.fm could not load this track chart. Please try again shortly."
-                )
             return response.get("toptracks", {})
 
         def collect(data: dict[str, Any]) -> None:
@@ -339,16 +321,11 @@ class Top(Cog):
         ctx: Context,
         *,
         heading: str,
-        subtitle: str,
         tracks: list[dict[str, Any]],
     ) -> None:
         tracks = _sorted_tracks(tracks)[:100]
         pages = LayoutPager(
-            TrackListPageSource(
-                heading=heading,
-                subtitle=subtitle,
-                tracks=tracks,
-            ),
+            TrackListPageSource(heading=heading, tracks=tracks),
             ctx=ctx,
             accent_color=ctx.embedcolor,
         )
@@ -379,7 +356,6 @@ class Top(Cog):
                 )
             enriched = dict(track)
             enriched["playcount"] = info.get("userplaycount", 0)
-            enriched["url"] = info.get("url") or enriched.get("url")
             return enriched
 
         # Don't enqueue an entire album ahead of other people's requests.
@@ -397,14 +373,12 @@ class Top(Cog):
         user: discord.User | None = None,
     ) -> None:
         value, time_period, target_id = self._track_arguments(
-            query, time_period, user.id if user else ctx.author.id
+            query,
+            time_period,
+            user.id if user else ctx.author.id,
+            prefix=ctx.interaction is None,
         )
-        username = self.bot.db_cache.lastfm.get(target_id or ctx.author.id)
-        if not username:
-            raise commands.BadArgument(
-                "Connect your Last.fm account with `fish accounts` to view your "
-                "album track playcounts."
-            )
+        username = require_lastfm(ctx, target_id)
         if not value:
             artist, album = await cast(Any, self)._lastfm_current_album(username)
             value = f"{artist} - {album}"
@@ -429,7 +403,6 @@ class Top(Cog):
         await self._start_track_pages(
             ctx,
             heading=f"{username}'s top tracks for {item.get('name') or album_name} for {artist}",
-            subtitle="",
             tracks=tracks,
         )
 
@@ -441,14 +414,12 @@ class Top(Cog):
         user: discord.User | None = None,
     ) -> None:
         value, time_period, target_id = self._track_arguments(
-            query, time_period, user.id if user else ctx.author.id
+            query,
+            time_period,
+            user.id if user else ctx.author.id,
+            prefix=ctx.interaction is None,
         )
-        username = self.bot.db_cache.lastfm.get(target_id or ctx.author.id)
-        if not username:
-            raise commands.BadArgument(
-                "Connect your Last.fm account with `fish accounts` to view your "
-                "artist track playcounts."
-            )
+        username = require_lastfm(ctx, target_id)
         if not value:
             value, _ = await cast(Any, self)._lastfm_current_track(username)
         artist_info, artist_name = await cast(Any, self)._entity_response(
@@ -463,7 +434,6 @@ class Top(Cog):
         await self._start_track_pages(
             ctx,
             heading=f"{username}'s top tracks for {artist_name}",
-            subtitle="",
             tracks=tracks,
         )
 
@@ -474,13 +444,7 @@ class Top(Cog):
         mode: topMode,
         time_period: str = "overall",
     ):
-        try:
-            lfm_user = self.bot.db_cache.lastfm[user.id]
-        except KeyError:
-            raise commands.BadArgument(
-                "This user has not connected their Last.fm account. "
-                "Use `fish accounts` to connect it."
-            )
+        lfm_user = require_lastfm(ctx, user.id)
 
         data = {
             "method": f"user.{mode}",
@@ -615,22 +579,13 @@ class Top(Cog):
         query: str | None = None,
         user: discord.User | None = None,
     ) -> None:
-        """List an album's tracks sorted by playcount."""
+        """Show an album's tracks ranked by plays.
+
+        Use hourly, daily, weekly, monthly, quarterly, half-yearly, yearly,
+        biyearly, overall or a date range like `2026-01-01 to 2026-01-22`.
+        """
 
         async with ctx.typing():
-            if ctx.interaction is None:
-                query = (
-                    " ".join(
-                        part
-                        for part in (
-                            time_period if time_period != "overall" else "",
-                            query,
-                        )
-                        if part
-                    )
-                    or None
-                )
-                time_period = "overall"
             await self._show_album_tracks(ctx, query, time_period, user)
 
     @commands.hybrid_command(name="artisttracks", aliases=("artisttrack", "at"))
@@ -647,20 +602,11 @@ class Top(Cog):
         query: str | None = None,
         user: discord.User | None = None,
     ) -> None:
-        """List an artist's tracks sorted by playcount."""
+        """Show an artist's tracks ranked by plays.
+
+        Use hourly, daily, weekly, monthly, quarterly, half-yearly, yearly,
+        biyearly, overall or a date range like `2026-01-01 to 2026-01-22`.
+        """
 
         async with ctx.typing():
-            if ctx.interaction is None:
-                query = (
-                    " ".join(
-                        part
-                        for part in (
-                            time_period if time_period != "overall" else "",
-                            query,
-                        )
-                        if part
-                    )
-                    or None
-                )
-                time_period = "overall"
             await self._show_artist_tracks(ctx, query, time_period, user)

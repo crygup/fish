@@ -7,7 +7,6 @@ from discord.ext import commands
 from discord.utils import escape_markdown
 
 from core import Cog, is_operational_guild
-from core.handoff import is_legacy_instance
 from utils import SimplePages, extract, ratio
 
 if TYPE_CHECKING:
@@ -66,18 +65,16 @@ class Tags(Cog):
             guild_id,
         )
 
-    async def _resolve_tag(self, guild_id: int, value: str) -> tuple[Any, bool] | None:
+    async def _resolve_tag(self, guild_id: int, value: str) -> tuple[Any, bool]:
         key = self._key(value)
-        if not key:
-            return None
-        rows = await self._tag_rows(guild_id)
+        rows = await self._tag_rows(guild_id) if key else []
         for row in rows:
             if self._key(str(row["name"])) == key:
                 return row, False
         for row in rows:
             if any(self._key(str(alias)) == key for alias in (row["aliases"] or [])):
                 return row, True
-        return None
+        raise commands.BadArgument("That tag does not exist.")
 
     @staticmethod
     def _owner_id(row: Any) -> int | None:
@@ -117,10 +114,7 @@ class Tags(Cog):
     async def _send_tag(self, ctx: Context, name: str) -> None:
         if ctx.guild is None:
             raise commands.NoPrivateMessage()
-        result = await self._resolve_tag(ctx.guild.id, name)
-        if result is None:
-            raise commands.BadArgument("That tag does not exist.")
-        row, _ = result
+        row, _ = await self._resolve_tag(ctx.guild.id, name)
         if self.bot.db_cache.guild_tracking_enabled(ctx.guild.id, "tags"):
             await self.bot.pool.execute(
                 "UPDATE tags SET uses = uses + 1 WHERE id = $1", row["id"]
@@ -168,10 +162,7 @@ class Tags(Cog):
     async def tag_alias(self, ctx: GuildContext, alias: str, tag_name: str) -> None:
         """Add an alias to a tag."""
         alias = self._clean_name(alias, label="Alias")
-        result = await self._resolve_tag(ctx.guild.id, tag_name)
-        if result is None:
-            raise commands.BadArgument("That tag does not exist.")
-        row, matched_alias = result
+        row, matched_alias = await self._resolve_tag(ctx.guild.id, tag_name)
         if matched_alias:
             raise commands.BadArgument("Use the tag's main name when adding an alias.")
         if not self._can_manage(ctx, row):
@@ -194,10 +185,7 @@ class Tags(Cog):
     @commands.guild_only()
     async def tag_delete(self, ctx: GuildContext, *, tag_name: str) -> None:
         """Delete a tag or, when an alias is supplied, only that alias."""
-        result = await self._resolve_tag(ctx.guild.id, tag_name)
-        if result is None:
-            raise commands.BadArgument("That tag does not exist.")
-        row, matched_alias = result
+        row, matched_alias = await self._resolve_tag(ctx.guild.id, tag_name)
         if not self._can_manage(ctx, row):
             raise commands.CheckFailure(
                 "Only the tag owner or a moderator can delete it."
@@ -228,10 +216,7 @@ class Tags(Cog):
     async def tag_rename(self, ctx: GuildContext, new_name: str, old_name: str) -> None:
         """Rename a tag's main name."""
         new_name = self._clean_name(new_name)
-        result = await self._resolve_tag(ctx.guild.id, old_name)
-        if result is None:
-            raise commands.BadArgument("That tag does not exist.")
-        row, matched_alias = result
+        row, matched_alias = await self._resolve_tag(ctx.guild.id, old_name)
         if matched_alias:
             raise commands.BadArgument("Use the tag's main name when renaming it.")
         if not self._can_manage(ctx, row):
@@ -252,10 +237,7 @@ class Tags(Cog):
     @commands.guild_only()
     async def tag_info(self, ctx: GuildContext, *, tag_name: str) -> None:
         """Show information about a tag."""
-        result = await self._resolve_tag(ctx.guild.id, tag_name)
-        if result is None:
-            raise commands.BadArgument("That tag does not exist.")
-        row, _ = result
+        row, _ = await self._resolve_tag(ctx.guild.id, tag_name)
         aliases = (
             ", ".join(
                 f"`{escape_markdown(str(alias))}`" for alias in (row["aliases"] or [])
@@ -326,11 +308,9 @@ class Tags(Cog):
     @commands.guild_only()
     async def tag_raw(self, ctx: GuildContext, *, tag_name: str) -> None:
         """Show a tag's content without rendering Markdown."""
-        result = await self._resolve_tag(ctx.guild.id, tag_name)
-        if result is None:
-            raise commands.BadArgument("That tag does not exist.")
+        row, _ = await self._resolve_tag(ctx.guild.id, tag_name)
         await ctx.send(
-            escape_markdown(str(result[0]["content"])),
+            escape_markdown(str(row["content"])),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -362,8 +342,7 @@ class Tags(Cog):
             ctx.guild.id,
             member.id,
         )
-        if row is None:
-            raise commands.BadArgument("Tag statistics are unavailable right now.")
+        assert row is not None
         await ctx.send(
             f"**Tag stats for {escape_markdown(member.name)}**\n"
             f"Tags: `{int(row['tags']):,}`\nUses: `{int(row['uses']):,}`",
@@ -377,10 +356,7 @@ class Tags(Cog):
     ) -> None:
         """Transfer a tag to another member."""
         self._require_tag_tracking(ctx)
-        result = await self._resolve_tag(ctx.guild.id, tag_name)
-        if result is None:
-            raise commands.BadArgument("That tag does not exist.")
-        row, matched_alias = result
+        row, matched_alias = await self._resolve_tag(ctx.guild.id, tag_name)
         if matched_alias:
             raise commands.BadArgument("Use the tag's main name when transferring it.")
         if not self._can_manage(ctx, row):
@@ -445,10 +421,7 @@ class Tags(Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        result = await self._resolve_tag(ctx.guild.id, tag_name)
-        if result is None:
-            raise commands.BadArgument("That tag does not exist.")
-        row, _ = result
+        row, _ = await self._resolve_tag(ctx.guild.id, tag_name)
         self._require_tag_tracking(ctx)
         if row["claimed"]:
             raise commands.BadArgument("That tag is already claimed.")
@@ -470,10 +443,7 @@ class Tags(Cog):
     async def tag_edit(self, ctx: GuildContext, name: str, *, new_content: str) -> None:
         """Edit a tag's content."""
         content = self._clean_content(new_content)
-        result = await self._resolve_tag(ctx.guild.id, name)
-        if result is None:
-            raise commands.BadArgument("That tag does not exist.")
-        row, matched_alias = result
+        row, matched_alias = await self._resolve_tag(ctx.guild.id, name)
         if matched_alias:
             raise commands.BadArgument("Use the tag's main name when editing it.")
         if not self._can_manage(ctx, row):
@@ -495,7 +465,7 @@ class Tags(Cog):
     @commands.Cog.listener("on_member_remove")
     async def _tag_member_remove(self, member: discord.Member) -> None:
         """Release tags when their owner leaves instead of deleting them."""
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(member):
             return

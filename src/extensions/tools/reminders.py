@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import datetime
-import random
 import re
 import textwrap
 from collections.abc import Mapping
+from copy import copy
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Sequence, cast
 
 import asyncpg
@@ -18,7 +18,7 @@ from discord.ext import commands
 from typing_extensions import Annotated
 
 from core import Cog
-from core.handoff import is_legacy_instance
+from core.responses import Reply, Responses
 from utils import FieldPageSource, Pager, formats, fuzzy, time
 from utils.timezone_locations import OfflineLocationResolver
 
@@ -52,14 +52,7 @@ _RETRY_DELAYS = (30, 120, 600, 3600, 21600)
 
 
 def _reminder_json_filters(kwargs: Mapping[str, Any], *, start: int = 2) -> list[str]:
-    """Build safe JSON-path predicates for reminder lookup operations.
-
-    PostgreSQL does not accept a bind parameter for an identifier embedded in
-    a JSON path expression, so these predicates necessarily include the key in
-    the SQL text.  Reminder keys are internal values, but validate them before
-    interpolation so a future caller cannot turn this helper into SQL
-    injection.  Values remain normal bind parameters in the caller.
-    """
+    """Validate interpolated JSON path keys; the caller binds the values."""
 
     predicates: list[str] = []
     for index, key in enumerate(kwargs, start=start):
@@ -218,8 +211,7 @@ class Timer:
 
     @property
     def human_delta(self) -> str:
-        # Discord formatting needs an aware datetime even though reminder
-        # scheduling deliberately uses naive UTC internally.
+        # Temporary and older timers may have naive UTC creation times.
         created_at = self.created_at.replace(tzinfo=datetime.timezone.utc)
         return discord.utils.format_dt(created_at, "R")
 
@@ -252,6 +244,59 @@ def parse_utc_offset(argument: str) -> Optional[TimeZone]:
     sign = match["sign"]
     key = f"UTC{sign}{hours:02d}:{minutes:02d}"
     return TimeZone(label=key, key=key)
+
+
+async def _prepare_reminder_dm(
+    cog: Reminder, interaction: discord.Interaction
+) -> tuple[discord.DMChannel | None, bool]:
+    """Resolve the destination before persisting a private reminder."""
+    deferred = False
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
+            deferred = True
+    except (discord.HTTPException, discord.InteractionResponded):
+        # A wrapper may already have acknowledged the interaction.
+        pass
+    return await cog._author_dm(interaction.user.id), deferred
+
+
+async def _respond_in_dm(
+    cog: Reminder,
+    interaction: discord.Interaction,
+    author_dm: discord.DMChannel | None,
+    deferred: bool,
+    response: str,
+    *,
+    validation: bool = False,
+) -> None:
+    if author_dm is not None:
+        try:
+            await author_dm.send(response)
+        except discord.HTTPException:
+            cog.bot.logger.warning(
+                "Could not send reminder %s to user DM %s",
+                "validation error" if validation else "acknowledgement",
+                interaction.user.id,
+                exc_info=True,
+            )
+        else:
+            if deferred:
+                try:
+                    await interaction.delete_original_response()
+                except discord.HTTPException:
+                    pass
+            return
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.send_message(response, ephemeral=True)
+    except (discord.HTTPException, discord.InteractionResponded):
+        cog.bot.logger.warning(
+            "Could not acknowledge reminder %s for user %s",
+            "validation error" if validation else "interaction",
+            interaction.user.id,
+            exc_info=True,
+        )
 
 
 class Reminder(Cog):
@@ -289,7 +334,7 @@ class Reminder(Cog):
         self._current_timer: Optional[Timer] = None
         self._task: asyncio.Task[None] | None = None
         self._deliveries: set[asyncio.Task[None]] = set()
-        if not is_legacy_instance(bot):
+        if not bot.is_legacy_bot:
             self._task = bot.loop.create_task(self.dispatch_timers())
         self.valid_timezones: set[str] = set(get_zonefile_instance().zones)
         self._timezone_aliases: dict[str, str] = {
@@ -398,7 +443,10 @@ class Reminder(Cog):
             return self._timezone_cache[user_id]
         query = "SELECT timezone from user_settings WHERE user_id = $1;"
         record = await self.bot.pool.fetchrow(query, user_id)
-        zone = record["timezone"] if record else None
+        # Older installations default every new settings row to 'UTC', even
+        # when the user has never set a timezone. Reserve Etc/UTC for opt-ins.
+        stored = record["timezone"] if record else None
+        zone = None if stored == "UTC" else "UTC" if stored == "Etc/UTC" else stored
         self._timezone_cache[user_id] = zone
         return zone
 
@@ -408,7 +456,25 @@ class Reminder(Cog):
             return datetime.timezone.utc
         return dateutil.tz.gettz(tz) or datetime.timezone.utc
 
-    def resolve_timezones(self, query: str) -> list[TimeZone]:
+    async def save_timezone(
+        self, user_id: int, zone: str, *, only_if_unset: bool = False
+    ) -> bool:
+        saved = await self.bot.pool.fetchval(
+            """INSERT INTO user_settings (user_id, timezone)
+               VALUES ($1, $2)
+               ON CONFLICT (user_id) DO UPDATE SET timezone = EXCLUDED.timezone
+               WHERE NOT $3 OR user_settings.timezone IS NULL OR user_settings.timezone = 'UTC'
+               RETURNING timezone""",
+            user_id,
+            "Etc/UTC" if zone == "UTC" else zone,
+            only_if_unset,
+        )
+        self._timezone_cache.pop(user_id, None)
+        return saved is not None
+
+    def resolve_timezones(
+        self, query: str, *, include_alternates: bool = True
+    ) -> list[TimeZone]:
         offset = parse_utc_offset(query)
         if offset is not None:
             return [offset]
@@ -431,7 +497,9 @@ class Reminder(Cog):
 
         return [
             TimeZone(label=match.label, key=match.timezone)
-            for match in self._location_resolver.resolve(query, limit=100)
+            for match in self._location_resolver.resolve(
+                query, limit=100, include_alternates=include_alternates
+            )
         ]
 
     def find_timezones(self, query: str) -> list[TimeZone]:
@@ -481,18 +549,22 @@ class Reminder(Cog):
     async def call_timer(self, timer: Timer) -> None:
         # Claim only a still-present, due reminder. A process killed mid-send
         # leaves the record available again after the short lease expires.
-        attempt = await self.bot.pool.fetchval(
+        row = await self.bot.pool.fetchrow(
             """UPDATE reminders SET extra = extra || jsonb_build_object(
                    'retry_at', now() + interval '2 minutes',
                    'delivery_attempt', COALESCE((extra->>'delivery_attempt')::int, 0) + 1)
                WHERE id=$1 AND event='reminder' AND NOT (extra ? 'delivery_failed')
                  AND GREATEST(expires, (extra->>'retry_at')::timestamptz) <= now()
-               RETURNING (extra->>'delivery_attempt')::int""",
+               RETURNING *""",
             timer.id,
         )
-        if attempt is None:
+        if row is None:
             return
-        task = asyncio.create_task(self._finish_delivery(timer, attempt))
+        # A note-only edit may have committed since the scheduler woke up.
+        # Deliver exactly the version claimed by this UPDATE.
+        task = asyncio.create_task(
+            self._finish_delivery(Timer(record=row), row["extra"]["delivery_attempt"])
+        )
         self._deliveries.add(task)
         task.add_done_callback(self._deliveries.discard)
 
@@ -635,9 +707,7 @@ class Reminder(Cog):
             Special keyword-only argument to use as the creation time.
             Should make the timedeltas a bit more consistent.
         timezone: str
-            Special keyword-only argument to use as the timezone for the
-            expiry time. This automatically adjusts the expiry time to be
-            in the future, should it be in the past.
+            Timezone metadata stored with the supplied UTC-normalized deadline.
 
         Note
         ------
@@ -667,17 +737,9 @@ class Reminder(Cog):
             else now.replace(tzinfo=datetime.timezone.utc)
         )
 
-        timer = Timer.temporary(
-            event=event,
-            args=args,
-            kwargs=kwargs,
-            expires=when,
-            created=now,
-            timezone=timezone_name,
-        )
         query = """INSERT INTO reminders (event, extra, expires, created, timezone)
                    VALUES ($1, $2::jsonb, $3, $4, $5)
-                   RETURNING id;
+                   RETURNING id, event, extra, expires, created, timezone;
                 """
 
         row = await pool.fetchrow(
@@ -687,11 +749,109 @@ class Reminder(Cog):
         if row is None:
             raise commands.BadArgument("No results.")
 
-        timer.id = row[0]
-
         self._have_data.set()
+        return Timer(record=row)
 
-        return timer
+    async def save_message_reminder(
+        self, ctx: Context, when: datetime.datetime, note: str, zone: str
+    ) -> Timer | str:
+        if not ctx.is_command_edit:
+            timer = await self.create_timer(
+                when,
+                "reminder",
+                ctx.author.id,
+                ctx.channel.id,
+                note,
+                created=ctx.message.created_at,
+                message_id=ctx.message.id,
+                source_command=ctx.command.qualified_name,
+                timezone=zone,
+            )
+            ctx.allow_command_edits(target=timer.id)
+            return timer
+
+        # UserFriendlyTime starts at message.created_at, not edited_at. The
+        # latter is only an ordering token to reject a slower, older edit.
+        if not ctx.edit_target or not ctx.message.edited_at:
+            return "send a new message to set a reminder"
+        if when <= discord.utils.utcnow():
+            return "that time has already passed, so i didn't change the reminder"
+        row = await self.bot.pool.fetchrow(
+            """UPDATE reminders
+               SET expires=$5, timezone=$6,
+                   extra=jsonb_set(extra, '{args,2}', to_jsonb($7::text))
+                         || jsonb_build_object('edited_at', $8::timestamptz)
+               WHERE id=$1 AND event='reminder' AND extra #>> '{args,0}'=$2
+                 AND extra #>> '{args,1}'=$3 AND extra #>> '{kwargs,message_id}'=$4
+                 AND expires > clock_timestamp() AND $5 > clock_timestamp()
+                 AND NOT (extra ? 'delivery_attempt') AND NOT (extra ? 'delivery_failed')
+                 AND (NOT (extra ? 'edited_at') OR (extra->>'edited_at')::timestamptz < $8)
+               RETURNING *""",
+            ctx.edit_target,
+            str(ctx.author.id),
+            str(ctx.channel.id),
+            str(ctx.message.id),
+            when,
+            zone,
+            note,
+            ctx.message.edited_at,
+        )
+        if row is None:
+            return "that reminder is no longer pending"
+        self._have_data.set()
+        return Timer(record=row)
+
+    async def record_reminder_reply(self, ctx: Context, reply_id: int) -> None:
+        await self.bot.pool.execute(
+            """UPDATE reminders
+               SET extra=jsonb_set(extra, '{kwargs,confirmation_id}', to_jsonb($2::bigint))
+               WHERE id=$1 AND event='reminder' AND extra #>> '{kwargs,message_id}'=$3
+                 AND extra #> '{kwargs,confirmation_id}' IS DISTINCT FROM to_jsonb($2::bigint)""",
+            ctx.edit_target,
+            reply_id,
+            str(ctx.message.id),
+        )
+
+    def prepare_command_edit(self, ctx: Context) -> bool:
+        if not ctx.edit_target or ctx.command != self.reminder:
+            return False
+        # A reminder edit must never turn into delete, clear, list or an alias.
+        view = copy(ctx.view)
+        view.skip_ws()
+        return view.get_word() not in self.reminder.all_commands
+
+    async def restore_reminder_edit(self, message: discord.Message) -> Responses | None:
+        text = message.content.casefold()
+        if "remind" not in text and "timer" not in text:
+            return None
+        row = await self.bot.pool.fetchrow(
+            """SELECT id, extra->'kwargs' AS options,
+                      (extra->>'edited_at')::timestamptz AS edited_at
+               FROM reminders
+               WHERE event='reminder' AND extra #>> '{args,0}'=$1
+                 AND extra #>> '{args,1}'=$2 AND extra #>> '{kwargs,message_id}'=$3
+                 AND expires > now() AND NOT (extra ? 'delivery_attempt')
+                 AND NOT (extra ? 'delivery_failed')
+               ORDER BY id DESC LIMIT 1""",
+            str(message.author.id),
+            str(message.channel.id),
+            str(message.id),
+        )
+        if row is None:
+            return None
+        options = row["options"]
+        state = Responses(
+            author_id=message.author.id,
+            editable=True,
+            edit_target=row["id"],
+            edit_handler=options.get("source_command", "remind"),
+            edited_at=row["edited_at"],
+        )
+        if reply_id := options.get("confirmation_id"):
+            state.primary = Reply(
+                message.channel.get_partial_message(reply_id), None, 0
+            )
+        return state
 
     @commands.hybrid_group(
         name="remind", aliases=["timer", "reminder", "remindme"], usage="<when>"
@@ -707,42 +867,32 @@ class Reminder(Cog):
             time.UserFriendlyTime(commands.clean_content, default="…"),
         ],
     ):
-        """Reminds you of something after a certain amount of time
+        """Set a reminder for a date or after a delay.
 
-        The input can be any direct date (e.g. YYYY-MM-DD) or a human
-        readable offset. Examples:
+        `fish remind 22m play Portal 2`
+        `fish remind tomorrow at 3pm do the dishes`
 
-        - "next thursday at 3pm do something funny"
-        - "do the dishes tomorrow"
-        - "in 3 days do the thing"
-        - "2d unmute someone"
-
-        Times are in UTC unless a timezone is specified
-        using the "timezone set" command.
+        Times use UTC unless you've set a time zone with `fish timezone set`.
         """
 
         zone = await self.get_timezone(ctx.author.id)
-        timer = await self.create_timer(
-            when.dt,
-            "reminder",
-            ctx.author.id,
-            ctx.channel.id,
-            when.arg,
-            created=ctx.message.created_at,
-            message_id=ctx.message.id,
-            timezone=zone or "UTC",
-        )
+        timer = await self.save_message_reminder(ctx, when.dt, when.arg, zone or "UTC")
+        if isinstance(timer, str):
+            await ctx.send(timer, allowed_mentions=discord.AllowedMentions.none())
+            return
+        if ctx.is_command_edit:
+            msg = f"Reminder {discord.utils.format_dt(timer.expires, 'R')}: {when.arg}"
+            sent = await ctx.send(msg, allowed_mentions=discord.AllowedMentions.none())
+            await self.record_reminder_reply(ctx, sent.id)
+            return
         delta = time.human_timedelta(when.dt, source=timer.created_at)
         msg = f"Alright {ctx.author.mention}, in {delta}: {when.arg}"
-        # 10% chance of advertising timezone support (temporarily...?)
-        if zone is None and random.randint(0, 10) == 5:
-            msg = f'{msg}\n\n\N{ELECTRIC LIGHT BULB} Did you know you can set your timezone with "{ctx.get_prefix}timezone set"?'
-
-        await ctx.send(msg)
+        sent = await ctx.send(msg)
+        await self.record_reminder_reply(ctx, sent.id)
 
     @reminder.app_command.command(name="set")
     @app_commands.describe(
-        when="When to be reminded of something.", text="What to be reminded of"
+        when="When to remind you, e.g. 22m or tomorrow at 3pm.", text="Reminder text."
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -752,7 +902,7 @@ class Reminder(Cog):
         when: app_commands.Transform[datetime.datetime, time.TimeTransformer],
         text: str = "…",
     ):
-        """Sets a reminder to remind you of something at a specific time."""
+        """Set a reminder for a date or after a delay."""
 
         # A user-installed app can receive a slash command in a private/group
         # DM where Fishie is not a participant.  The interaction response can
@@ -763,15 +913,7 @@ class Reminder(Cog):
         author_dm: Optional[discord.DMChannel] = None
         response_deferred = False
         if route_to_dm:
-            try:
-                if not interaction.response.is_done():
-                    await interaction.response.defer(ephemeral=True)
-                    response_deferred = True
-            except (discord.HTTPException, discord.InteractionResponded):
-                # We still attempt the author's DM below.  This covers an
-                # interaction that was already acknowledged by a wrapper.
-                response_deferred = False
-            author_dm = await self._author_dm(interaction.user.id)
+            author_dm, response_deferred = await _prepare_reminder_dm(self, interaction)
 
         zone = await self.get_timezone(interaction.user.id)
         timer = await self.create_timer(
@@ -791,36 +933,7 @@ class Reminder(Cog):
             await interaction.response.send_message(response)
             return
 
-        delivered = False
-        if author_dm is not None:
-            try:
-                await author_dm.send(response)
-                delivered = True
-            except discord.HTTPException:
-                self.bot.logger.warning(
-                    "Could not send reminder acknowledgement to user DM %s",
-                    interaction.user.id,
-                    exc_info=True,
-                )
-
-        # Remove the temporary deferred response from an inaccessible source
-        # channel once the author's DM acknowledgement has been sent.  If DM
-        # delivery failed, leave a best-effort ephemeral response instead.
-        if delivered and response_deferred:
-            try:
-                await interaction.delete_original_response()
-            except discord.HTTPException:
-                pass
-        elif not delivered:
-            try:
-                if not interaction.response.is_done():
-                    await interaction.response.send_message(response, ephemeral=True)
-            except (discord.HTTPException, discord.InteractionResponded):
-                self.bot.logger.warning(
-                    "Could not acknowledge reminder interaction for user %s",
-                    interaction.user.id,
-                    exc_info=True,
-                )
+        await _respond_in_dm(self, interaction, author_dm, response_deferred, response)
 
     @reminder_set.error
     async def reminder_set_error(
@@ -836,56 +949,17 @@ class Reminder(Cog):
             # callback cannot defer an interaction from a private/group DM.
             # Acknowledge it best-effort, then put the validation error in the
             # author's DM just like a successfully-created reminder.
-            deferred = False
-            try:
-                if not interaction.response.is_done():
-                    await interaction.response.defer(ephemeral=True)
-                    deferred = True
-            except (discord.HTTPException, discord.InteractionResponded):
-                pass
-
-            delivered = False
-            author_dm = await self._author_dm(interaction.user.id)
-            if author_dm is not None:
-                try:
-                    await author_dm.send(response)
-                    delivered = True
-                except discord.HTTPException:
-                    self.bot.logger.warning(
-                        "Could not send reminder validation error to user DM %s",
-                        interaction.user.id,
-                        exc_info=True,
-                    )
-
-            if delivered and deferred:
-                try:
-                    await interaction.delete_original_response()
-                except discord.HTTPException:
-                    pass
-            elif not delivered:
-                try:
-                    if not interaction.response.is_done():
-                        await interaction.response.send_message(
-                            response, ephemeral=True
-                        )
-                except (discord.HTTPException, discord.InteractionResponded):
-                    self.bot.logger.warning(
-                        "Could not acknowledge reminder validation error for user %s",
-                        interaction.user.id,
-                        exc_info=True,
-                    )
+            author_dm, deferred = await _prepare_reminder_dm(self, interaction)
+            await _respond_in_dm(
+                self, interaction, author_dm, deferred, response, validation=True
+            )
 
     @reminder.command(name="delete", aliases=["remove", "cancel"], ignore_extra=False)
     @app_commands.describe(id="ID of the reminder to delete.")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def reminder_delete(self, ctx: Context, *, id: int):
-        """Deletes a reminder by its ID.
-
-        To get a reminder ID, use the reminder list command.
-
-        You must own the reminder to delete it, obviously.
-        """
+        """Delete one of your reminders. Find its ID with `fish remind list`."""
 
         query = """DELETE FROM reminders
                    WHERE id=$1
@@ -895,19 +969,19 @@ class Reminder(Cog):
 
         status = await ctx.bot.pool.execute(query, id, str(ctx.author.id))
         if status == "DELETE 0":
-            return await ctx.send("Could not delete any reminders with that ID.")
+            return await ctx.send("No reminder found with that ID.")
 
         # if the current timer is being deleted
         if self._current_timer and self._current_timer.id == id:
             self._have_data.set()
 
-        await ctx.send("Successfully deleted reminder.", ephemeral=True)
+        await ctx.send("Reminder deleted.", ephemeral=True)
 
     @reminder.command(name="clear", ignore_extra=False)
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def reminder_clear(self, ctx: Context):
-        """Clears all reminders you have set."""
+        """Delete all your reminders."""
 
         # For UX purposes this has to be two queries.
 
@@ -920,13 +994,13 @@ class Reminder(Cog):
         author_id = str(ctx.author.id)
         total = int(await ctx.bot.pool.fetchval(query, author_id) or 0)
         if total == 0:
-            return await ctx.send("You do not have any reminders to delete.")
+            return await ctx.send("You have no reminders.")
 
         confirm = await ctx.prompt(
-            f"Are you sure you want to delete {formats.plural(total):reminder}?"  # type: ignore
+            f"Delete {formats.plural(total):reminder}?"
         )
         if not confirm:
-            return await ctx.send("Aborting", ephemeral=True)
+            return await ctx.send("Cancelled.", ephemeral=True)
 
         query = """DELETE FROM reminders WHERE event = 'reminder' AND extra #>> '{args,0}' = $1;"""
         await ctx.bot.pool.execute(query, author_id)
@@ -936,7 +1010,7 @@ class Reminder(Cog):
             self._have_data.set()
 
         await ctx.send(
-            f"Successfully deleted {formats.plural(total):reminder}.",
+            f"Deleted {formats.plural(total):reminder}.",
             ephemeral=True,  # type: ignore
         )
 
@@ -952,7 +1026,7 @@ class Reminder(Cog):
         records = await ctx.bot.pool.fetch(query, str(ctx.author.id))
 
         if len(records) == 0:
-            return await ctx.send("No currently running reminders.")
+            return await ctx.send("You have no reminders.")
 
         entries = [
             (
@@ -971,12 +1045,12 @@ class Reminder(Cog):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def reminder_list(self, ctx: Context):
-        """Shows the 10 latest currently running reminders."""
+        """Show up to 10 reminders, soonest first."""
         await self.reminders_command(ctx)
 
     @commands.command(name="reminders")
     async def reminders(self, ctx: Context):
-        """Shows the 10 latest currently running reminders."""
+        """Show up to 10 reminders, soonest first."""
         await self.reminders_command(ctx)
 
     async def _resolve_timezone_query(
@@ -1012,17 +1086,6 @@ class Reminder(Cog):
                 raise commands.BadArgument(
                     f"Could not find user {query!r}."
                 ) from user_error
-
-            # A user name can be supplied without a mention.  If it is not a
-            # user either, return the same helpful error used by timezone set.
-            matches = self.resolve_timezones(query)
-            if matches:
-                timezone = (
-                    matches[0]
-                    if len(matches) == 1
-                    else await choose_timezone(ctx, matches)
-                )
-                return None, timezone
             raise commands.BadArgument(
                 f"Could not find a user or timezone for {query!r}."
             ) from user_error
@@ -1046,6 +1109,13 @@ class Reminder(Cog):
 
         await ctx.send(embed=embed)
 
+    @staticmethod
+    def _missing_timezone(ctx: Context, user: discord.User | discord.Member) -> str:
+        if user.id != ctx.author.id:
+            return f"{user} hasn't set a time zone."
+        command = "/settings timezone set" if ctx.interaction else "fish timezone set"
+        return f"Set your time zone with `{command}`."
+
     async def _send_user_timezone(
         self, ctx: Context, user: discord.User | discord.Member
     ) -> None:
@@ -1053,10 +1123,8 @@ class Reminder(Cog):
 
         tz = await self.get_timezone(user.id)
         if tz is None:
-            prefix = getattr(ctx, "get_prefix", "") or ""
-            setup_command = f"{prefix}timezone set <tz>"
             await ctx.send(
-                f"{user} has not set their timezone. Use `{setup_command}` to set it.",
+                self._missing_timezone(ctx, user),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -1081,7 +1149,7 @@ class Reminder(Cog):
         query="A user, timezone, UTC offset, city, state, or country."
     )
     async def timezone(self, ctx: Context, *, query: str | None = None):
-        """Show a timezone's current time or a user's current local time."""
+        """Show the local time for a person or place."""
 
         if not query:
             await self._send_user_timezone(ctx, ctx.author)
@@ -1098,26 +1166,11 @@ class Reminder(Cog):
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(tz="A timezone, UTC offset, city, state, or country.")
     async def timezone_set(self, ctx: Context, *, tz: TimeZone):
-        """Sets your timezone.
+        """Set your time zone."""
 
-        This is used to convert times to your local timezone when
-        using the reminder command and other miscellaneous commands
-        such as tempblock, tempmute, etc.
-        """
-
-        pool = self.bot.pool
-        await pool.execute(
-            """INSERT INTO user_settings (user_id, timezone)
-               VALUES ($1, $2)
-               ON CONFLICT (user_id) DO UPDATE SET timezone = $2;
-            """,
-            ctx.author.id,
-            tz.key,
-        )
-
-        self._timezone_cache.pop(ctx.author.id, None)
+        await self.save_timezone(ctx.author.id, tz.key)
         await ctx.send(
-            f"Your timezone has been set to {tz.key}.",
+            f"Time zone set to {tz.key}.",
             ephemeral=True,
             delete_after=10,
         )
@@ -1127,7 +1180,7 @@ class Reminder(Cog):
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(tz="A timezone, UTC offset, city, state, or country.")
     async def timezone_info(self, ctx: Context, *, tz: TimeZone):
-        """Retrieves info about a timezone."""
+        """Show the local time and UTC offset."""
 
         await self._send_timezone_info(ctx, tz)
 
@@ -1146,14 +1199,17 @@ class Reminder(Cog):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(
-        user="The member to get the timezone of. Defaults to yourself."
+        user="Whose local time to show. Defaults to you."
     )
     async def timezone_get(self, ctx: Context, *, user: discord.User = commands.Author):
-        """Shows the timezone of a user."""
+        """Show a user's local time."""
         self_query = user.id == ctx.author.id
         tz = await self.get_timezone(user.id)
         if tz is None:
-            return await ctx.send(f"{user} has not set their timezone.")
+            return await ctx.send(
+                self._missing_timezone(ctx, user),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
         time = (
             discord.utils.utcnow()
@@ -1173,14 +1229,13 @@ class Reminder(Cog):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def timezone_clear(self, ctx: Context):
-        """Clears your timezone."""
+        """Clear your time zone."""
         await ctx.bot.pool.execute(
-            "UPDATE user_settings SET timezone = 'UTC' WHERE user_id=$1", ctx.author.id
+            "UPDATE user_settings SET timezone = DEFAULT WHERE user_id=$1",
+            ctx.author.id,
         )
         self._timezone_cache.pop(ctx.author.id, None)
-        await ctx.send(
-            "Your timezone has been cleared and reset to UTC.", ephemeral=True
-        )
+        await ctx.send("Time zone cleared.", ephemeral=True)
 
     async def _deliver_reminder(self, timer: Timer) -> bool:
         author_id, channel_id, message = timer.args

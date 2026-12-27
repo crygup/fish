@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -10,8 +11,13 @@ import pycountry
 from cachetools import TTLCache
 
 ConversionKind = Literal["currency", "measurement"]
+UnitCategory = Literal["length", "speed", "time", "temperature", "mass", "volume"]
 
 _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_FRACTION = re.compile(
+    r"(?:(?P<whole>\d+)\s+)?(?P<num>\d+)\s*/\s*(?P<den>\d+)"
+    r"|(?P<mixed>\d*)\s*(?P<vulgar>[¼½¾⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])"
+)
 _CURRENCY_SYMBOLS = {
     "$": "USD",
     "€": "EUR",
@@ -94,7 +100,8 @@ def _normalize(value: str) -> str:
 
 
 def _build_currency_aliases() -> dict[str, str]:
-    aliases = {_normalize(symbol): code for symbol, code in _CURRENCY_SYMBOLS.items()}
+    # Symbols are handled before normalization; normalizing them all yields "".
+    aliases: dict[str, str] = {}
     for currency in pycountry.currencies:
         code = getattr(currency, "alpha_3", None)
         name = getattr(currency, "name", None)
@@ -155,6 +162,8 @@ def _build_currency_aliases() -> dict[str, str]:
             "pound": "GBP",
             "pounds": "GBP",
             "sterling": "GBP",
+            "syrianlira": "SYP",
+            "syrianliras": "SYP",
             "quid": "GBP",
             "euro": "EUR",
             "euros": "EUR",
@@ -190,30 +199,68 @@ CURRENCY_ALIASES = _build_currency_aliases()
 
 @dataclass(frozen=True, slots=True)
 class Unit:
-    category: Literal["length", "time", "temperature", "mass"]
+    category: UnitCategory
     factor: float
     label: str
+
+    def label_for(self, amount: float) -> str:
+        if abs(amount) > 1 and self.label.endswith((" cup", "fathom", "furlong")):
+            return self.label + "s"
+        return self.label
 
 
 UNIT_ALIASES: dict[str, tuple[Unit, ...]] = {}
 
 
+def _unit_key(value: str) -> str:
+    # Keep m/s distinct from ms, and µm (also typed μm or um) distinct from m.
+    return _normalize(value.casefold().replace("μ", "u").replace("/", "per"))
+
+
+def _unit_candidates(value: str | None) -> tuple[Unit, ...]:
+    if not value:
+        return ()
+    return UNIT_ALIASES.get(_unit_key(value), ())
+
+
+def _matching_units(
+    sources: tuple[Unit, ...], targets: tuple[Unit, ...]
+) -> tuple[Unit, Unit] | None:
+    for source in sources:
+        for target in targets:
+            if source.category == target.category:
+                return source, target
+    return None
+
+
 def _register_unit(
-    category: Literal["length", "time", "temperature", "mass"],
+    category: UnitCategory,
     factor: float,
     label: str,
     *names: str,
 ) -> None:
     definition = Unit(category, factor, label)
-    for name in (label, *names):
-        UNIT_ALIASES.setdefault(_normalize(name), ())
-        UNIT_ALIASES[_normalize(name)] += (definition,)
+    for key in {_unit_key(name) for name in (label, *names)}:
+        UNIT_ALIASES[key] = (*UNIT_ALIASES.get(key, ()), definition)
 
 
 _register_unit(
+    "length", 1e-9, "nm", "nanometer", "nanometers", "nanometre", "nanometres"
+)
+_register_unit(
+    "length",
+    1e-6,
+    "µm",
+    "micron",
+    "microns",
+    "micrometer",
+    "micrometers",
+    "micrometre",
+    "micrometres",
+)
+_register_unit(
     "length",
     0.001,
-    "mm",
     "mm",
     "millimeter",
     "millimeters",
@@ -221,37 +268,149 @@ _register_unit(
     "millimetres",
 )
 _register_unit(
-    "length", 0.01, "cm", "cm", "centimeter", "centimeters", "centimetre", "centimetres"
+    "length", 0.01, "cm", "centimeter", "centimeters", "centimetre", "centimetres"
+)
+_register_unit(
+    "length", 0.1, "dm", "decimeter", "decimeters", "decimetre", "decimetres"
 )
 _register_unit("length", 1.0, "m", "meter", "meters", "metre", "metres")
 _register_unit(
-    "length", 1000.0, "km", "km", "kilometer", "kilometers", "kilometre", "kilometres"
+    "length", 1000.0, "km", "kms", "kilometer", "kilometers", "kilometre", "kilometres"
 )
-_register_unit("length", 0.0254, "in", "in", "inch", "inches")
-_register_unit("length", 0.3048, "ft", "ft", "foot", "feet")
-_register_unit("length", 0.9144, "yd", "yd", "yard", "yards")
-_register_unit("length", 1609.344, "mi", "mi", "mile", "miles")
-_register_unit("time", 0.001, "ms", "ms", "millisecond", "milliseconds")
-_register_unit("time", 1.0, "s", "s", "sec", "secs", "second", "seconds")
-_register_unit("time", 60.0, "min", "m", "min", "mins", "minute", "minutes")
-_register_unit("time", 3600.0, "h", "h", "hr", "hrs", "hour", "hours")
-_register_unit("time", 86400.0, "day", "d", "day", "days")
-_register_unit("time", 604800.0, "week", "w", "week", "weeks")
-_register_unit("time", 2592000.0, "month", "mo", "month", "months")
-_register_unit("time", 31536000.0, "year", "yr", "year", "years")
+_register_unit("length", 0.0254, "in", "inch", "inches")
+_register_unit("length", 0.3048, "ft", "foot", "feet")
+_register_unit("length", 0.9144, "yd", "yds", "yard", "yards")
+_register_unit("length", 1.8288, "fathom", "fathoms")
+_register_unit("length", 201.168, "furlong", "furlongs")
+_register_unit("length", 1609.344, "mi", "mile", "miles")
+_register_unit("length", 1852.0, "nmi", "nautical mile", "nautical miles")
+_register_unit("length", 9_460_730_472_580_800.0, "ly", "light year", "light years")
+
+_register_unit("time", 0.001, "ms", "millisecond", "milliseconds")
+_register_unit("time", 1.0, "s", "sec", "secs", "second", "seconds")
+_register_unit("time", 60.0, "min", "m", "mins", "minute", "minutes")
+_register_unit("time", 3600.0, "h", "hr", "hrs", "hour", "hours")
+_register_unit("time", 86400.0, "day", "d", "days")
+_register_unit("time", 604800.0, "week", "w", "weeks")
+_register_unit("time", 2592000.0, "month", "mo", "months")
+_register_unit("time", 31536000.0, "year", "yr", "years")
 _register_unit("temperature", 1.0, "°C", "c", "°c", "celsius")
 _register_unit("temperature", 1.0, "°F", "f", "°f", "fahrenheit")
 _register_unit("temperature", 1.0, "K", "k", "kelvin")
-_register_unit("mass", 0.001, "mg", "mg", "milligram", "milligrams")
-_register_unit("mass", 1.0, "g", "g", "gram", "grams")
-_register_unit("mass", 1000.0, "kg", "kg", "kilogram", "kilograms")
-_register_unit("mass", 28.349523125, "oz", "oz", "ounce", "ounces")
+_register_unit("mass", 0.001, "mg", "milligram", "milligrams")
+_register_unit("mass", 1.0, "g", "gram", "grams")
+_register_unit("mass", 1000.0, "kg", "kilogram", "kilograms")
+_register_unit("mass", 28.349523125, "oz", "ounce", "ounces")
 _register_unit("mass", 453.59237, "lb", "lbs", "pound", "pounds")
-_register_unit("mass", 6350.29318, "st", "st", "stone", "stones")
+_register_unit("mass", 6350.29318, "st", "stone", "stones")
+_register_unit("mass", 1_000_000.0, "t", "tonne", "tonnes", "metric ton", "metric tons")
+_register_unit("mass", 907_184.74, "ton", "tons", "short ton", "short tons")
+
+
+class ConversionError(ValueError):
+    """A conversion was recognized but could not be completed."""
+
+
+def _unit_for(value: str, category: UnitCategory) -> Unit:
+    for unit in _unit_candidates(value):
+        if unit.category == category:
+            return unit
+    raise ConversionError(f"Unsupported {category} unit: {value}")
+
+
+def _register_speed(length: str, duration: str, label: str, *names: str) -> None:
+    """Reuse the distance and time units for both 'km/hr' and 'kilometres per hour'."""
+    distance = _unit_for(length, "length")
+    time = _unit_for(duration, "time")
+    lengths = [name for name, units in UNIT_ALIASES.items() if distance in units]
+    times = [name for name, units in UNIT_ALIASES.items() if time in units]
+    _register_unit(
+        "speed",
+        distance.factor / time.factor,
+        label,
+        *names,
+        *(f"{left}/{right}" for left in lengths for right in times),
+    )
+
+
+_register_speed("m", "s", "m/s", "mps")
+_register_speed("km", "h", "km/h", "kmh", "kph", "kmph")
+_register_speed("mi", "h", "mph")
+_register_speed("nmi", "h", "kn", "kt", "kts", "knot", "knots")
+_register_speed("ft", "s", "ft/s", "fps")
+_register_speed("cm", "s", "cm/s")
+_register_speed("km", "s", "km/s")
+_register_speed("mi", "s", "mi/s")
+
+
+# Volume factors are in millilitres. Unqualified measures are US customary.
+# An ounce alone is a mass; volume requires an explicit fluid ounce.
 _register_unit(
-    "mass", 1_000_000.0, "t", "t", "tonne", "tonnes", "metric ton", "metric tons"
+    "volume", 1.0, "mL", "milliliter", "milliliters", "millilitre", "millilitres", "cc"
 )
-_register_unit("mass", 907_184.74, "ton", "ton", "tons", "short ton", "short tons")
+_register_unit(
+    "volume", 10.0, "cL", "centiliter", "centiliters", "centilitre", "centilitres"
+)
+_register_unit(
+    "volume", 100.0, "dL", "deciliter", "deciliters", "decilitre", "decilitres"
+)
+_register_unit(
+    "volume", 1000.0, "L", "liter", "liters", "litre", "litres", "ltr", "ltrs"
+)
+
+
+def _register_cooking_unit(
+    label: str,
+    *names: str,
+    us: int,
+    imperial: int | None = None,
+    metric: int | None = None,
+) -> None:
+    """Use subdivisions per gallon for US and imperial, mL for metric."""
+    aliases = (label, *names)
+    _register_unit(
+        "volume",
+        3785.411784 / us,
+        f"US {label}",
+        *aliases,
+        *(f"US {name}" for name in names),
+    )
+    if imperial:
+        _register_unit(
+            "volume",
+            4546.09 / imperial,
+            f"UK {label}",
+            *(
+                f"{prefix} {name}"
+                for prefix in ("UK", "imperial", "imp")
+                for name in aliases
+            ),
+        )
+    if metric:
+        _register_unit(
+            "volume", metric, f"metric {label}", *(f"metric {name}" for name in names)
+        )
+
+
+_register_cooking_unit("tsp", "tsps", "teaspoon", "teaspoons", us=768, metric=5)
+_register_cooking_unit(
+    "tbsp", "tbs", "tbsps", "tablespoon", "tablespoons", us=256, metric=15
+)
+_register_cooking_unit(
+    "fl oz",
+    "fl ozs",
+    "fl ounce",
+    "fl ounces",
+    "fluid oz",
+    "fluid ounce",
+    "fluid ounces",
+    us=128,
+    imperial=160,
+)
+_register_cooking_unit("cup", "cups", us=16, imperial=16, metric=250)
+_register_cooking_unit("pt", "pts", "pint", "pints", us=8, imperial=8)
+_register_cooking_unit("qt", "qts", "quart", "quarts", us=4, imperial=4)
+_register_cooking_unit("gal", "gals", "gallon", "gallons", us=1, imperial=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,16 +423,17 @@ class ConversionRequest:
     devex: bool = False
 
 
-class ConversionError(ValueError):
-    """A conversion was recognized but could not be completed."""
-
-
 def _currency_code(value: str | None) -> str | None:
     if not value:
         return None
     if value in _CURRENCY_SYMBOLS:
         return _CURRENCY_SYMBOLS[value]
     normalized = _normalize(value)
+    if (
+        normalized.startswith(("old", "new"))
+        and CURRENCY_ALIASES.get(normalized[3:]) == "SYP"
+    ):
+        return "old SYP" if normalized.startswith("old") else "SYP"
     if normalized in _ROBUX_ALIASES:
         return "ROBUX"
     if normalized in _VBUCKS_ALIASES:
@@ -287,12 +447,6 @@ def _market_kind(code: str) -> Literal["crypto", "stock"] | None:
     if code in set(_STOCK_ALIASES.values()):
         return "stock"
     return None
-
-
-def _unit_candidates(value: str | None) -> tuple[Unit, ...]:
-    if not value:
-        return ()
-    return UNIT_ALIASES.get(_normalize(value), ())
 
 
 def _default_temperature_target(value: str | None) -> str | None:
@@ -312,15 +466,26 @@ def _split_expression(rest: str) -> tuple[str | None, str | None]:
     rest = rest.strip()
     if not rest:
         return None, None
-    keyword = re.search(r"\b(?:to|into|in|as)\b", rest, re.IGNORECASE)
+    # "in" is both a separator and the abbreviation for inches.
+    keyword = re.search(r"\b(?:to|into|as)\b", rest, re.IGNORECASE)
+    if not keyword:
+        keyword = re.search(r"(?<=\s)in(?=\s)", rest, re.IGNORECASE)
     if keyword:
         left = rest[: keyword.start()].strip()
         right = rest[keyword.end() :].strip()
         return left or None, right or None
 
+    if _currency_code(rest) or _unit_candidates(rest):
+        return None, rest
     parts = rest.split()
     if len(parts) < 2:
         return None, parts[0] if parts else None
+    for i in range(1, min(len(parts), 6)):
+        left, right = " ".join(parts[:i]), " ".join(parts[i:])
+        if (_currency_code(left) and _currency_code(right)) or (
+            _unit_candidates(left) and _unit_candidates(right)
+        ):
+            return left, right
     return parts[0], " ".join(parts[1:])
 
 
@@ -362,18 +527,46 @@ def parse_conversion_expression(expression: str) -> ConversionRequest | None:
     if height:
         return height
 
-    amount_match = re.match(
-        rf"\s*(?P<symbol>[$€£¥₹₽₩₺₫₪₴฿₱₦₡₲])?\s*(?P<amount>{_NUMBER})(?P<attached>[A-Za-z°]+)?\s*(?P<rest>.*)$",
+    # Accept thousands separators only in properly grouped amounts.
+    expression = re.sub(
+        r"(?<![\d,.])\d{1,3}(?:,\d{3})+(?![\d,])",
+        lambda match: match[0].replace(",", ""),
         expression,
+        count=1,
     )
-    if not amount_match:
+    if "," in expression:
         return None
-    amount = float(amount_match.group("amount"))
-    symbol = amount_match.group("symbol")
-    attached = amount_match.group("attached")
-    rest = amount_match.group("rest").strip()
-    if attached:
-        rest = f"{attached} {rest}".strip()
+    # Accept both "1 1/2 cups" and "1½ cups", preserving the recipe quantity.
+    fraction = _FRACTION.match(expression)
+    if fraction:
+        if fraction["vulgar"]:
+            amount = float(fraction["mixed"] or 0) + unicodedata.numeric(
+                fraction["vulgar"]
+            )
+        else:
+            denominator = float(fraction["den"])
+            if not denominator or not math.isfinite(denominator):
+                return None
+            amount = (
+                float(fraction["whole"] or 0) + float(fraction["num"]) / denominator
+            )
+        symbol = None
+        rest = expression[fraction.end() :].strip()
+    else:
+        amount_match = re.match(
+            rf"(?P<symbol>[$€£¥₹₽₩₺₫₪₴฿₱₦₡₲])?\s*(?P<amount>{_NUMBER})(?P<rest>.*)$",
+            expression,
+        )
+        if not amount_match:
+            return None
+        amount = float(amount_match.group("amount"))
+        symbol = amount_match.group("symbol")
+        rest = amount_match.group("rest").strip()
+    if not math.isfinite(amount):
+        return None
+    if symbol:
+        # With a currency symbol, "in" in "$22 in euros" can't mean inches.
+        rest = re.sub(r"^in\s+", "", rest, flags=re.IGNORECASE)
     source_raw, target_raw = _split_expression(rest)
     # A compact temperature such as ``100f`` (or ``100 f``) has no explicit
     # destination.  Make the common Fahrenheit/Celsius pair a useful default;
@@ -398,16 +591,32 @@ def parse_conversion_expression(expression: str) -> ConversionRequest | None:
 
     target_currency = _currency_code(target_raw)
     source_currency = _currency_code(source_raw)
+    source_units = _unit_candidates(source_raw)
+    target_units = _unit_candidates(target_raw)
+
+    # "cup to pounds" is a recipe, not a Cuban peso exchange. Explicit
+    # currency codes (CUP to GBP) still work in either direction.
+    if (
+        source_units
+        and target_units
+        and any(
+            {a.category, b.category} == {"mass", "volume"}
+            for a in source_units
+            for b in target_units
+        )
+        and "CUP" not in (source_raw, target_raw)
+    ):
+        return None
 
     # A bare asset expression such as ``1btc`` or ``100 robux`` is a request
     # to value that asset in USD. Keep explicit ``to`` expressions unchanged.
-    if target_currency and source_currency is None:
+    if target_currency and source_raw is None:
         if devex and target_currency == "ROBUX":
             source_currency = target_currency
         else:
             source_currency, target_currency = target_currency, "USD"
 
-    if target_currency and source_currency:
+    if target_currency and source_currency and not fraction:
         return ConversionRequest(
             amount=amount,
             source=source_currency,
@@ -417,25 +626,30 @@ def parse_conversion_expression(expression: str) -> ConversionRequest | None:
             devex=devex,
         )
 
-    source_units = _unit_candidates(source_raw)
-    target_units = _unit_candidates(target_raw)
-    for source_unit in source_units:
-        for target_unit in target_units:
-            if source_unit.category == target_unit.category:
-                return ConversionRequest(
-                    amount=amount,
-                    source=source_raw or source_unit.label,
-                    target=target_raw or target_unit.label,
-                    kind="measurement",
-                    source_label=f"{_format_number(amount)} {source_unit.label}",
-                )
-    return None
+    pair = _matching_units(source_units, target_units)
+    if pair is None:
+        return None
+    source_unit, target_unit = pair
+    quantity = fraction[0] if fraction else _format_number(amount, source_unit)
+    return ConversionRequest(
+        amount=amount,
+        source=source_raw or source_unit.label,
+        target=target_raw or target_unit.label,
+        kind="measurement",
+        source_label=f"{quantity} {source_unit.label_for(amount)}",
+    )
 
 
-def _format_number(value: float) -> str:
+def _format_number(value: float, unit: Unit | None = None) -> str:
+    if not math.isfinite(value):
+        raise ConversionError("That number is too large.")
+    if 0 < abs(value) < 0.000001:
+        return f"{value:.6g}"
     if abs(value - round(value)) < 1e-9:
         return f"{int(round(value)):,}"
-    if 0 < abs(value) < 0.01:
+    # Keep small recipe fractions like 1 tbsp = 0.0625 cup useful.
+    small = 1 if unit and unit.category in {"volume", "speed"} else 0.01
+    if 0 < abs(value) < small:
         return f"{value:,.6f}".rstrip("0").rstrip(".")
     return f"{value:,.2f}".rstrip("0").rstrip(".")
 
@@ -456,13 +670,6 @@ def _celsius_to_temperature(value: float, label: str) -> float:
     if normalized in {"k", "kelvin"}:
         return value + 273.15
     return value
-
-
-def _unit_for(value: str, category: str) -> Unit:
-    candidates = [unit for unit in _unit_candidates(value) if unit.category == category]
-    if not candidates:
-        raise ConversionError(f"Unsupported {category} unit: {value}")
-    return candidates[0]
 
 
 async def _currency_rates(ctx: Any, base: str) -> dict[str, float]:
@@ -492,7 +699,10 @@ async def _currency_rates(ctx: Any, base: str) -> dict[str, float]:
     parsed = {
         str(code): float(rate)
         for code, rate in rates.items()
-        if isinstance(code, str) and isinstance(rate, (int, float))
+        if isinstance(code, str)
+        and type(rate) in (int, float)
+        and math.isfinite(rate)
+        and rate > 0
     }
     parsed[base] = 1.0
     _CURRENCY_RATE_CACHE[base] = parsed
@@ -574,11 +784,14 @@ async def _to_usd(ctx: Any, amount: float, currency: str) -> float:
         return amount / VBUCKS_PER_USD
     if _market_kind(currency) is not None:
         return amount * await _market_price_usd(ctx, currency)
-    rates = await _currency_rates(ctx, currency)
-    usd_rate = rates.get("USD")
+    if currency == "old SYP":
+        amount /= 100
+        currency = "SYP"
+    rates = await _currency_rates(ctx, "USD")
+    usd_rate = rates.get(currency)
     if usd_rate is None:
         raise ConversionError(f"Unsupported currency: {currency}")
-    return amount * usd_rate
+    return amount / usd_rate
 
 
 async def _from_usd(ctx: Any, amount: float, currency: str) -> float:
@@ -591,10 +804,10 @@ async def _from_usd(ctx: Any, amount: float, currency: str) -> float:
     if _market_kind(currency) is not None:
         return amount / await _market_price_usd(ctx, currency)
     rates = await _currency_rates(ctx, "USD")
-    target_rate = rates.get(currency)
+    target_rate = rates.get("SYP" if currency == "old SYP" else currency)
     if target_rate is None:
         raise ConversionError(f"Unsupported currency: {currency}")
-    return amount * target_rate
+    return amount * target_rate * (100 if currency == "old SYP" else 1)
 
 
 async def convert_request(ctx: Any, request: ConversionRequest) -> str:
@@ -602,7 +815,13 @@ async def convert_request(ctx: Any, request: ConversionRequest) -> str:
         source = request.source
         target = request.target
         if source == target and not request.devex:
-            return f"{_format_number(request.amount)} {source} = {source}"
+            value = f"{_format_number(request.amount)} {source}"
+            return f"{value} = {value}"
+        if {source, target} == {"old SYP", "SYP"}:
+            converted = (
+                request.amount * 100 if source == "SYP" else request.amount / 100
+            )
+            return f"{_format_number(request.amount)} {source} = {_format_number(converted)} {target}"
         usd = await _to_usd(ctx, request.amount, source)
         if request.devex:
             if target != "ROBUX":
@@ -623,7 +842,7 @@ async def convert_request(ctx: Any, request: ConversionRequest) -> str:
         converted = await _from_usd(ctx, usd, target)
         separator = (
             "≈"
-            if {source, target} & {"ROBUX", "VBUCKS"}
+            if {source, target} & {"ROBUX", "VBUCKS", "SYP", "old SYP"}
             or _market_kind(source) is not None
             or _market_kind(target) is not None
             else "="
@@ -633,20 +852,12 @@ async def convert_request(ctx: Any, request: ConversionRequest) -> str:
             f"{_format_number(converted)} {target}"
         )
 
-    source_candidates = _unit_candidates(request.source)
-    target_candidates = _unit_candidates(request.target)
-    source_unit: Unit | None = None
-    target_unit: Unit | None = None
-    for source_candidate in source_candidates:
-        for target_candidate in target_candidates:
-            if source_candidate.category == target_candidate.category:
-                source_unit = source_candidate
-                target_unit = target_candidate
-                break
-        if source_unit is not None:
-            break
-    if source_unit is None or target_unit is None:
+    pair = _matching_units(
+        _unit_candidates(request.source), _unit_candidates(request.target)
+    )
+    if pair is None:
         raise ConversionError("Those units cannot be converted to each other.")
+    source_unit, target_unit = pair
 
     if source_unit.category == "temperature":
         converted = _celsius_to_temperature(
@@ -654,9 +865,7 @@ async def convert_request(ctx: Any, request: ConversionRequest) -> str:
         )
     else:
         converted = request.amount * source_unit.factor / target_unit.factor
-    return (
-        f"{request.source_label} = {_format_number(converted)} " f"{target_unit.label}"
-    )
+    return f"{request.source_label} = {_format_number(converted, target_unit)} {target_unit.label_for(converted)}"
 
 
 def conversion_candidate(expression: str) -> bool:
@@ -664,4 +873,7 @@ def conversion_candidate(expression: str) -> bool:
 
     if "http://" in expression.casefold() or "https://" in expression.casefold():
         return False
-    return bool(re.match(rf"^\s*(?:[$€£¥₹₽₩₺₫₪₴฿₱₦₡₲]\s*)?{_NUMBER}", expression))
+    return bool(
+        _FRACTION.match(expression.lstrip())
+        or re.match(rf"^\s*(?:[$€£¥₹₽₩₺₫₪₴฿₱₦₡₲]\s*)?{_NUMBER}", expression)
+    )

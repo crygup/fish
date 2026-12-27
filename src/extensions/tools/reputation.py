@@ -13,8 +13,7 @@ from discord.utils import escape_markdown
 
 from core import Cog, is_operational_guild
 from core.cache import REPUTATION_BONUS_GUILD_ID, REPUTATION_BONUS_USER_ID
-from core.currency import MAX_COIN_BALANCE
-from core.handoff import is_legacy_instance
+from services.economy.wallet import MAX_COIN_BALANCE
 from utils.formats import plural
 
 if TYPE_CHECKING:
@@ -82,7 +81,7 @@ class Reputation(Cog):
     """Fishie reputation commands and Tatsu reputation imports."""
 
     async def cog_load(self) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             self.bot.logger.info(
                 "Skipping reputation repair task on legacy bot instance"
             )
@@ -208,37 +207,19 @@ class Reputation(Cog):
         def exact(members: Sequence[discord.Member], name: str) -> list[discord.Member]:
             return [member for member in members if self._same_name(member, name)]
 
-        matches = exact(guild.members, wanted)
-        if len(matches) == 1:
-            return matches[0]
-
-        try:
-            queried = await guild.query_members(query=wanted, limit=100, cache=True)
-        except (discord.Forbidden, discord.HTTPException, TypeError, ValueError):
-            queried = []
-        matches = exact(queried, wanted)
-        if len(matches) == 1:
-            return matches[0]
-
-        # Some older Tatsu responses put a sentence-ending period after the
-        # username.  Prefer an exact match above, then retry without that
-        # punctuation only when necessary.
+        names = [wanted]
+        # Older Tatsu messages may append a period to an otherwise exact username.
         if wanted.endswith("."):
-            trimmed = wanted[:-1].rstrip()
-            matches = exact(guild.members, trimmed)
-            if len(matches) != 1:
-                try:
-                    queried = await guild.query_members(
-                        query=trimmed, limit=100, cache=True
-                    )
-                except (
-                    discord.Forbidden,
-                    discord.HTTPException,
-                    TypeError,
-                    ValueError,
-                ):
-                    queried = []
-                matches = exact(queried, trimmed)
+            names.append(wanted[:-1].rstrip())
+        for name in names:
+            matches = exact(guild.members, name)
+            if len(matches) == 1:
+                return matches[0]
+            try:
+                queried = await guild.query_members(query=name, limit=100, cache=True)
+            except (discord.HTTPException, TypeError, ValueError):
+                continue
+            matches = exact(queried, name)
             if len(matches) == 1:
                 return matches[0]
         return None
@@ -270,12 +251,8 @@ class Reputation(Cog):
                 continue
         return None
 
-    async def _resolve_reputation_guild(
-        self, ctx: Context, value: str
-    ) -> discord.Guild | None:
+    def _resolve_guild(self, value: str) -> discord.Guild | None:
         normalized = value.strip().casefold()
-        if normalized in {"server", "guild", "this server", "this guild"}:
-            return ctx.guild
         if normalized.isdigit():
             return self.bot.get_guild(int(normalized))
         matches = [
@@ -309,46 +286,29 @@ class Reputation(Cog):
             created_at = created_at.replace(tzinfo=timezone.utc)
         async with self.bot.pool.acquire() as connection:
             async with connection.transaction():
-                if source == "fishie":
-                    row = await connection.fetchrow(
-                        """
-                        INSERT INTO reputation_events(
-                            giver_id, receiver_id, guild_id, kind, source,
-                            source_message_id, period_start, created_at
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                        ON CONFLICT (giver_id, kind, period_start)
-                            WHERE source = 'fishie' DO NOTHING
-                        RETURNING id, giver_id, receiver_id, guild_id, kind, source
-                        """,
-                        giver_id,
-                        receiver_id,
-                        guild_id,
-                        kind,
-                        source,
-                        source_message_id,
-                        period_start,
-                        created_at,
-                    )
-                else:
-                    row = await connection.fetchrow(
-                        """
-                        INSERT INTO reputation_events(
-                            giver_id, receiver_id, guild_id, kind, source,
-                            source_message_id, period_start, created_at
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                        ON CONFLICT (source_message_id)
-                            WHERE source_message_id IS NOT NULL DO NOTHING
-                        RETURNING id, giver_id, receiver_id, guild_id, kind, source
-                        """,
-                        giver_id,
-                        receiver_id,
-                        guild_id,
-                        kind,
-                        source,
-                        source_message_id,
-                        period_start,
-                        created_at,
-                    )
+                conflict = (
+                    "(giver_id, kind, period_start) WHERE source = 'fishie'"
+                    if source == "fishie"
+                    else "(source_message_id) WHERE source_message_id IS NOT NULL"
+                )
+                row = await connection.fetchrow(
+                    f"""
+                    INSERT INTO reputation_events(
+                        giver_id, receiver_id, guild_id, kind, source,
+                        source_message_id, period_start, created_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    ON CONFLICT {conflict} DO NOTHING
+                    RETURNING id, giver_id, receiver_id, guild_id, kind, source
+                    """,
+                    giver_id,
+                    receiver_id,
+                    guild_id,
+                    kind,
+                    source,
+                    source_message_id,
+                    period_start,
+                    created_at,
+                )
 
                 event_created = row is not None
                 if row is None:
@@ -576,15 +536,13 @@ class Reputation(Cog):
             )
 
         now = utc_now()
-        guild = await self._resolve_reputation_guild(ctx, target)
-        if guild is not None or target.strip().casefold() in {
-            "server",
-            "guild",
-            "this server",
-            "this guild",
-        }:
+        if target.strip().casefold() in {"server", "guild", "this server", "this guild"}:
+            guild = ctx.guild
             if guild is None:
                 raise commands.BadArgument("This command needs to be used in a server.")
+        else:
+            guild = self._resolve_guild(target)
+        if guild is not None:
             accepted, count, coins_added = await self._record_event(
                 giver_id=ctx.author.id,
                 receiver_id=None,
@@ -653,7 +611,7 @@ class Reputation(Cog):
     async def on_tatsu_reputation(self, message: discord.Message) -> None:
         """Import Tatsu reputation responses without trusting message text alone."""
 
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if (
             message.author.id != TATSU_ID

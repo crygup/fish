@@ -10,7 +10,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import Cog
-from utils import LayoutPager
+from utils import LayoutPager, require_lastfm
 
 if TYPE_CHECKING:
     from extensions.context import Context
@@ -47,6 +47,18 @@ class LyricsTrack:
     # not, so the page source derives canonical Last.fm URLs as a fallback.
     lastfm_url: str | None = None
     artist_url: str | None = None
+    cover: str | None = None
+    primary_artist: str | None = None
+
+
+def _lastfm_value(value: Any, *keys: str) -> str:
+    if isinstance(value, dict):
+        for key in keys:
+            result = value.get(key)
+            if result:
+                return str(result)
+        return ""
+    return str(value or "")
 
 
 def _discord_user_id(value: str | None) -> int | None:
@@ -71,10 +83,6 @@ def _split_long_section(section: str, limit: int = MAX_LYRIC_TEXT) -> list[str]:
             current = []
             current_size = 0
         if len(line) > limit:
-            if current:
-                chunks.append("\n".join(current))
-                current = []
-                current_size = 0
             chunks.extend(
                 line[index : index + limit] for index in range(0, len(line), limit)
             )
@@ -192,36 +200,32 @@ class LyricsPageSource:
 
 
 class Lyrics(Cog):
-    async def _recent_lyrics_track(self, user_id: int) -> LyricsTrack:
-        username = self.bot.db_cache.lastfm.get(user_id)
-        if not username:
-            raise commands.BadArgument(
-                "This user has not connected their Last.fm account. "
-                "Use `fish accounts` to connect it."
-            )
+    async def _lastfm_recent_item(
+        self, username: str, *, missing: str | None = None
+    ) -> dict[str, Any]:
         response = await self.bot.lfm_get(
             {"method": "user.getrecenttracks", "user": username, "limit": 1}
         )
-        tracks = response.get("recenttracks", {}).get("track", [])
-        if isinstance(tracks, dict):
-            tracks = [tracks]
-        if not tracks or not isinstance(tracks[0], dict):
+        recent = response.get("recenttracks")
+        tracks = recent.get("track") if isinstance(recent, dict) else None
+        if not tracks:
             raise commands.BadArgument(
-                f"No recent tracks were found for **{username}**."
+                missing or f"No recent tracks found for **{username}**."
             )
-        item = tracks[0]
+        track = tracks[0] if isinstance(tracks, list) else tracks
+        if not isinstance(track, dict):
+            raise commands.BadArgument(
+                missing or "Last.fm did not provide a usable recent track."
+            )
+        return track
+
+    async def _recent_lyrics_track(self, username: str) -> LyricsTrack:
+        item = await self._lastfm_recent_item(
+            username, missing=f"No recent tracks were found for **{username}**."
+        )
         artist_data = item.get("artist")
-        album_data = item.get("album")
-        artist = (
-            str(artist_data.get("#text") or artist_data.get("name") or "")
-            if isinstance(artist_data, dict)
-            else str(artist_data or "")
-        )
-        album = (
-            str(album_data.get("#text") or album_data.get("title") or "")
-            if isinstance(album_data, dict)
-            else str(album_data or "")
-        )
+        artist = _lastfm_value(artist_data, "#text", "name")
+        album = _lastfm_value(item.get("album"), "#text", "title")
         track_url = str(item.get("url") or "").strip() or None
         artist_url = (
             str(artist_data.get("url") or "").strip() or None
@@ -261,11 +265,14 @@ class Lyrics(Cog):
             str(album_data.get("name") or "") if isinstance(album_data, dict) else ""
         )
         duration_ms = data.get("duration_ms") if isinstance(data, dict) else None
+        images = album_data.get("images") if isinstance(album_data, dict) else None
         return LyricsTrack(
             title=str(data.get("name") or "Unknown track"),
             artist=artist,
             album=album,
             duration=(int(duration_ms) // 1000 if duration_ms else None),
+            cover=images[0].get("url") if images else None,
+            primary_artist=artists[0].get("name") if artists else None,
         )
 
     async def _youtube_lyrics_track(self, ctx: Context, url: str) -> LyricsTrack:
@@ -279,7 +286,11 @@ class Lyrics(Cog):
         title = str(data.get("title") or "").strip()
         if not title:
             raise commands.BadArgument("YouTube did not provide a usable title.")
-        return LyricsTrack(title=title, artist=str(data.get("author_name") or ""))
+        return LyricsTrack(
+            title=title,
+            artist=str(data.get("author_name") or ""),
+            cover=data.get("thumbnail_url"),
+        )
 
     async def _resolve_lyrics_track(
         self, ctx: Context, query: str | None
@@ -287,7 +298,8 @@ class Lyrics(Cog):
         raw = query.strip() if query else ""
         target_id = _discord_user_id(raw) if raw else ctx.author.id
         if target_id is not None:
-            return await self._recent_lyrics_track(target_id), True
+            username = require_lastfm(ctx, target_id)
+            return await self._recent_lyrics_track(username), True
 
         spotify_match = SPOTIFY_TRACK_RE.fullmatch(raw)
         if spotify_match:
@@ -304,8 +316,6 @@ class Lyrics(Cog):
                 "Lyrics links must be a Spotify track or YouTube video."
             )
 
-        if not raw:
-            raise commands.BadArgument("Give me a song to find lyrics for.")
         if " - " in raw:
             artist, title = raw.split(" - ", 1)
             if artist.strip() and title.strip():
@@ -363,7 +373,7 @@ class Lyrics(Cog):
             raise commands.BadArgument(f"No lyrics were found for **{track.title}**.")
         return result
 
-    @commands.hybrid_command(name="lyrics", aliases=("lyric",))
+    @commands.hybrid_command(name="lyrics", aliases=("lyric",), extras={"help_category": "Music"})
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(

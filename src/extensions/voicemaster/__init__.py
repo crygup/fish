@@ -24,7 +24,6 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core.handoff import is_legacy_instance
 from extensions.context import Context
 from extensions.media_effects.audio_effects import AudioEffect, find_audio_effect
 from utils.converters import is_gif_page
@@ -407,6 +406,33 @@ def _public_error(error: object) -> str:
     return detail[:400] or "The source could not be played."
 
 
+def _has_dj_permissions(member: discord.User | discord.Member) -> bool:
+    permissions = getattr(member, "guild_permissions", None)
+    return bool(permissions) and any(
+        getattr(permissions, flag, False)
+        for flag in (
+            "administrator",
+            "move_members",
+            "manage_guild",
+            "ban_members",
+            "kick_members",
+        )
+    )
+
+
+async def _spotify_get(ctx: Context, url: str, error: str) -> dict[str, Any]:
+    token = str(getattr(ctx.bot, "spotify_key", "") or "")
+    if not token:
+        raise commands.BadArgument("Spotify is not connected right now.")
+    headers = {"Authorization": f"Bearer {token}"}
+    async with ctx.session.get(url, headers=headers) as response:
+        if response.status == 401:
+            raise commands.BadArgument("Spotify authorization has expired.")
+        if response.status != 200:
+            raise commands.BadArgument(error)
+        return await response.json()
+
+
 @dataclass(slots=True)
 class VoiceTrack:
     request: str
@@ -502,14 +528,51 @@ class VoicePlayer:
             self.source.audio.mix = mix
             self.source.volume = _volume_gain(mix.volume)
 
+    def stop_session(
+        self, voice: discord.VoiceClient, *, wake_queue: bool
+    ) -> asyncio.Task[None] | None:
+        """Cancel playback while holding worker_lock; join the task after release."""
+        self.queue.clear()
+        self.repeat_track = None
+        self.pending_notice = None
+        if wake_queue:
+            self.queue_event.set()
+        self.skip_votes.clear()
+        self.dj_id = None
+        self.skip_current = True
+        self.skip_notice = False
+        worker = self.worker
+        if worker is not None and not worker.done():
+            worker.cancel()
+        if voice.is_playing() or voice.is_paused():
+            voice.stop()
+        return worker
+
+    def detach(self, players: dict[int, VoicePlayer]) -> None:
+        self.current = None
+        self.source = None
+        self.voice = None
+        if players.get(self.guild_id) is self:
+            players.pop(self.guild_id)
+
+    @staticmethod
+    async def join_worker(worker: asyncio.Task[None] | None) -> None:
+        if worker is not None and worker is not asyncio.current_task():
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
+
 
 class VoiceMaster(VoiceRooms, name="Voice Master"):
-    """Play remote audio and video soundtracks in a guild voice channel."""
+    """Find songs, play music and manage voice channels."""
 
+    help_category = "Music"
     emoji = discord.PartialEmoji(name="🔊")
 
     def __init__(self, bot: Fishie) -> None:
         self.bot = bot
+        self._register_text_controls()
         self._music: MusicRuntime = vars(bot).setdefault(
             "_music_runtime", MusicRuntime()
         )
@@ -528,6 +591,44 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
                 exc_info=True,
             )
         self._voice_available = self._opus_loaded and self._voice_dependencies
+
+    @commands.group(name="voice", invoke_without_command=True, hidden=True)
+    @commands.guild_only()
+    async def voice_group(self, ctx: Context) -> None:
+        await ctx.send_help(self.voicemaster)
+
+    def _register_text_controls(self) -> None:
+        """Register the short forms as actual subcommands, without extra slash menus."""
+        def register(parent, source, *, name=None):
+            group = isinstance(source, commands.Group)
+            if isinstance(parent, commands.HybridGroup):
+                cls = commands.HybridGroup if group else commands.HybridCommand
+            else:
+                cls = commands.Group if group else commands.Command
+            child = cls(
+                source.callback,
+                name=name or source.name,
+                aliases=() if name else source.aliases,
+                hidden=True,
+                with_app_command=False,
+                invoke_without_command=True,
+                ignore_extra=False if parent is self.queue else source.ignore_extra,
+                extras={"control": source.qualified_name, **source.extras},
+            )
+            child.cog = self
+            child.checks = source.checks.copy()
+            parent.add_command(child)
+            if group:
+                for subcommand in source.commands:
+                    register(child, subcommand)
+
+        for control in self.music_queue.commands:
+            register(self.queue, control)
+            register(self.music, control)
+        for control in self.music.commands:
+            if control.name != "config":  # vm config already manages voice rooms.
+                register(self.voicemaster, self.pause if control.name == "pause" else control)
+        register(self.voice_group, self.voicemaster, name="master")
 
     async def cog_load(self) -> None:
         await self._load_rooms()
@@ -565,7 +666,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         if (
             queue
             and queue.expires > time.time()
-            and queue.channel_id == self._require_voice_caller(ctx).id
+            and queue.channel_id == self._require_voice_member(ctx.author).id
             and (ctx.author.id == queue.dj_id or self._is_privileged_dj(ctx))
         ):
             return queue
@@ -650,25 +751,15 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
 
         return getattr(getattr(member, "voice", None), "channel", None)
 
-    def _require_voice_member(self, member: discord.Member | discord.User) -> Any:
-        """Require a member to be connected to a voice channel."""
+    def _require_voice_member(
+        self, member: discord.Member | discord.User
+    ) -> discord.VoiceChannel | discord.StageChannel:
+        """Require voice membership even when no player or queue exists."""
 
         channel = self._voice_member_channel(member)
         if channel is None:
             raise commands.BadArgument("You need to join a voice channel first.")
         return channel
-
-    def _require_voice_caller(self, ctx: Context) -> Any:
-        """Require the command author to be connected to a voice channel.
-
-        Voice controls are text commands and may be sent from any text channel,
-        but they still belong to a voice session.  Keeping this check separate
-        from the active-player check lets commands such as ``queue`` return an
-        empty queue without creating a player while consistently requiring the
-        caller to be in voice.
-        """
-
-        return self._require_voice_member(ctx.author)
 
     @staticmethod
     def _is_privileged_dj(ctx: Context) -> bool:
@@ -678,17 +769,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         author = ctx.author
         if guild is not None and guild.owner_id == author.id:
             return True
-        permissions = getattr(author, "guild_permissions", None)
-        return bool(
-            permissions
-            and (
-                getattr(permissions, "administrator", False)
-                or getattr(permissions, "move_members", False)
-                or getattr(permissions, "manage_guild", False)
-                or getattr(permissions, "ban_members", False)
-                or getattr(permissions, "kick_members", False)
-            )
-        )
+        return _has_dj_permissions(author)
 
     @staticmethod
     def _is_privileged_user(
@@ -698,18 +779,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
 
         if guild.owner_id == user.id:
             return True
-        member = guild.get_member(user.id)
-        permissions = getattr(member or user, "guild_permissions", None)
-        return bool(
-            permissions
-            and (
-                getattr(permissions, "administrator", False)
-                or getattr(permissions, "move_members", False)
-                or getattr(permissions, "manage_guild", False)
-                or getattr(permissions, "ban_members", False)
-                or getattr(permissions, "kick_members", False)
-            )
-        )
+        return _has_dj_permissions(guild.get_member(user.id) or user)
 
     def _can_control_user(
         self,
@@ -790,32 +860,14 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         if player is None or player.voice is None:
             return
         voice = player.voice
-        worker: asyncio.Task[None] | None = None
 
         async with player.worker_lock:
-            channel = voice.channel
-            humans = {
-                member.id
-                for member in getattr(channel, "members", ())
-                if not getattr(member, "bot", False)
-            }
-            if humans:
+            if self._human_voice_member_ids(voice):
                 return
 
             self._cancel_idle_disconnect(player)
             self._end_jam(player)
-            player.queue.clear()
-            player.repeat_track = None
-            player.pending_notice = None
-            player.skip_votes.clear()
-            player.dj_id = None
-            player.skip_current = True
-            player.skip_notice = False
-            worker = player.worker
-            if worker is not None and not worker.done():
-                worker.cancel()
-            if voice.is_playing() or voice.is_paused():
-                voice.stop()
+            worker = player.stop_session(voice, wake_queue=False)
             try:
                 if voice.is_connected():
                     await voice.disconnect(force=True)
@@ -823,18 +875,10 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
                 self.bot.logger.debug(
                     "Could not disconnect an empty voice channel", exc_info=True
                 )
-            player.current = None
-            player.source = None
-            player.voice = None
+            player.detach(self.players)
             player.queue_event.set()
-            if self.players.get(guild_id) is player:
-                self.players.pop(guild_id, None)
 
-        if worker is not None and worker is not asyncio.current_task():
-            try:
-                await worker
-            except asyncio.CancelledError:
-                pass
+        await player.join_worker(worker)
 
     @commands.Cog.listener("on_voice_state_update")
     async def voicemaster_voice_state_update(
@@ -845,7 +889,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
     ) -> None:
         """Leave and clear a session after the last human leaves its channel."""
 
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         player = self.players.get(member.guild.id)
         if player is None or player.voice is None:
@@ -861,10 +905,13 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
             return
         await self._disconnect_if_empty(member.guild.id)
 
-    def _skip_vote_requirement(self, player: VoicePlayer) -> tuple[int, int]:
+    def _skip_vote_requirement(
+        self, player: VoicePlayer, members: set[int] | None = None
+    ) -> tuple[int, int]:
         if player.voice is None:
             return 0, 0
-        members = self._human_voice_member_ids(player.voice)
+        if members is None:
+            members = self._human_voice_member_ids(player.voice)
         # "More than 70%" means the first integer strictly above 70 percent.
         required = max(1, math.floor(len(members) * 0.70) + 1)
         return len(player.skip_votes), required
@@ -906,8 +953,6 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
                         player.dj_id = None
                         player.skip_votes.clear()
                         player.queue_event.set()
-            except asyncio.CancelledError:
-                raise
             except discord.DiscordException:
                 self.bot.logger.debug(
                     "Could not disconnect idle voice player", exc_info=True
@@ -943,39 +988,18 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
             and not voice.is_paused()
         )
 
-    async def _start_worker(self, player: VoicePlayer) -> None:
-        """Start exactly one worker for a player's queue."""
-
-        async with player.worker_lock:
-            self._start_worker_locked(player, self._run_player)
-
-    def _check_voice_channel(self, ctx: Context, player: VoicePlayer) -> None:
-        """Validate the caller's voice session for a voice command.
-
-        The command may be sent from any text channel in the guild, but the
-        caller must be connected to voice.  Once Fishie is connected, controls
-        are restricted to that same voice channel so a moderator in a separate
-        voice session cannot alter playback remotely.
-        """
-
-        self._check_voice_channel_for_member(ctx.author, player)
-
     def _check_voice_channel_for_member(
         self,
         member: discord.Member | discord.User,
         player: VoicePlayer,
     ) -> None:
-        """Require a member to be in the active voice session."""
+        """Require the same voice session, including for moderators."""
 
         author_channel = self._require_voice_member(member)
         if player.voice is None or not player.voice.is_connected():
             return
         bot_channel = player.voice.channel
-        if (
-            author_channel is not None
-            and bot_channel is not None
-            and bot_channel.id != author_channel.id
-        ):
+        if bot_channel is not None and bot_channel.id != author_channel.id:
             raise commands.BadArgument(
                 f"I am already playing in {bot_channel.mention}."
             )
@@ -1007,7 +1031,9 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
             return []
         return self._message_candidates(message)
 
-    async def _resolve_query(self, ctx: Context, query: str) -> str:
+    async def _resolve_query(
+        self, ctx: Context, query: str, *, optional: bool = False
+    ) -> str:
         query = _clean_query(query)
         if query:
             return query
@@ -1017,6 +1043,8 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         replied = await self._reply_candidates(ctx)
         if replied:
             return replied[0]
+        if optional:
+            return ""
         raise commands.BadArgument(
             "Provide a search, URL, or attachment, or reply to a message containing one."
         )
@@ -1027,17 +1055,11 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         match = SPOTIFY_TRACK_RE.search(query)
         if match is None:
             raise commands.BadArgument("That is not a Spotify track URL.")
-        token = str(getattr(ctx.bot, "spotify_key", "") or "")
-        if not token:
-            raise commands.BadArgument("Spotify is not connected right now.")
-        url = f"https://api.spotify.com/v1/tracks/{match.group('id')}"
-        headers = {"Authorization": f"Bearer {token}"}
-        async with ctx.session.get(url, headers=headers) as response:
-            if response.status == 401:
-                raise commands.BadArgument("Spotify authorization has expired.")
-            if response.status != 200:
-                raise commands.BadArgument("Spotify could not find that track.")
-            data = await response.json()
+        data = await _spotify_get(
+            ctx,
+            f"https://api.spotify.com/v1/tracks/{match.group('id')}",
+            "Spotify could not find that track.",
+        )
         name = str(data.get("name") or "").strip()
         artists = data.get("artists")
         artist = ""
@@ -1070,17 +1092,11 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         match = SPOTIFY_EPISODE_RE.search(query)
         if match is None:
             raise commands.BadArgument("That is not a Spotify episode URL.")
-        token = str(getattr(ctx.bot, "spotify_key", "") or "")
-        if not token:
-            raise commands.BadArgument("Spotify is not connected right now.")
-        url = f"https://api.spotify.com/v1/episodes/{match.group('id')}"
-        headers = {"Authorization": f"Bearer {token}"}
-        async with ctx.session.get(url, headers=headers) as response:
-            if response.status == 401:
-                raise commands.BadArgument("Spotify authorization has expired.")
-            if response.status != 200:
-                raise commands.BadArgument("Spotify could not find that episode.")
-            data = await response.json()
+        data = await _spotify_get(
+            ctx,
+            f"https://api.spotify.com/v1/episodes/{match.group('id')}",
+            "Spotify could not find that episode.",
+        )
         name = str(data.get("name") or "").strip()
         show = data.get("show")
         show_name = (
@@ -1112,28 +1128,15 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         match = SPOTIFY_ALBUM_RE.search(query)
         if match is None:
             raise commands.BadArgument("That is not a Spotify album URL.")
-        token = str(getattr(ctx.bot, "spotify_key", "") or "")
-        if not token:
-            raise commands.BadArgument("Spotify is not connected right now.")
-        album_id = match.group("id")
-        headers = {"Authorization": f"Bearer {token}"}
-        album_url = f"https://api.spotify.com/v1/albums/{album_id}"
-        tracks_url = f"{album_url}/tracks?limit={MAX_QUEUE_SIZE}"
-
-        async with ctx.session.get(album_url, headers=headers) as response:
-            if response.status == 401:
-                raise commands.BadArgument("Spotify authorization has expired.")
-            if response.status != 200:
-                raise commands.BadArgument("Spotify could not find that album.")
-            album_data = await response.json()
-        async with ctx.session.get(tracks_url, headers=headers) as response:
-            if response.status == 401:
-                raise commands.BadArgument("Spotify authorization has expired.")
-            if response.status != 200:
-                raise commands.BadArgument(
-                    "Spotify could not load that album's tracks."
-                )
-            tracks_data = await response.json()
+        album_url = f"https://api.spotify.com/v1/albums/{match.group('id')}"
+        album_data = await _spotify_get(
+            ctx, album_url, "Spotify could not find that album."
+        )
+        tracks_data = await _spotify_get(
+            ctx,
+            f"{album_url}/tracks?limit={MAX_QUEUE_SIZE}",
+            "Spotify could not load that album's tracks.",
+        )
 
         album_name = str(album_data.get("name") or "Spotify album").strip()
         raw_items = tracks_data.get("items")
@@ -1233,19 +1236,14 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
                     stdout, stderr = await asyncio.wait_for(
                         process.communicate(), timeout=EXTRACT_TIMEOUT
                     )
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, TimeoutError) as error:
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
                     except (ProcessLookupError, PermissionError):
                         process.kill()
                     await process.communicate()
-                    raise
-                except TimeoutError as error:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        process.kill()
-                    await process.communicate()
+                    if isinstance(error, asyncio.CancelledError):
+                        raise
                     raise commands.BadArgument(
                         "The media search took too long."
                     ) from error
@@ -1286,9 +1284,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
             raise commands.BadArgument(
                 "YouTube is blocking playback from this server. Try again later."
             )
-        if detail:
-            raise commands.BadArgument(f"Could not find playable media: {detail}")
-        raise commands.BadArgument("The media search returned no playable result.")
+        raise commands.BadArgument(f"Could not find playable media: {detail}")
 
     @staticmethod
     def _audio_details(info: dict[str, Any]) -> tuple[str | None, dict[str, str]]:
@@ -1328,12 +1324,8 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
             headers_for(selected.get("http_headers")) or base_headers,
         )
 
-    @staticmethod
-    def _audio_url(info: dict[str, Any]) -> str | None:
-        return VoiceMaster._audio_details(info)[0]
-
     async def _track_from_query(self, ctx: Context, query: str) -> VoiceTrack:
-        query = await self._resolve_query(ctx, query)
+        """Build a track from an already resolved search or media URL."""
         if is_gif_page(query):
             raise commands.BadArgument(
                 "GIFs don't contain playable audio. Provide a video with sound instead."
@@ -1604,8 +1596,6 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
                     # new item at position one with nobody consuming it.
                     self._schedule_idle_disconnect(player)
                     player.queue_event.clear()
-                    if player.repeat_track is not None or player.queue:
-                        continue
                     await player.queue_event.wait()
                     continue
                 self._cancel_idle_disconnect(player)
@@ -1708,8 +1698,6 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
                                 )
                             completed = True
                             break
-                        except asyncio.CancelledError:
-                            raise
                         except Exception as error:
                             last_error = error
                             self.bot.logger.warning(
@@ -1748,8 +1736,6 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
                                 source.cleanup()
                             if player.source is source:
                                 player.source = None
-                except asyncio.CancelledError:
-                    raise
                 finally:
                     if player.current is track:
                         player.current = None
@@ -1913,7 +1899,12 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         return player
 
     async def _play_impl(
-        self, ctx: Context, query: str = "", *, require_control: bool = False
+        self,
+        ctx: Context,
+        query: str = "",
+        *,
+        require_control: bool = False,
+        resolved: bool = False,
     ) -> None:
         guild = ctx.guild
         if guild is None:
@@ -1925,31 +1916,36 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         # and avoids doing work that cannot be queued.
         self._music.require_available()
         player = self._player(guild.id)
-        self._check_voice_channel(ctx, player)
+        self._check_voice_channel_for_member(ctx.author, player)
+        # A blank play can restore a saved queue. Queue display never enters
+        # this branch, and an unresolved reply is still an input error.
         if (
             not query.strip()
-            and not self._message_candidates(ctx.message)
             and not getattr(ctx.message, "reference", None)
             and (saved := self._saved_queue(ctx)) is not None
         ):
-            await self._enqueue_many(
-                ctx, saved.tracks, announce_first=True, restored=saved
-            )
-            count = len(saved.tracks)
-            await ctx.send(
-                f"Restored **{count}** queued track{'s' if count != 1 else ''} after the restart."
-            )
-            return
+            query = await self._resolve_query(ctx, query, optional=True)
+            if not query:
+                await self._enqueue_many(
+                    ctx, saved.tracks, announce_first=True, restored=saved
+                )
+                count = len(saved.tracks)
+                await ctx.send(
+                    f"Restored **{count}** queued track{'s' if count != 1 else ''} after the restart."
+                )
+                return
+            resolved = True
         album_name: str | None = None
         album_total = 0
         async with ctx.typing():
-            resolved_query = await self._resolve_query(ctx, query)
-            if SPOTIFY_ALBUM_RE.search(resolved_query):
+            if not resolved:
+                query = await self._resolve_query(ctx, query)
+            if SPOTIFY_ALBUM_RE.search(query):
                 album_name, tracks, album_total = await self._spotify_album_tracks(
-                    ctx, resolved_query
+                    ctx, query
                 )
             else:
-                tracks = [await self._track_from_query(ctx, resolved_query)]
+                tracks = [await self._track_from_query(ctx, query)]
 
         if album_name is not None:
             _player, accepted = await self._enqueue_many(
@@ -2010,7 +2006,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
 
     async def _pause_impl(self, ctx: Context, *, pause: bool | None = None) -> None:
         guild = ctx.guild
-        self._require_voice_caller(ctx)
+        self._require_voice_member(ctx.author)
         voice = guild.voice_client if guild is not None else None
         if not isinstance(voice, discord.VoiceClient) or not voice.is_connected():
             raise commands.BadArgument("I am not playing anything in this server.")
@@ -2019,7 +2015,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
             raise commands.BadArgument(
                 "Only the current DJ can pause or resume playback."
             )
-        self._check_voice_channel(ctx, player)
+        self._check_voice_channel_for_member(ctx.author, player)
         if not self._can_control(ctx, player):
             raise commands.BadArgument(
                 "Only the current DJ can pause or resume playback."
@@ -2041,7 +2037,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
 
         self._music.require_available()
         guild = ctx.guild
-        self._require_voice_caller(ctx)
+        self._require_voice_member(ctx.author)
         player = self.players.get(guild.id) if guild is not None else None
         if (
             player is None
@@ -2052,7 +2048,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         ):
             raise commands.BadArgument("There is no active track to restart.")
 
-        self._check_voice_channel(ctx, player)
+        self._check_voice_channel_for_member(ctx.author, player)
         if not self._can_control(ctx, player):
             raise commands.BadArgument(
                 "Only the current DJ can restart the active track."
@@ -2075,7 +2071,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         """Stop playback and clear queued tracks for the current DJ."""
 
         guild = ctx.guild
-        self._require_voice_caller(ctx)
+        self._require_voice_member(ctx.author)
         voice = guild.voice_client if guild is not None else None
         player = self.players.get(guild.id) if guild is not None else None
         if (
@@ -2084,7 +2080,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
             or not voice.is_connected()
         ):
             raise commands.BadArgument("I am not playing anything in this server.")
-        self._check_voice_channel(ctx, player)
+        self._check_voice_channel_for_member(ctx.author, player)
         if not self._can_control(ctx, player):
             raise commands.BadArgument("Only the current DJ can stop playback.")
         self._end_jam(player)
@@ -2105,33 +2101,14 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
     async def _disconnect_impl(self, ctx: Context) -> None:
         """Clear the session and disconnect Fishie from the voice channel."""
 
-        guild = ctx.guild
-        self._require_voice_caller(ctx)
-        player = self.players.get(guild.id) if guild is not None else None
-        if player is None or player.voice is None or not player.voice.is_connected():
-            raise commands.BadArgument("I am not connected to voice in this server.")
+        player = self._active(ctx, denial="Only the current DJ can disconnect the bot.")
         voice = player.voice
-        self._check_voice_channel(ctx, player)
-        if not self._can_control(ctx, player):
-            raise commands.BadArgument("Only the current DJ can disconnect the bot.")
+        assert voice is not None
 
-        worker: asyncio.Task[None] | None = None
         async with player.worker_lock:
             self._cancel_idle_disconnect(player)
             self._end_jam(player)
-            player.queue.clear()
-            player.repeat_track = None
-            player.pending_notice = None
-            player.queue_event.set()
-            player.skip_votes.clear()
-            player.dj_id = None
-            player.skip_current = True
-            player.skip_notice = False
-            worker = player.worker
-            if worker is not None and not worker.done():
-                worker.cancel()
-            if voice.is_playing() or voice.is_paused():
-                voice.stop()
+            worker = player.stop_session(voice, wake_queue=True)
             try:
                 await voice.disconnect(force=True)
             except discord.DiscordException as error:
@@ -2139,17 +2116,9 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
                     "I could not disconnect from that voice channel."
                 ) from error
             finally:
-                player.current = None
-                player.source = None
-                player.voice = None
-                if guild is not None and self.players.get(guild.id) is player:
-                    self.players.pop(guild.id, None)
+                player.detach(self.players)
 
-        if worker is not None and worker is not asyncio.current_task():
-            try:
-                await worker
-            except asyncio.CancelledError:
-                pass
+        await player.join_worker(worker)
         await ctx.send(
             "Disconnected from the voice channel and cleared the queue.",
             allowed_mentions=discord.AllowedMentions.none(),
@@ -2183,7 +2152,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
             raise commands.NoPrivateMessage()
         player = self.players.get(ctx.guild.id)
         if player is not None:
-            self._check_voice_channel(ctx, player)
+            self._check_voice_channel_for_member(ctx.author, player)
             self._claim_dj(ctx, player)
         player = self.mixer_player(ctx.guild, ctx.author)
         if changes:
@@ -2216,7 +2185,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
                 "Voice commands can only be used in servers."
             )
         player = self._player(guild.id)
-        self._check_voice_channel(ctx, player)
+        self._check_voice_channel_for_member(ctx.author, player)
         if not self._can_control(ctx, player):
             raise commands.BadArgument("Only the current DJ can change repeat mode.")
         normalized = mode.casefold().strip()
@@ -2254,7 +2223,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
 
     async def _skip_impl(self, ctx: Context) -> None:
         guild = ctx.guild
-        self._require_voice_caller(ctx)
+        self._require_voice_member(ctx.author)
         player = self.players.get(guild.id) if guild is not None else None
         if (
             player is None
@@ -2262,9 +2231,8 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
             or not (player.voice.is_playing() or player.voice.is_paused())
         ):
             raise commands.BadArgument("There is no active track to skip.")
-        self._check_voice_channel(ctx, player)
-        self._claim_dj(ctx, player)
-        if self._is_privileged_dj(ctx) or player.dj_id == ctx.author.id:
+        self._check_voice_channel_for_member(ctx.author, player)
+        if self._can_control(ctx, player):
             player.skip_votes.clear()
             player.skip_current = True
             player.skip_notice = True
@@ -2278,7 +2246,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
             )
         player.skip_votes.intersection_update(member_ids)
         player.skip_votes.add(ctx.author.id)
-        votes, required = self._skip_vote_requirement(player)
+        votes, required = self._skip_vote_requirement(player, member_ids)
         if votes < required:
             await ctx.send(f"Skip vote: **{votes}/{required}** voice members voted.")
             return
@@ -2296,15 +2264,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         tracks waiting in the queue change order.
         """
 
-        guild = ctx.guild
-        self._require_voice_caller(ctx)
-        player = self.players.get(guild.id) if guild is not None else None
-        if player is None or player.voice is None or not player.voice.is_connected():
-            raise commands.BadArgument("I am not connected to voice in this server.")
-
-        self._check_voice_channel(ctx, player)
-        if not self._can_control(ctx, player):
-            raise commands.BadArgument("Only the current DJ can shuffle the queue.")
+        player = self._active(ctx, denial="Only the current DJ can shuffle the queue.")
 
         async with player.worker_lock:
             if not player.queue:
@@ -2319,26 +2279,18 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         )
 
     async def _queue_impl(self, ctx: Context, query: str = "") -> None:
-        # ``queue`` accepts the same media sources as ``play``.  In
-        # particular, a user can attach a video (whose audio should be queued)
-        # or reply to a message containing one without supplying a text query.
-        # Previously only a non-empty query delegated to ``_play_impl``, so an
-        # attachment/reply silently opened the queue view instead.
-        resolved_query = _clean_query(query)
-        if not resolved_query:
-            candidates = self._message_candidates(ctx.message)
-            if not candidates:
-                candidates = await self._reply_candidates(ctx)
-            if candidates:
-                resolved_query = candidates[0]
+        # A blank queue request displays the current session, not a saved queue.
+        resolved_query = await self._resolve_query(ctx, query, optional=True)
         if resolved_query:
-            await self._play_impl(ctx, resolved_query, require_control=False)
+            await self._play_impl(
+                ctx, resolved_query, require_control=False, resolved=True
+            )
             return
-        self._require_voice_caller(ctx)
+        self._require_voice_member(ctx.author)
         guild = ctx.guild
         player = self.players.get(guild.id) if guild is not None else None
         if player is not None:
-            self._check_voice_channel(ctx, player)
+            self._check_voice_channel_for_member(ctx.author, player)
         if player is None or (
             player.current is None and player.repeat_track is None and not player.queue
         ):
@@ -2363,7 +2315,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
 
         await self._play_impl(ctx, query, require_control=True)
 
-    @commands.command(name="pause")
+    @commands.command(name="pause", extras={"during_drain": True})
     @commands.guild_only()
     async def pause(self, ctx: Context) -> None:
         """Pause the current voice track, or resume it when already paused."""
@@ -2388,21 +2340,21 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
 
         await self._repeat_impl(ctx, mode)
 
-    @commands.command(name="skip")
+    @commands.command(name="skip", extras={"during_drain": True})
     @commands.guild_only()
     async def skip(self, ctx: Context) -> None:
         """Skip the current voice track."""
 
         await self._skip_impl(ctx)
 
-    @commands.command(name="stop")
+    @commands.command(name="stop", extras={"during_drain": True})
     @commands.guild_only()
     async def stop(self, ctx: Context) -> None:
         """Stop playback and clear the queue."""
 
         await self._stop_impl(ctx)
 
-    @commands.command(name="disconnect")
+    @commands.command(name="disconnect", extras={"during_drain": True})
     @commands.guild_only()
     async def disconnect(self, ctx: Context) -> None:
         """Disconnect from voice and clear the current playback session."""
@@ -2416,8 +2368,9 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
 
         await self._volume_impl(ctx, volume)
 
-    @commands.command(
+    @commands.group(
         name="queue",
+        invoke_without_command=True,
         extras={
             "usage": "[search, Spotify track/album, URL, attachment, or sfx:<id|name|random>]"
         },
@@ -2426,6 +2379,12 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
     async def queue(self, ctx: Context, *, query: str = "") -> None:
         """Show the voice queue or add another track to it."""
 
+        await self._queue_impl(ctx, query)
+
+    @queue.command(name="add")
+    @commands.guild_only()
+    async def queue_add(self, ctx: Context, *, query: str) -> None:
+        """Queue a title even if it starts with a queue command."""
         await self._queue_impl(ctx, query)
 
     @commands.hybrid_group(name="music")
@@ -2451,19 +2410,23 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         """Show the current queue."""
         await self._queue_impl(ctx)
 
-    def _active(self, ctx: Context, *, manage: bool = True) -> VoicePlayer:
-        self._require_voice_caller(ctx)
+    def _active(
+        self,
+        ctx: Context,
+        *,
+        manage: bool = True,
+        denial: str = "Only the current DJ or a server moderator can do that.",
+    ) -> VoicePlayer:
+        self._require_voice_member(ctx.author)
         player = self.players.get(ctx.guild.id) if ctx.guild else None
         if not player or not player.voice or not player.voice.is_connected():
             raise commands.BadArgument("I am not connected to voice in this server.")
-        self._check_voice_channel(ctx, player)
+        self._check_voice_channel_for_member(ctx.author, player)
         if manage and not self._can_control(ctx, player):
-            raise commands.BadArgument(
-                "Only the current DJ or a server moderator can do that."
-            )
+            raise commands.BadArgument(denial)
         return player
 
-    @music_queue.command(name="empty", aliases=("clear",))
+    @music_queue.command(name="empty", aliases=("clear",), ignore_extra=False)
     @commands.guild_only()
     async def queue_empty(self, ctx: Context) -> None:
         """Clear pending songs without stopping the current track."""
@@ -2474,7 +2437,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
             player.repeat_mode = "off"
         await ctx.send(f"Cleared **{count}** queued track{'s' if count != 1 else ''}.")
 
-    @music_queue.command(name="remove")
+    @music_queue.command(name="remove", ignore_extra=False)
     @commands.guild_only()
     @app_commands.describe(position="Number of the pending song, starting at 1")
     async def queue_remove(self, ctx: Context, position: int) -> None:
@@ -2489,7 +2452,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    @music_queue.command(name="move")
+    @music_queue.command(name="move", ignore_extra=False)
     @commands.guild_only()
     @app_commands.describe(
         position="Number of the pending song", destination="New position, starting at 1"
@@ -2523,7 +2486,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
             if str(current).lower() in f"{n}. {track.title}".lower()
         ][:25]
 
-    @music_queue.command(name="pause")
+    @music_queue.command(name="pause", extras={"during_drain": True})
     @commands.guild_only()
     async def queue_pause(self, ctx: Context) -> None:
         """Pause the current song."""
@@ -2558,7 +2521,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         minutes, secs = divmod(int(target), 60)
         await ctx.send(f"Seeking to **{minutes}:{secs:02}**.")
 
-    @music_queue.command(name="fastforward", aliases=("ff",))
+    @music_queue.command(name="fastforward", aliases=("ff",), ignore_extra=False)
     @commands.guild_only()
     @app_commands.describe(seconds="Seconds to skip forward (default: 10)")
     async def queue_forward(
@@ -2567,7 +2530,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         """Fast-forward the current track."""
         await self._seek(ctx, seconds)
 
-    @music_queue.command(name="rewind")
+    @music_queue.command(name="rewind", ignore_extra=False)
     @commands.guild_only()
     @app_commands.describe(seconds="Seconds to go back (default: 10)")
     async def queue_rewind(
@@ -2630,7 +2593,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
 
         await self._restart_impl(ctx)
 
-    @music_queue.command(name="repeat", aliases=("loop",))
+    @music_queue.command(name="repeat", aliases=("loop",), ignore_extra=False)
     @commands.guild_only()
     @app_commands.allowed_installs(guilds=True)
     @app_commands.allowed_contexts(guilds=True)
@@ -2640,7 +2603,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
 
         await self._repeat_impl(ctx, mode)
 
-    @music.command(name="skip")
+    @music.command(name="skip", extras={"during_drain": True})
     @commands.guild_only()
     @app_commands.allowed_installs(guilds=True)
     @app_commands.allowed_contexts(guilds=True)
@@ -2649,7 +2612,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
 
         await self._skip_impl(ctx)
 
-    @music.command(name="stop")
+    @music.command(name="stop", extras={"during_drain": True})
     @commands.guild_only()
     @app_commands.allowed_installs(guilds=True)
     @app_commands.allowed_contexts(guilds=True)
@@ -2658,7 +2621,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
 
         await self._stop_impl(ctx)
 
-    @music.command(name="disconnect")
+    @music.command(name="disconnect", extras={"during_drain": True})
     @commands.guild_only()
     @app_commands.allowed_installs(guilds=True)
     @app_commands.allowed_contexts(guilds=True)
@@ -2901,7 +2864,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
             raise commands.NoPrivateMessage()
         if not self.bot.db_cache.lastfm.get(ctx.author.id):
             raise commands.BadArgument("Connect Last.fm first with `fish accounts`.")
-        self._require_voice_caller(ctx)
+        self._require_voice_member(ctx.author)
         player = self._player(ctx.guild.id)
         await ctx.defer()
         async with player.worker_lock:
@@ -2965,7 +2928,7 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    @music_jam.command(name="end")
+    @music_jam.command(name="end", extras={"during_drain": True})
     @commands.guild_only()
     async def jam_end(self, ctx: Context) -> None:
         """Stop following Last.fm without clearing the normal queue."""
@@ -2976,6 +2939,32 @@ class VoiceMaster(VoiceRooms, name="Voice Master"):
         # A command reload is not a request to stop the bot's player service.
         if self.bot._resources_closed:
             await self._music.close()
+
+
+async def _voice_notice(interaction: discord.Interaction, message: str) -> None:
+    send = (
+        interaction.followup.send
+        if interaction.response.is_done()
+        else interaction.response.send_message
+    )
+    await send(message, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def _voice_view_error(
+    ctx: Context,
+    interaction: discord.Interaction,
+    error: Exception,
+    label: str,
+    message: str,
+) -> None:
+    try:
+        await ctx.bot.log_error(error, context=ctx, interaction=interaction)
+    except Exception:
+        ctx.bot.logger.exception("Could not send voice %s error report", label)
+    try:
+        await _voice_notice(interaction, message)
+    except discord.HTTPException:
+        ctx.bot.logger.debug("Could not acknowledge voice %s error", label, exc_info=True)
 
 
 class PlayChoiceView(discord.ui.View):
@@ -3069,32 +3058,13 @@ class PlayChoiceView(discord.ui.View):
         error: Exception,
         _item: discord.ui.Item[Any] | None = None,
     ) -> None:
-        try:
-            await self.ctx.bot.log_error(
-                error, context=self.ctx, interaction=interaction
-            )
-        except Exception:
-            self.ctx.bot.logger.exception(
-                "Could not send voice play choice error report"
-            )
-        message = "The play request could not be updated."
-        try:
-            if interaction.response.is_done():
-                await interaction.followup.send(
-                    message,
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            else:
-                await interaction.response.send_message(
-                    message,
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-        except discord.HTTPException:
-            self.ctx.bot.logger.debug(
-                "Could not acknowledge voice play choice error", exc_info=True
-            )
+        await _voice_view_error(
+            self.ctx,
+            interaction,
+            error,
+            "play choice",
+            "The play request could not be updated.",
+        )
 
     @discord.ui.button(label="Play now", style=discord.ButtonStyle.primary)
     async def play_now(
@@ -3184,7 +3154,7 @@ class VoiceQueuePageModal(discord.ui.Modal, title="Go to queue page"):
             )
             return
         await interaction.response.defer()
-        await self.view._set_page(interaction, page - 1, acknowledged=True)
+        await self.view._set_page(interaction, page - 1)
 
 
 class VoiceQueueView(discord.ui.LayoutView):
@@ -3315,7 +3285,6 @@ class VoiceQueueView(discord.ui.LayoutView):
         return self.cog._can_control_user(guild, user, self.player)
 
     async def start(self) -> None:
-        self._render()
         self.message = await self.ctx.send(
             view=self,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -3328,14 +3297,8 @@ class VoiceQueueView(discord.ui.LayoutView):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    async def _set_page(
-        self,
-        interaction: discord.Interaction,
-        page: int,
-        *,
-        acknowledged: bool = False,
-    ) -> None:
-        if not acknowledged and not interaction.response.is_done():
+    async def _set_page(self, interaction: discord.Interaction, page: int) -> None:
+        if not interaction.response.is_done():
             await interaction.response.defer()
         self.page = page % self.page_count
         self.selected_index = None
@@ -3393,6 +3356,7 @@ class VoiceQueueView(discord.ui.LayoutView):
             self.stop()
 
     async def _require_manage(self, interaction: discord.Interaction) -> bool:
+        # Browsing is public; only queue management is DJ-gated.
         try:
             self.cog._check_voice_channel_for_member(
                 interaction.user,
@@ -3400,68 +3364,29 @@ class VoiceQueueView(discord.ui.LayoutView):
             )
         except commands.BadArgument as error:
             message = str(error)
-            if interaction.response.is_done():
-                await interaction.followup.send(
-                    message,
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            else:
-                await interaction.response.send_message(
-                    message,
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            return False
-        if self._can_manage(interaction.user):
-            return True
-        message = "Only the current DJ or a server moderator can manage the queue."
-        if interaction.response.is_done():
-            await interaction.followup.send(
-                message,
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
         else:
-            await interaction.response.send_message(
-                message,
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            if self._can_manage(interaction.user):
+                return True
+            message = "Only the current DJ or a server moderator can manage the queue."
+        await _voice_notice(interaction, message)
         return False
 
     async def _select_track(self, interaction: discord.Interaction) -> None:
         if not await self._require_manage(interaction):
             return
         data = interaction.data
-        # Component payloads are mappings in discord.py.  Do not use
-        # ``getattr(data, "values")`` for mappings because that returns the
-        # dictionary method rather than the selected option list.
-        values = data.get("values") if isinstance(data, dict) else None
-        if values is None:
-            values = getattr(data, "values", None)
+        values = (
+            data.get("values") if isinstance(data, dict) else getattr(data, "values", None)
+        )
         if not values:
-            await interaction.response.send_message(
-                "Select a queued track first.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            await _voice_notice(interaction, "Select a queued track first.")
             return
         try:
             selected = int(values[0])
         except (TypeError, ValueError):
-            await interaction.response.send_message(
-                "That queue item is no longer available.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        if selected < 0 or selected >= len(self.player.queue):
-            await interaction.response.send_message(
-                "That queue item is no longer available.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            selected = -1
+        if not 0 <= selected < len(self.player.queue):
+            await _voice_notice(interaction, "That queue item is no longer available.")
             return
         await interaction.response.defer()
         self.selected_index = selected
@@ -3471,20 +3396,12 @@ class VoiceQueueView(discord.ui.LayoutView):
         if not await self._require_manage(interaction):
             return
         if self.selected_index is None:
-            await interaction.response.send_message(
-                "Select a queued track first.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            await _voice_notice(interaction, "Select a queued track first.")
             return
         items = self._entries()
         if self.selected_index >= len(items):
             self.selected_index = None
-            await interaction.response.send_message(
-                "That queue item is no longer available.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            await _voice_notice(interaction, "That queue item is no longer available.")
             return
         await interaction.response.defer()
         removed = items.pop(self.selected_index)
@@ -3502,20 +3419,12 @@ class VoiceQueueView(discord.ui.LayoutView):
         if not await self._require_manage(interaction):
             return
         if self.selected_index is None:
-            await interaction.response.send_message(
-                "Select a queued track first.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            await _voice_notice(interaction, "Select a queued track first.")
             return
         items = self._entries()
         if self.selected_index >= len(items):
             self.selected_index = None
-            await interaction.response.send_message(
-                "That queue item is no longer available.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            await _voice_notice(interaction, "That queue item is no longer available.")
             return
         await interaction.response.defer()
         self.player.queue = deque(items[self.selected_index :])
@@ -3527,10 +3436,6 @@ class VoiceQueueView(discord.ui.LayoutView):
             self.player.voice.stop()
         self.selected_index = None
         await self._edit(interaction)
-
-    async def interaction_check(self, _interaction: discord.Interaction) -> bool:
-        # Queue browsing is public; only the management callbacks are DJ-gated.
-        return True
 
     async def on_timeout(self) -> None:
         for item in self.walk_children():
@@ -3553,30 +3458,9 @@ class VoiceQueueView(discord.ui.LayoutView):
         error: Exception,
         _item: discord.ui.Item[Any] | None = None,
     ) -> None:
-        try:
-            await self.ctx.bot.log_error(
-                error, context=self.ctx, interaction=interaction
-            )
-        except Exception:
-            self.ctx.bot.logger.exception("Could not send voice queue error report")
-        message = "The queue could not be updated."
-        try:
-            if interaction.response.is_done():
-                await interaction.followup.send(
-                    message,
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            else:
-                await interaction.response.send_message(
-                    message,
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-        except discord.HTTPException:
-            self.ctx.bot.logger.debug(
-                "Could not acknowledge voice queue error", exc_info=True
-            )
+        await _voice_view_error(
+            self.ctx, interaction, error, "queue", "The queue could not be updated."
+        )
 
 
 async def setup(bot: Fishie) -> None:

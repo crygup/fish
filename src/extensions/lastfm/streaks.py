@@ -8,13 +8,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from core import Cog
-from utils import LayoutPager, plural
+from utils import LayoutPager, plural, require_lastfm
 from utils.discovery import Results, label
 
 from .lyrics import _discord_user_id, _lastfm_artist_url, _lastfm_track_url
@@ -27,8 +26,6 @@ if TYPE_CHECKING:
 HISTORY_MINIMUM = 25
 PAGE_SIZE = 200
 UNAVAILABLE = "Last.fm is unavailable right now. Try again shortly."
-RATE_LIMITED = "Last.fm is rate limited. Try again in a minute."
-CHECK_PROFILE = "Check the Last.fm username and profile visibility."
 PROFILE = re.compile(
     r"(?:(?:https?://)?(?:www\.)?last\.fm/user/|lfm:)([\w-]{1,32})/?", re.I
 )
@@ -55,13 +52,7 @@ def _listener(ctx: Context, arguments: str, history: bool) -> tuple[str, str]:
         if not target:
             username = profile[1] if profile else token
     if not username:
-        username = ctx.bot.db_cache.lastfm.get(user_id or ctx.author.id)
-        if not username:
-            if user_id and user_id != ctx.author.id:
-                raise commands.BadArgument("That user hasn't connected Last.fm.")
-            raise commands.BadArgument(
-                "Connect your Last.fm account with `fish accounts` first."
-            )
+        username = require_lastfm(ctx, user_id)
     return username, " ".join(artist)
 
 
@@ -152,21 +143,7 @@ class _StreakScan:
             }
             if self.history or self.page > 1:
                 params["to"] = self.cutoff
-            try:
-                response = await ctx.bot.lfm_get(params)
-            except aiohttp.ClientResponseError as error:
-                if error.status == 429:
-                    raise commands.BadArgument(RATE_LIMITED) from None
-                if error.status in (400, 403, 404):
-                    raise commands.BadArgument(CHECK_PROFILE) from None
-                raise commands.BadArgument(UNAVAILABLE) from None
-            except (aiohttp.ClientError, TimeoutError, ValueError):
-                raise commands.BadArgument(UNAVAILABLE) from None
-            if response.get("error"):
-                message = {"6": CHECK_PROFILE, "17": CHECK_PROFILE, "29": RATE_LIMITED}
-                raise commands.BadArgument(
-                    message.get(str(response["error"]), UNAVAILABLE)
-                )
+            response = await ctx.bot.lfm_get(params)
             recent = response.get("recenttracks")
             if not isinstance(recent, dict):
                 raise commands.BadArgument(UNAVAILABLE)

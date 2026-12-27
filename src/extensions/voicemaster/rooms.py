@@ -11,7 +11,6 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core.handoff import is_legacy_instance
 from extensions.context import Context
 from utils.views import AuthorLayoutView
 
@@ -72,7 +71,7 @@ class VoiceRooms(commands.Cog):
                 "SELECT guild_id FROM voice_hubs UNION SELECT guild_id FROM voice_role_grants"
             )
         }
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             self._hub_ids.clear()
         if self.bot.is_ready():
             await self.rooms_ready()
@@ -315,7 +314,10 @@ class VoiceRooms(commands.Cog):
             if current and current.id == hub["lobby_id"] and after.channel == current:
                 await self._new_room(member, hub)
 
-    @commands.hybrid_group(name="voicemaster", aliases=("vm",))
+    @commands.hybrid_group(
+        name="voicemaster",
+        aliases=("vm",),
+    )
     @commands.guild_only()
     @app_commands.allowed_installs(guilds=True)
     @app_commands.allowed_contexts(guilds=True)

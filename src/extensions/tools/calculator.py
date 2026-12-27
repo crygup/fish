@@ -85,10 +85,6 @@ def _round(value: int | float, digits: int | float = 0) -> int | float:
     return round(value, places)
 
 
-def _log(value: int | float, base: int | float = math.e) -> float:
-    return math.log(value, base)
-
-
 def _clamp(value: int | float, low: int | float, high: int | float) -> int | float:
     if low > high:
         raise MathExpressionError("clamp requires its lower bound first.")
@@ -125,7 +121,7 @@ SAFE_FUNCTIONS: dict[str, Callable[..., Any]] = {
     "gcd": _gcd,
     "hypot": math.hypot,
     "lcm": _lcm,
-    "log": _log,
+    "log": math.log,
     "log10": math.log10,
     "log2": math.log2,
     "max": _safe_max,

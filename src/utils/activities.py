@@ -79,8 +79,6 @@ def activity_image_url(activity: ActivityLike) -> str | None:
 
 
 def _format_timestamp(value: Any) -> str | None:
-    if value is None:
-        return None
     if hasattr(value, "tzinfo"):
         return discord.utils.format_dt(value, "R")
     return None

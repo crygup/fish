@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, Dict, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, Literal, Optional
 
 import discord
 from discord import app_commands
@@ -18,10 +18,8 @@ if TYPE_CHECKING:
 DISCORD_USER_RE = re.compile(r"^(?:<@!?(?P<mention>\d{15,22})>|(?P<id>\d{15,22}))$")
 
 
-def _spotify_target_id(query: str | None) -> int | None:
-    if query is None:
-        return None
-    match = DISCORD_USER_RE.fullmatch(query.strip())
+def _spotify_target_id(query: str) -> int | None:
+    match = DISCORD_USER_RE.fullmatch(query)
     if not match:
         return None
     return int(match.group("mention") or match.group("id"))
@@ -46,9 +44,7 @@ class Spotify(Cog):
     async def search(
         self,
         ctx: Context,
-        mode: Union[
-            Literal["track"], Literal["album"], Literal["artist"], Literal["all"]
-        ],
+        mode: Literal["track", "album", "artist"],
         query: str,
     ) -> str:
         headers = {
@@ -125,10 +121,18 @@ class Spotify(Cog):
             raise commands.BadArgument("Last.fm did not provide a usable track.")
         return f'track:"{title}" artist:"{artist}"'
 
+    async def _send_spotify(
+        self, ctx: Context, mode: Literal["track", "album", "artist"], query: str | None
+    ) -> None:
+        async with ctx.typing():
+            resolved = await self._spotify_query(ctx, mode, query)
+            await ctx.send(await self.search(ctx=ctx, mode=mode, query=resolved))
+
     @commands.hybrid_group(
         name="spotify",
         fallback="track",
         aliases=("sp", "s", "song", "sptrack"),
+        extras={"help_category": "Music"},
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -137,9 +141,7 @@ class Spotify(Cog):
     )
     async def spotify(self, ctx: Context, *, query: str | None = None):
         """Search for a track on Spotify."""
-        async with ctx.typing():
-            resolved = await self._spotify_query(ctx, "track", query)
-            await ctx.send(await self.search(ctx=ctx, mode="track", query=resolved))
+        await self._send_spotify(ctx, "track", query)
 
     @spotify.command(name="album", aliases=("ab",))
     @app_commands.allowed_installs(guilds=True, users=True)
@@ -149,9 +151,7 @@ class Spotify(Cog):
     )
     async def spotify_album(self, ctx: Context, *, query: str | None = None):
         """Search for an album on Spotify."""
-        async with ctx.typing():
-            resolved = await self._spotify_query(ctx, "album", query)
-            await ctx.send(await self.search(ctx=ctx, mode="album", query=resolved))
+        await self._send_spotify(ctx, "album", query)
 
     @spotify.command(name="artist", aliases=("art",))
     @app_commands.allowed_installs(guilds=True, users=True)
@@ -161,25 +161,19 @@ class Spotify(Cog):
     )
     async def spotify_artist(self, ctx: Context, *, query: str | None = None):
         """Search for an artist on Spotify."""
-        async with ctx.typing():
-            resolved = await self._spotify_query(ctx, "artist", query)
-            await ctx.send(await self.search(ctx=ctx, mode="artist", query=resolved))
+        await self._send_spotify(ctx, "artist", query)
 
-    @commands.command(name="spalbum", aliases=("ab",))
+    @commands.command(name="spalbum", aliases=("ab",), extras={"help_category": "Music"})
     async def spalbums_text(self, ctx: Context, *, query: str | None = None):
         """Search for an album on Spotify using a text command."""
-        async with ctx.typing():
-            resolved = await self._spotify_query(ctx, "album", query)
-            await ctx.send(await self.search(ctx=ctx, mode="album", query=resolved))
+        await self._send_spotify(ctx, "album", query)
 
-    @commands.command(name="spartist", aliases=("art",))
+    @commands.command(name="spartist", aliases=("art",), extras={"help_category": "Music"})
     async def spartists_text(self, ctx: Context, *, query: str | None = None):
         """Search for an artist on Spotify using a text command."""
-        async with ctx.typing():
-            resolved = await self._spotify_query(ctx, "artist", query)
-            await ctx.send(await self.search(ctx=ctx, mode="artist", query=resolved))
+        await self._send_spotify(ctx, "artist", query)
 
-    @commands.hybrid_command(name="cover", aliases=("co",))
+    @commands.hybrid_command(name="cover", aliases=("co",), extras={"help_category": "Music"})
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(query="The name of the album")

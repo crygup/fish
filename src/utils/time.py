@@ -11,15 +11,19 @@ from discord.ext import commands
 
 from .formats import human_join, plural
 
-# Monkey patch mins and secs into the units
 units = pdt.pdtLocales["en_US"].units
-units["minutes"].append("mins")
-units["seconds"].append("secs")
 
 if TYPE_CHECKING:
     from typing_extensions import Self
 
     from extensions.context import Context
+
+
+async def _context_tzinfo(ctx: Context) -> datetime.tzinfo:
+    reminder = ctx.bot.tools
+    if reminder is None:
+        return datetime.timezone.utc
+    return await reminder.get_tzinfo(ctx.author.id)
 
 
 class ShortTime:
@@ -68,10 +72,7 @@ class ShortTime:
 
     @classmethod
     async def convert(cls, ctx: Context, argument: str) -> Self:
-        tzinfo = datetime.timezone.utc
-        reminder = ctx.bot.tools
-        if reminder is not None:
-            tzinfo = await reminder.get_tzinfo(ctx.author.id)
+        tzinfo = await _context_tzinfo(ctx)
         return cls(argument, now=ctx.message.created_at, tzinfo=tzinfo)
 
 
@@ -116,7 +117,6 @@ class HumanTime:
             )
 
         if not status.hasTime:  # type: ignore
-            # replace it with the current time
             dt = dt.replace(
                 hour=now.hour,
                 minute=now.minute,
@@ -131,10 +131,7 @@ class HumanTime:
 
     @classmethod
     async def convert(cls, ctx: Context, argument: str) -> Self:
-        tzinfo = datetime.timezone.utc
-        reminder = ctx.bot.tools
-        if reminder is not None:
-            tzinfo = await reminder.get_tzinfo(ctx.author.id)
+        tzinfo = await _context_tzinfo(ctx)
         return cls(argument, now=ctx.message.created_at, tzinfo=tzinfo)
 
 
@@ -262,27 +259,24 @@ class UserFriendlyTime(commands.Converter):
             await result.ensure_constraints(ctx, self, now, remaining)
             return result
 
-        if match is None or not match.group(0):
-            match = ShortTime.discord_fmt.match(argument)
-            if match is not None:
-                result = FriendlyTimeResult(
-                    datetime.datetime.fromtimestamp(
-                        int(match.group("ts")), tz=datetime.timezone.utc
-                    ).astimezone(tzinfo)
-                )
-                remaining = argument[match.end() :].strip()
-                await result.ensure_constraints(ctx, self, now, remaining)
-                return result
+        match = ShortTime.discord_fmt.match(argument)
+        if match is not None:
+            result = FriendlyTimeResult(
+                datetime.datetime.fromtimestamp(
+                    int(match.group("ts")), tz=datetime.timezone.utc
+                ).astimezone(tzinfo)
+            )
+            remaining = argument[match.end() :].strip()
+            await result.ensure_constraints(ctx, self, now, remaining)
+            return result
 
         # apparently nlp does not like "from now"
         # it likes "from x" in other cases though so let me handle the 'now' case
         if argument.endswith("from now"):
             argument = argument[:-8].strip()
 
-        if argument[0:2] == "me":
-            # starts with "me to", "me in", or "me at "
-            if argument[0:6] in ("me to ", "me in ", "me at "):
-                argument = argument[6:]
+        if argument.startswith(("me to ", "me in ", "me at ")):
+            argument = argument[6:]
 
         # Have to adjust the timezone so pdt knows how to handle things like "tomorrow at 6pm" in an aware way
         now = now.astimezone(tzinfo)
@@ -292,12 +286,7 @@ class UserFriendlyTime(commands.Converter):
                 'Invalid time provided, try e.g. "tomorrow" or "3 days".'
             )
 
-        # handle the following cases:
-        # "date time" foo
-        # date time foo
-        # foo date time
-
-        # first the first two cases:
+        # Dates can lead (optionally quoted) or end the input.
         dt, status, begin, end, dt_string = elements[0]
 
         if not status.hasDateOrTime:
@@ -313,7 +302,6 @@ class UserFriendlyTime(commands.Converter):
             )
 
         if not status.hasTime:
-            # replace it with the current time
             dt = dt.replace(
                 hour=now.hour,
                 minute=now.minute,
@@ -330,7 +318,6 @@ class UserFriendlyTime(commands.Converter):
 
         if begin in (0, 1):
             if begin == 1:
-                # check if it's quoted:
                 if argument[0] != '"':
                     raise commands.BadArgument("Expected quote before time input...")
 
@@ -364,15 +351,10 @@ def human_timedelta(
     if now.tzinfo is None:
         now = now.replace(tzinfo=datetime.timezone.utc)
 
-    # Microsecond free zone
     now = now.replace(microsecond=0)
     dt = dt.replace(microsecond=0)
 
-    # This implementation uses relativedelta instead of the much more obvious
-    # divmod approach with seconds because the seconds approach is not entirely
-    # accurate once you go over 1 week in terms of accuracy since you have to
-    # hardcode a month as 30 or 31 days.
-    # A query like "11 months" can be interpreted as "!1 months and 6 days"
+    # Calendar months vary in length, so fixed seconds would give the wrong delta.
     if dt > now:
         delta = relativedelta(dt, now)
         output_suffix = ""

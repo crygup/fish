@@ -209,12 +209,17 @@ class OfflineLocationResolver:
         return results
 
     @lru_cache(maxsize=256)
-    def resolve(self, query: str, limit: int = 25) -> list[LocationTimezone]:
+    def resolve(
+        self, query: str, limit: int = 25, *, include_alternates: bool = True
+    ) -> list[LocationTimezone]:
         """Return exact location matches, ordered by represented population."""
 
         if limit < 1:
             return []
-        return self._deduplicate(self._candidates(_normalise(query)), limit)
+        candidates = self._candidates(
+            _normalise(query), include_alternates=include_alternates
+        )
+        return self._deduplicate(candidates, limit)
 
     @lru_cache(maxsize=256)
     def search(self, query: str, limit: int = 25) -> list[LocationTimezone]:

@@ -16,6 +16,7 @@ from utils import (
     format_bytes,
     lastfm_command,
     lastfm_period,
+    require_lastfm,
     response_checker,
     to_image,
 )
@@ -48,15 +49,11 @@ class ChartEmbed(ui.LayoutView):
         lfm_user: str,
         total_plays: int,
         time_period: str = "overall",
-        count: int = 9,
     ) -> None:
         super().__init__()
         self.ctx = ctx
         self.text = f"### [{user.display_name}'s](https://www.last.fm/user/{lfm_user}) {modeName[mode]} chart, {lastfm_period[time_period]}."
         self.text2 = f"-# {lfm_user} has {total_plays:,} scrobbles"
-        self.mode = mode
-        self.count = count
-        self.time_period = time_period
         self.image = ui.MediaGallery(MediaGalleryItem(image))
         self.container = ui.Container(
             self.image,
@@ -71,19 +68,11 @@ async def chart_cmd(
     ctx: Context,
     user: discord.User,
     mode: topMode,
-    count: int = 9,
-    time_period: str = "overall",
-    *,
-    xbound: int = 0,
-    ybound: int = 0,
+    size: str,
+    time_period: str,
 ):
-    try:
-        lfm_user = ctx.bot.db_cache.lastfm[user.id]
-    except KeyError:
-        raise commands.BadArgument(
-            "This user has not connected their Last.fm account. "
-            "Use `fish accounts` to connect it."
-        )
+    xbound, ybound, count = _parse_format(size)
+    lfm_user = require_lastfm(ctx, user.id)
 
     data = {"method": "user.getrecenttracks", "user": lfm_user, "limit": 1}
     image_task = asyncio.create_task(
@@ -101,17 +90,23 @@ async def chart_cmd(
     file, response = await asyncio.gather(image_task, total_task)
     attr = response.get("recenttracks", {}).get("@attr", {})
     total = int(attr.get("total", 0))
-    view = ChartEmbed(
-        ctx,
-        file,
-        user,
-        mode,
-        lfm_user,
-        total,
-        time_period=time_period,
-        count=count,
-    )
+    view = ChartEmbed(ctx, file, user, mode, lfm_user, total, time_period)
     await ctx.send(view=view, file=file)
+
+
+def _cache_spotify_cover(
+    cache_key: tuple[str, str, str], item: dict[str, Any]
+) -> str | None:
+    image_source = item.get("album") if cache_key[0] == "track" else item
+    images = image_source.get("images") if isinstance(image_source, dict) else None
+    if not isinstance(images, list) or not images:
+        return None
+    cover_url = images[0].get("url") if isinstance(images[0], dict) else None
+    if not cover_url:
+        return None
+    url = str(cover_url)
+    SPOTIFY_COVER_CACHE[cache_key] = url
+    return url
 
 
 async def search_spotify_data(
@@ -167,16 +162,7 @@ async def search_spotify_data(
             ):
                 continue
             SPOTIFY_METADATA_CACHE[cache_key] = item
-            image_source = item.get("album") if mode == "track" else item
-            images = (
-                image_source.get("images") if isinstance(image_source, dict) else None
-            )
-            if isinstance(images, list) and images:
-                cover_url = (
-                    images[0].get("url") if isinstance(images[0], dict) else None
-                )
-                if cover_url:
-                    SPOTIFY_COVER_CACHE[cache_key] = str(cover_url)
+            _cache_spotify_cover(cache_key, item)
             return item
         return None
 
@@ -198,15 +184,7 @@ async def search_spotify(
     item = await search_spotify_data(ctx, mode, title, artist)
     if not item:
         return None
-    image_source = item.get("album") if mode == "track" else item
-    images = image_source.get("images") if isinstance(image_source, dict) else None
-    if not isinstance(images, list) or not images:
-        return None
-    cover_url = images[0].get("url") if isinstance(images[0], dict) else None
-    if not cover_url:
-        return None
-    SPOTIFY_COVER_CACHE[cache_key] = str(cover_url)
-    return str(cover_url)
+    return SPOTIFY_COVER_CACHE.get(cache_key) or _cache_spotify_cover(cache_key, item)
 
 
 def _normalize_match(value: str) -> str:
@@ -350,16 +328,7 @@ class Charts(Cog):
         """Displays a grid view of your top albums. Use WxH format (e.g. 5x5, 6x4). Default 3x3."""
 
         async with ctx.typing():
-            xb, yb, n = _parse_format(size)
-            await chart_cmd(
-                ctx,
-                user,
-                "gettopalbums",
-                count=n,
-                time_period=time_period,
-                xbound=xb,
-                ybound=yb,
-            )
+            await chart_cmd(ctx, user, "gettopalbums", size, time_period)
 
     @chart.command(name="artists", aliases=("artist", "a"))
     @app_commands.describe(
@@ -381,16 +350,7 @@ class Charts(Cog):
         """Displays a grid view of your top artists"""
 
         async with ctx.typing():
-            xb, yb, n = _parse_format(size)
-            await chart_cmd(
-                ctx,
-                user,
-                "gettopartists",
-                count=n,
-                time_period=time_period,
-                xbound=xb,
-                ybound=yb,
-            )
+            await chart_cmd(ctx, user, "gettopartists", size, time_period)
 
     @chart.command(name="tracks", aliases=("track", "t"))
     @app_commands.describe(
@@ -412,13 +372,4 @@ class Charts(Cog):
         """Displays a grid view of your top tracks"""
 
         async with ctx.typing():
-            xb, yb, n = _parse_format(size)
-            await chart_cmd(
-                ctx,
-                user,
-                "gettoptracks",
-                count=n,
-                time_period=time_period,
-                xbound=xb,
-                ybound=yb,
-            )
+            await chart_cmd(ctx, user, "gettoptracks", size, time_period)

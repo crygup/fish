@@ -6,13 +6,12 @@ import re
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from core import Cog
-from utils import apple_music, spotify, youtube
+from utils import apple_music, require_lastfm, spotify, youtube
 from utils.discovery import Results, label
 from utils.recognition import sample
 
@@ -30,23 +29,14 @@ class MusicDiscovery(Cog):
         ) -> list[tuple[discord.PartialEmoji, str]]: ...
 
     async def _taste_artists(self, username: str) -> dict[str, tuple[str, int]]:
-        try:
-            response = await self.bot.lfm_get(
-                {
-                    "method": "user.gettopartists",
-                    "user": username,
-                    "period": "overall",
-                    "limit": 100,
-                }
-            )
-        except aiohttp.ClientResponseError as error:
-            if error.status in (400, 404):
-                raise commands.BadArgument(
-                    "Check the Last.fm username and profile visibility."
-                ) from None
-            raise commands.BadArgument("Last.fm is unavailable right now.") from None
-        except (aiohttp.ClientError, TimeoutError, ValueError):
-            raise commands.BadArgument("Last.fm is unavailable right now.") from None
+        response = await self.bot.lfm_get(
+            {
+                "method": "user.gettopartists",
+                "user": username,
+                "period": "overall",
+                "limit": 100,
+            }
+        )
         artists = {}
         for item in (response.get("topartists") or {}).get("artist") or []:
             name = str(item.get("name") or "").strip()
@@ -71,21 +61,12 @@ class MusicDiscovery(Cog):
         ),
     ) -> None:
         """Compare your all-time top 100 Last.fm artists with another listener."""
-        accounts = self.bot.db_cache.lastfm
-        left = accounts.get(ctx.author.id)
-        if not left:
-            raise commands.BadArgument(
-                "Connect your Last.fm account with `fish accounts` first."
-            )
+        left = require_lastfm(ctx)
         if user and username or not (user or username):
             raise commands.BadArgument("Choose one Discord user or Last.fm username.")
         name_input = username or ""
         if target := user.id if user else _discord_user_id(name_input):
-            right = accounts.get(target)
-            if not right:
-                raise commands.BadArgument(
-                    "That user hasn't connected Last.fm with `fish accounts`."
-                )
+            right = require_lastfm(ctx, target)
         else:
             match = re.fullmatch(
                 r"(?:(?:https?://)?(?:www\.)?last\.fm/user/)?([\w-]{1,32})/?",
@@ -151,7 +132,7 @@ class MusicDiscovery(Cog):
             interaction.command_failed = True
             await self.shazam.dispatch_error(ctx, error)
 
-    @commands.hybrid_command(name="shazam", extras={"usage": "[media]"})
+    @commands.hybrid_command(name="shazam", extras={"usage": "[media]", "help_category": "Music"})
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(attachment="Audio or video clip to identify.")
