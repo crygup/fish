@@ -13,10 +13,13 @@ __pycache__
 config.toml
 backup
 src/extensions/private
+src/files/data/private
 src/files/cookies
 src/files/downloads
+src/files/fonts/text
 src/files/data/.wordbomb-*
 src/files/data/.app-commands-*
+src/files/data/.letterboxd-credits.sqlite3*
 src/files/secrets
 tests
 testing.py

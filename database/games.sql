@@ -29,6 +29,84 @@ CREATE TABLE public.click_user_guild_totals (
     CONSTRAINT click_user_guild_totals_pkey PRIMARY KEY (user_id, guild_id)
 );
 
+-- One save per player, shared by every guild and DM. The interaction high-water
+-- mark deduplicates button deliveries; revision invalidates stale confirmations.
+CREATE TABLE public.click_reefs (
+    user_id bigint PRIMARY KEY,
+    state jsonb NOT NULL CHECK (jsonb_typeof(state) = 'object'),
+    revision bigint NOT NULL,
+    last_interaction_id bigint NOT NULL,
+    last_tap_ms bigint NOT NULL DEFAULT 0,
+    paused_at bigint
+);
+
+-- Server unlocks and reward timers never contain participant IDs.
+CREATE TABLE public.click_reef_projects (
+    guild_id bigint PRIMARY KEY,
+    completed integer NOT NULL DEFAULT 0 CHECK (completed >= 0),
+    progress bigint NOT NULL DEFAULT 0 CHECK (progress >= 0),
+    boost_until bigint NOT NULL DEFAULT 0 CHECK (boost_until >= 0),
+    claim_week integer NOT NULL DEFAULT -1,
+    claimed smallint NOT NULL DEFAULT 0 CHECK (claimed BETWEEN 0 AND 15),
+    species text[] NOT NULL DEFAULT '{}'
+);
+CREATE TABLE public.click_reef_contributions (
+    user_id bigint NOT NULL,
+    guild_id bigint NOT NULL,
+    stage integer NOT NULL CHECK (stage >= 0),
+    amount bigint NOT NULL CHECK (amount > 0),
+    PRIMARY KEY (user_id, guild_id)
+);
+CREATE INDEX click_reef_guild ON public.click_reef_contributions (guild_id);
+
+-- One score per player, week and server (0 for play without a server).
+-- The Monday UTC week index lets personal and server erasure remove the
+-- same row, without a second copy of the user's scores for global rankings.
+CREATE TABLE public.click_reef_weeks (
+    user_id bigint NOT NULL,
+    guild_id bigint NOT NULL CHECK (guild_id >= 0),
+    week integer NOT NULL,
+    clicks bigint NOT NULL DEFAULT 0 CHECK (clicks >= 0),
+    taps integer NOT NULL DEFAULT 0 CHECK (taps >= 0),
+    discoveries integer NOT NULL DEFAULT 0 CHECK (discoveries >= 0),
+    companions text[] NOT NULL DEFAULT '{}',
+    fastest bigint CHECK (fastest > 0),
+    contributions bigint NOT NULL DEFAULT 0 CHECK (contributions >= 0),
+    expeditions integer NOT NULL DEFAULT 0 CHECK (expeditions >= 0),
+    crew_from integer CHECK (crew_from BETWEEN 0 AND expeditions),
+    festival integer NOT NULL DEFAULT 0 CHECK (festival >= 0),
+    PRIMARY KEY (user_id, guild_id, week)
+);
+CREATE INDEX click_reef_week_guild ON public.click_reef_weeks (week, guild_id);
+
+-- Pause production, including when a preference changes outside Discord.
+-- Moving the accrual cursor forward preserves earnings from before the pause.
+CREATE FUNCTION public.pause_click_reef() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    enabled boolean := NEW.tracking_enabled AND NEW.game_tracking_enabled;
+    stamp bigint;
+BEGIN
+    IF TG_OP = 'UPDATE' AND enabled = (OLD.tracking_enabled AND OLD.game_tracking_enabled) THEN
+        RETURN NULL;
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended('reef:' || NEW.user_id, 0));
+    stamp := floor(extract(epoch FROM clock_timestamp()));
+    IF enabled THEN
+        UPDATE public.click_reefs
+        SET state = jsonb_set(state, '{last}', to_jsonb(
+                (state->>'last')::bigint + greatest(0, stamp - paused_at))),
+            paused_at = NULL, revision = revision + 1
+        WHERE user_id = NEW.user_id AND paused_at IS NOT NULL;
+    ELSE
+        UPDATE public.click_reefs SET paused_at = stamp, revision = revision + 1
+        WHERE user_id = NEW.user_id AND paused_at IS NULL;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+CREATE TRIGGER pause_click_reef AFTER INSERT OR UPDATE OF tracking_enabled, game_tracking_enabled ON public.user_settings
+    FOR EACH ROW EXECUTE FUNCTION public.pause_click_reef();
+
 CREATE TABLE public.connectfour_games (
     id bigserial NOT NULL,
     guild_id bigint,

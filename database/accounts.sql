@@ -13,6 +13,37 @@ CREATE TABLE public.accounts (
     CONSTRAINT accounts_pkey PRIMARY KEY (user_id)
 );
 
+CREATE TABLE public.letterboxd_profiles (
+    user_id bigint PRIMARY KEY REFERENCES public.accounts(user_id) ON DELETE CASCADE,
+    username text NOT NULL,
+    snapshot jsonb NOT NULL DEFAULT '{}',
+    checked_at timestamptz,
+    synced_at timestamptz,
+    manual_at timestamptz,
+    retry_at timestamptz DEFAULT now(),
+    imported jsonb,
+    imported_at timestamptz
+);
+
+-- Both the dashboard and the Discord account modal write to accounts.
+-- Discard the old profile on unlink or change, even during an in-flight sync.
+CREATE FUNCTION public.letterboxd_link_changed() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND lower(OLD.letterboxd) IS NOT DISTINCT FROM lower(NEW.letterboxd) THEN
+        RETURN NEW;
+    END IF;
+    DELETE FROM public.letterboxd_profiles WHERE user_id = NEW.user_id;
+    IF NEW.letterboxd ~ '^[a-zA-Z0-9_-]{2,30}$' THEN
+        INSERT INTO public.letterboxd_profiles(user_id, username)
+        VALUES (NEW.user_id, lower(NEW.letterboxd));
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER letterboxd_link_changed AFTER INSERT OR UPDATE OF letterboxd ON public.accounts
+    FOR EACH ROW EXECUTE FUNCTION public.letterboxd_link_changed();
+
 CREATE TABLE public.oauth_states (
     state_hash text NOT NULL,
     code_verifier text NOT NULL,

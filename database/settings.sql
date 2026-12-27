@@ -4,13 +4,12 @@ CREATE TABLE public.user_settings (
     anilist_default_media text DEFAULT 'anime'::text NOT NULL,
     currency_tracking_enabled boolean DEFAULT true NOT NULL,
     tracking_enabled boolean DEFAULT true NOT NULL,
-    history_public boolean DEFAULT false NOT NULL,
-    first_use_notice_shown boolean DEFAULT false NOT NULL,
+    history_public boolean DEFAULT true NOT NULL,
+    history_visibility jsonb DEFAULT '{}' NOT NULL,
     wordle_hard_mode boolean DEFAULT false NOT NULL,
     wordle_colourblind_mode boolean DEFAULT false NOT NULL,
     game_tracking_enabled boolean DEFAULT true NOT NULL,
     game_history_public boolean DEFAULT true NOT NULL,
-    tracking_consent boolean DEFAULT false NOT NULL,
     CONSTRAINT user_settings_pkey PRIMARY KEY (user_id)
 );
 
@@ -41,6 +40,12 @@ CREATE TABLE public.opted_out (
     items text[],
     CONSTRAINT opted_out_pkey PRIMARY KEY (user_id)
 );
+
+-- The separate avatar service only needs a deny list, not other preferences.
+CREATE VIEW public.private_avatar_history AS
+    SELECT user_id FROM public.user_settings
+    WHERE NOT tracking_enabled OR NOT coalesce((history_visibility->>'avatar')::boolean, history_public)
+    UNION ALL SELECT user_id FROM public.opted_out WHERE 'avatar'=ANY(items);
 
 CREATE TABLE public.guild_opted_out (
     guild_id bigint NOT NULL,

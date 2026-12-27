@@ -466,3 +466,289 @@ CREATE TRIGGER privacy_archive BEFORE DELETE OR UPDATE ON public.voice_role_gran
     FOR EACH ROW EXECUTE FUNCTION public.privacy_capture_row();
 CREATE TRIGGER privacy_archive BEFORE DELETE OR UPDATE ON public.music_playlists
     FOR EACH ROW EXECUTE FUNCTION public.privacy_capture_row();
+
+-- upgrade: 110 command_vips
+CREATE TABLE public.command_vips (
+    user_id bigint PRIMARY KEY
+);
+CREATE TRIGGER privacy_archive BEFORE DELETE OR UPDATE ON public.command_vips
+    FOR EACH ROW EXECUTE FUNCTION public.privacy_capture_row();
+
+-- upgrade: 111 history_visibility
+-- A saved false can be a deliberate choice. Do not rewrite existing settings.
+DROP TRIGGER stop_voice ON public.user_settings;
+ALTER TABLE public.user_settings
+    ALTER COLUMN history_public SET DEFAULT true,
+    ADD COLUMN history_visibility jsonb DEFAULT '{}' NOT NULL,
+    DROP COLUMN tracking_consent,
+    DROP COLUMN first_use_notice_shown;
+CREATE TRIGGER stop_voice AFTER INSERT OR UPDATE OF tracking_enabled ON public.user_settings
+    FOR EACH ROW WHEN (NOT NEW.tracking_enabled) EXECUTE FUNCTION public.close_disabled_voice();
+
+-- The separate avatar service only needs a deny list, not other preferences.
+CREATE VIEW public.private_avatar_history AS
+    SELECT user_id FROM public.user_settings
+    WHERE NOT tracking_enabled OR NOT coalesce((history_visibility->>'avatar')::boolean, history_public)
+    UNION ALL SELECT user_id FROM public.opted_out WHERE 'avatar'=ANY(items);
+
+-- upgrade: 112 letterboxd_profiles
+CREATE TABLE public.letterboxd_profiles (
+    user_id bigint PRIMARY KEY REFERENCES public.accounts(user_id) ON DELETE CASCADE,
+    username text NOT NULL,
+    snapshot jsonb NOT NULL DEFAULT '{}',
+    checked_at timestamptz,
+    synced_at timestamptz,
+    manual_at timestamptz,
+    retry_at timestamptz DEFAULT now(),
+    imported jsonb,
+    imported_at timestamptz
+);
+
+-- Both the dashboard and the Discord account modal write to accounts.
+-- Discard the old profile on unlink or change, even during an in-flight sync.
+CREATE FUNCTION public.letterboxd_link_changed() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND lower(OLD.letterboxd) IS NOT DISTINCT FROM lower(NEW.letterboxd) THEN
+        RETURN NEW;
+    END IF;
+    DELETE FROM public.letterboxd_profiles WHERE user_id = NEW.user_id;
+    IF NEW.letterboxd ~ '^[a-zA-Z0-9_-]{2,30}$' THEN
+        INSERT INTO public.letterboxd_profiles(user_id, username)
+        VALUES (NEW.user_id, lower(NEW.letterboxd));
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER letterboxd_link_changed AFTER INSERT OR UPDATE OF letterboxd ON public.accounts
+    FOR EACH ROW EXECUTE FUNCTION public.letterboxd_link_changed();
+
+CREATE TRIGGER privacy_archive BEFORE DELETE OR UPDATE ON public.letterboxd_profiles
+    FOR EACH ROW EXECUTE FUNCTION public.privacy_capture_row();
+
+INSERT INTO public.letterboxd_profiles(user_id, username)
+    SELECT user_id, lower(letterboxd) FROM public.accounts
+    WHERE letterboxd ~ '^[a-zA-Z0-9_-]{2,30}$';
+
+-- upgrade: 113 giveaways
+CREATE TABLE public.giveaways (
+    id bigserial PRIMARY KEY,
+    bot_id bigint NOT NULL,
+    guild_id bigint NOT NULL,
+    channel_id bigint NOT NULL,
+    message_id bigint UNIQUE,
+    created_by bigint NOT NULL,
+    prize text NOT NULL,
+    description text,
+    image_url text,
+    starts_at timestamptz NOT NULL,
+    ends_at timestamptz NOT NULL CHECK (ends_at > starts_at),
+    winner_count integer NOT NULL CHECK (winner_count BETWEEN 1 AND 20),
+    config jsonb NOT NULL,
+    status text NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled','active','ended','cancelled')),
+    escrow bigint NOT NULL DEFAULT 0 CHECK (escrow >= 0),
+    claim_until timestamptz,
+    retries integer NOT NULL DEFAULT 0 CHECK (retries BETWEEN 0 AND 3),
+    event text NOT NULL DEFAULT 'created',
+    version bigint NOT NULL DEFAULT 1,
+    pending boolean NOT NULL DEFAULT false,
+    lease_until timestamptz
+);
+CREATE INDEX giveaways_guild ON public.giveaways (bot_id, guild_id, id DESC);
+CREATE INDEX giveaways_host ON public.giveaways (created_by);
+CREATE INDEX giveaways_start ON public.giveaways (bot_id, starts_at) WHERE status = 'scheduled';
+CREATE INDEX giveaways_end ON public.giveaways (bot_id, ends_at) WHERE status = 'active';
+CREATE INDEX giveaways_claim ON public.giveaways (bot_id, claim_until) WHERE claim_until IS NOT NULL;
+CREATE INDEX giveaways_pending ON public.giveaways (bot_id, id) WHERE pending;
+
+-- Retire superseded winners instead of returning them to the draw pool.
+CREATE TABLE public.giveaway_entries (
+    giveaway_id bigint NOT NULL REFERENCES public.giveaways ON DELETE CASCADE,
+    guild_id bigint NOT NULL,
+    user_id bigint NOT NULL,
+    entered_at timestamptz NOT NULL DEFAULT now(),
+    weight integer NOT NULL CHECK (weight >= 1),
+    state text NOT NULL DEFAULT 'entered' CHECK (state IN ('entered','pending','claimed','retired')),
+    draw_version bigint,
+    announced boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (giveaway_id, user_id)
+);
+CREATE INDEX giveaway_user ON public.giveaway_entries (user_id, guild_id);
+
+CREATE TABLE public.giveaway_actions (
+    id bigserial PRIMARY KEY,
+    giveaway_id bigint NOT NULL REFERENCES public.giveaways ON DELETE CASCADE,
+    guild_id bigint NOT NULL,
+    actor_id bigint,
+    target_id bigint,
+    action text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX giveaway_history ON public.giveaway_actions (giveaway_id, id DESC);
+
+-- Keep a single receipt per role, even for overlapping temporary awards.
+-- Do not lose an expiry when a host erases their giveaway history.
+CREATE TABLE public.giveaway_roles (
+    bot_id bigint NOT NULL,
+    guild_id bigint NOT NULL,
+    user_id bigint NOT NULL,
+    role_id bigint NOT NULL,
+    giveaway_id bigint NOT NULL,
+    seconds integer NOT NULL,
+    granted_at timestamptz,
+    remove_at timestamptz,
+    PRIMARY KEY (bot_id, guild_id, user_id, role_id)
+);
+
+CREATE TABLE public.giveaway_settings (
+    bot_id bigint NOT NULL,
+    guild_id bigint NOT NULL,
+    host_role_id bigint,
+    channel_id bigint,
+    log_channel_id bigint,
+    dm_winners boolean NOT NULL DEFAULT false,
+    claim_seconds integer NOT NULL DEFAULT 0 CHECK (claim_seconds >= 0),
+    PRIMARY KEY (bot_id, guild_id)
+);
+
+CREATE TABLE public.giveaway_templates (
+    bot_id bigint NOT NULL,
+    guild_id bigint NOT NULL,
+    name text NOT NULL,
+    created_by bigint NOT NULL,
+    data jsonb NOT NULL,
+    PRIMARY KEY (bot_id, guild_id, name)
+);
+
+CREATE TRIGGER privacy_archive BEFORE DELETE OR UPDATE ON public.giveaways
+    FOR EACH ROW EXECUTE FUNCTION public.privacy_capture_row();
+CREATE TRIGGER privacy_archive BEFORE DELETE OR UPDATE ON public.giveaway_entries
+    FOR EACH ROW EXECUTE FUNCTION public.privacy_capture_row();
+CREATE TRIGGER privacy_archive BEFORE DELETE OR UPDATE ON public.giveaway_actions
+    FOR EACH ROW EXECUTE FUNCTION public.privacy_capture_row();
+CREATE TRIGGER privacy_archive BEFORE DELETE OR UPDATE ON public.giveaway_roles
+    FOR EACH ROW EXECUTE FUNCTION public.privacy_capture_row();
+CREATE TRIGGER privacy_archive BEFORE DELETE OR UPDATE ON public.giveaway_settings
+    FOR EACH ROW EXECUTE FUNCTION public.privacy_capture_row();
+CREATE TRIGGER privacy_archive BEFORE DELETE OR UPDATE ON public.giveaway_templates
+    FOR EACH ROW EXECUTE FUNCTION public.privacy_capture_row();
+
+-- upgrade: 114 click_reef
+-- One save per player, shared by every guild and DM. The interaction high-water
+-- mark deduplicates button deliveries; revision invalidates stale confirmations.
+CREATE TABLE public.click_reefs (
+    user_id bigint PRIMARY KEY,
+    state jsonb NOT NULL CHECK (jsonb_typeof(state) = 'object'),
+    revision bigint NOT NULL,
+    last_interaction_id bigint NOT NULL,
+    last_tap_ms bigint NOT NULL DEFAULT 0,
+    paused_at bigint
+);
+
+-- No participant IDs in a server's permanent unlocks. Only the player's
+-- contribution to the current project needs a separate, erasable record.
+CREATE TABLE public.click_reef_projects (
+    guild_id bigint PRIMARY KEY,
+    completed integer NOT NULL DEFAULT 0 CHECK (completed >= 0),
+    progress bigint NOT NULL DEFAULT 0 CHECK (progress >= 0)
+);
+CREATE TABLE public.click_reef_contributions (
+    user_id bigint NOT NULL,
+    guild_id bigint NOT NULL,
+    stage integer NOT NULL CHECK (stage >= 0),
+    amount bigint NOT NULL CHECK (amount > 0),
+    PRIMARY KEY (user_id, guild_id)
+);
+CREATE INDEX click_reef_guild ON public.click_reef_contributions (guild_id);
+
+-- Pause production, including when a preference changes outside Discord.
+-- Moving the accrual cursor forward preserves earnings from before the pause.
+CREATE FUNCTION public.pause_click_reef() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    enabled boolean := NEW.tracking_enabled AND NEW.game_tracking_enabled;
+    stamp bigint;
+BEGIN
+    IF TG_OP = 'UPDATE' AND enabled = (OLD.tracking_enabled AND OLD.game_tracking_enabled) THEN
+        RETURN NULL;
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended('reef:' || NEW.user_id, 0));
+    stamp := floor(extract(epoch FROM clock_timestamp()));
+    IF enabled THEN
+        UPDATE public.click_reefs
+        SET state = jsonb_set(state, '{last}', to_jsonb(
+                (state->>'last')::bigint + greatest(0, stamp - paused_at))),
+            paused_at = NULL, revision = revision + 1
+        WHERE user_id = NEW.user_id AND paused_at IS NOT NULL;
+    ELSE
+        UPDATE public.click_reefs SET paused_at = stamp, revision = revision + 1
+        WHERE user_id = NEW.user_id AND paused_at IS NULL;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+CREATE TRIGGER pause_click_reef AFTER INSERT OR UPDATE OF tracking_enabled, game_tracking_enabled ON public.user_settings
+    FOR EACH ROW EXECUTE FUNCTION public.pause_click_reef();
+
+CREATE TRIGGER privacy_archive BEFORE DELETE OR UPDATE ON public.click_reefs
+    FOR EACH ROW EXECUTE FUNCTION public.privacy_capture_row();
+CREATE TRIGGER privacy_archive BEFORE DELETE OR UPDATE ON public.click_reef_projects
+    FOR EACH ROW EXECUTE FUNCTION public.privacy_capture_row();
+CREATE TRIGGER privacy_archive BEFORE DELETE OR UPDATE ON public.click_reef_contributions
+    FOR EACH ROW EXECUTE FUNCTION public.privacy_capture_row();
+
+-- upgrade: 115 click_reef_weeks
+ALTER TABLE public.click_reef_projects
+    ADD COLUMN boost_until bigint NOT NULL DEFAULT 0 CHECK (boost_until >= 0),
+    ADD COLUMN claim_week integer NOT NULL DEFAULT -1,
+    ADD COLUMN claimed smallint NOT NULL DEFAULT 0 CHECK (claimed BETWEEN 0 AND 7);
+
+-- One score per player, week and server (0 for play without a server).
+-- The Monday UTC week index lets personal and server erasure remove the
+-- same row, without a second copy of the user's scores for global rankings.
+CREATE TABLE public.click_reef_weeks (
+    user_id bigint NOT NULL,
+    guild_id bigint NOT NULL CHECK (guild_id >= 0),
+    week integer NOT NULL,
+    clicks bigint NOT NULL DEFAULT 0 CHECK (clicks >= 0),
+    taps integer NOT NULL DEFAULT 0 CHECK (taps >= 0),
+    discoveries integer NOT NULL DEFAULT 0 CHECK (discoveries >= 0),
+    companions text[] NOT NULL DEFAULT '{}',
+    fastest bigint CHECK (fastest > 0),
+    contributions bigint NOT NULL DEFAULT 0 CHECK (contributions >= 0),
+    PRIMARY KEY (user_id, guild_id, week)
+);
+CREATE INDEX click_reef_week_guild ON public.click_reef_weeks (week, guild_id);
+CREATE TRIGGER privacy_archive BEFORE DELETE OR UPDATE ON public.click_reef_weeks
+    FOR EACH ROW EXECUTE FUNCTION public.privacy_capture_row();
+
+-- upgrade: 116 wager_rounds
+-- Lifetime volume can outgrow a single wallet even with bounded bets.
+ALTER TABLE public.currency_gambling_stats
+    ALTER COLUMN total_wagered TYPE numeric(38,0),
+    ALTER COLUMN total_earned TYPE numeric(38,0),
+    ALTER COLUMN total_lost TYPE numeric(38,0);
+
+-- Existing single wagers use their own id and creation time until first refreshed.
+ALTER TABLE public.currency_wagers
+    ADD COLUMN round_id bigint,
+    ADD COLUMN last_active_at timestamptz,
+    ADD COLUMN pending_payout bigint,
+    ADD COLUMN pending_stats boolean,
+    -- Older versions allowed oversized stakes. Only their exact refund may exceed the cap.
+    DROP CONSTRAINT currency_wagers_payout_check,
+    ADD CONSTRAINT currency_wagers_payout_check CHECK (
+        payout >= 0 AND (payout <= 1000000000000000000 OR (stake IS NOT NULL AND payout = stake))
+    );
+CREATE INDEX currency_wagers_open_round_idx ON public.currency_wagers (COALESCE(round_id, id)) WHERE status = 'open';
+
+-- upgrade: 117 reef_community
+-- The fourth weekly reward is a cooperative voyage. The aquarium stores
+-- species, not member IDs. Joining a voyage snapshots this week's trips.
+ALTER TABLE public.click_reef_projects
+    DROP CONSTRAINT click_reef_projects_claimed_check,
+    ADD CONSTRAINT click_reef_projects_claimed_check CHECK (claimed BETWEEN 0 AND 15),
+    ADD COLUMN species text[] NOT NULL DEFAULT '{}';
+ALTER TABLE public.click_reef_weeks
+    ADD COLUMN expeditions integer NOT NULL DEFAULT 0 CHECK (expeditions >= 0),
+    ADD COLUMN crew_from integer CHECK (crew_from BETWEEN 0 AND expeditions),
+    ADD COLUMN festival integer NOT NULL DEFAULT 0 CHECK (festival >= 0);

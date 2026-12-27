@@ -5,6 +5,10 @@ CREATE TABLE public.global_user_blocks (
     CONSTRAINT global_user_blocks_pkey PRIMARY KEY (user_id)
 );
 
+CREATE TABLE public.command_vips (
+    user_id bigint PRIMARY KEY
+);
+
 CREATE TABLE public.channel_locks (
     guild_id bigint NOT NULL,
     channel_id bigint NOT NULL,

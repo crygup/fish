@@ -38,9 +38,9 @@ CREATE TABLE public.currency_daily_rewards (
 
 CREATE TABLE public.currency_gambling_stats (
     user_id bigint NOT NULL,
-    total_wagered bigint DEFAULT 0 NOT NULL,
-    total_earned bigint DEFAULT 0 NOT NULL,
-    total_lost bigint DEFAULT 0 NOT NULL,
+    total_wagered numeric(38,0) DEFAULT 0 NOT NULL,
+    total_earned numeric(38,0) DEFAULT 0 NOT NULL,
+    total_lost numeric(38,0) DEFAULT 0 NOT NULL,
     wins bigint DEFAULT 0 NOT NULL,
     losses bigint DEFAULT 0 NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
@@ -77,8 +77,12 @@ CREATE TABLE public.currency_wagers (
     payout bigint DEFAULT 0 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     settled_at timestamp with time zone,
+    round_id bigint,
+    last_active_at timestamp with time zone,
+    pending_payout bigint,
+    pending_stats boolean,
     CONSTRAINT currency_wagers_check CHECK ((((status = 'open'::text) AND (payout = 0) AND (settled_at IS NULL)) OR ((status = 'lost'::text) AND (payout = 0) AND (settled_at IS NOT NULL)) OR ((status = 'cashed_out'::text) AND (payout > 0) AND (settled_at IS NOT NULL)))),
-    CONSTRAINT currency_wagers_payout_check CHECK (((payout >= 0) AND (payout <= '1000000000000000000'::bigint))),
+    CONSTRAINT currency_wagers_payout_check CHECK (payout >= 0 AND (payout <= 1000000000000000000 OR (stake IS NOT NULL AND payout = stake))),
     CONSTRAINT currency_wagers_status_check CHECK ((status = ANY (ARRAY['open'::text, 'lost'::text, 'cashed_out'::text]))),
     CONSTRAINT currency_wagers_pkey PRIMARY KEY (id),
     CONSTRAINT currency_wagers_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.currency_wallets(user_id) ON DELETE CASCADE
@@ -86,6 +90,7 @@ CREATE TABLE public.currency_wagers (
 ALTER TABLE public.currency_wagers
     ADD CONSTRAINT currency_wagers_stake_limit_check CHECK ((stake >= 10)) NOT VALID;
 CREATE INDEX currency_wagers_user_created_idx ON public.currency_wagers USING btree (user_id, created_at DESC);
+CREATE INDEX currency_wagers_open_round_idx ON public.currency_wagers (COALESCE(round_id, id)) WHERE status = 'open';
 
 CREATE TABLE public.birthday_rewards (
     user_id bigint NOT NULL,

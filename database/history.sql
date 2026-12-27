@@ -458,8 +458,8 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER stop_voice AFTER INSERT OR UPDATE OF tracking_enabled, tracking_consent ON user_settings
-    FOR EACH ROW WHEN (NOT NEW.tracking_enabled OR NOT NEW.tracking_consent) EXECUTE FUNCTION close_disabled_voice();
+CREATE TRIGGER stop_voice AFTER INSERT OR UPDATE OF tracking_enabled ON user_settings
+    FOR EACH ROW WHEN (NOT NEW.tracking_enabled) EXECUTE FUNCTION close_disabled_voice();
 CREATE TRIGGER stop_voice AFTER INSERT OR UPDATE OF tracking_enabled ON guild_settings
     FOR EACH ROW WHEN (NOT NEW.tracking_enabled) EXECUTE FUNCTION close_disabled_voice();
 CREATE TRIGGER stop_voice AFTER INSERT OR UPDATE OF items ON opted_out

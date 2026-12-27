@@ -13,12 +13,15 @@ __pycache__/
 /src/files/cookies/letterboxd-cookies.txt
 /src/files/cookies/*
 /src/extensions/private
+/src/files/data/private/
 testing.py
 /src/testing.py
 /src/files/downloads/*
 !/src/files/downloads/.gitkeep
+/src/files/fonts/text/
 /src/files/data/.wordbomb-*
 /src/files/data/.app-commands-*
+/src/files/data/.letterboxd-credits.sqlite3*
 /src/files/secrets/
 /wip/
 /backup

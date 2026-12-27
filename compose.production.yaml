@@ -52,6 +52,8 @@ services:
       FISHIE_TRUSTED_PROXIES: ${FISHIE_TRUSTED_PROXIES:-127.0.0.1,::1}
       HOME: /tmp
       XDG_CACHE_HOME: /tmp/.cache
+      # Use TZ alone: /etc/localtime links to Etc/UTC in this image.
+      # Mounting the host clock there replaces UTC with Berlin time.
       TZ: Europe/Berlin
       # The replacement log is process-local so two RotatingFileHandlers
       # never contend over the same host file.
@@ -68,8 +70,6 @@ services:
       - ./src/files/data:/app/data
       - ./src/files/images:/app/src/files/images
       - ./src/files/downloads:/app/src/files/downloads
-      - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
     healthcheck:
       test:
         - CMD
