@@ -1,7 +1,18 @@
+from __future__ import annotations
+
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List
+from logging import Logger
+from typing import TYPE_CHECKING, Any
+
+import asyncpg
+
+from services.privacy.visibility import HISTORY_CATEGORIES
+
+if TYPE_CHECKING:
+    from .bot import Fishie
 
 REPUTATION_BONUS_USER_ID = 766953372309127168
 REPUTATION_BONUS_GUILD_ID = 848507662437449750
@@ -75,30 +86,26 @@ class BoardConfig:
 
 class db_cache:
     def __init__(self) -> None:
-        self.prefixes: Dict[int, List[str]] = {}
-        self.opted_out: Dict[int, List[str]] = {}
+        self.prefixes: dict[int, list[str]] = {}
+        self.opted_out: dict[int, list[str]] = {}
         self.auto_downloads: set[int] = set()
         # Channels configured to route media through the review uploader.
         self.auto_uploads: set[int] = set()
         self.auto_upload_media: dict[int, set[str]] = {}
         # Hourly-post destinations are keyed by guild because a guild may
         # have its own destination and media filters.
-        self.hourly_posts: Dict[int, int] = {}
+        self.hourly_posts: dict[int, int] = {}
         self.hourly_post_media: dict[int, set[str]] = {}
         self.hourly_post_intervals: dict[int, int] = {}
         self.hourly_post_next_at: dict[int, datetime] = {}
         self.hourly_post_blocks: dict[int, set[int]] = {}
         self.poketwo_guilds: set[int] = set()
-        self.poketwo_channels: Dict[int, int] = {}
+        self.poketwo_channels: dict[int, int] = {}
         self.auto_reaction_guilds: set[int] = set()
-        # ``auto_reaction_targets`` is absent for guild-wide reaction rules.
-        # When present, only the listed channel IDs are eligible.  Keep the
-        # legacy single-channel mapping below for extensions that still read
-        # it directly while new settings can manage any number of channels.
+        # No entry means a guild-wide rule.
         self.auto_reaction_targets: dict[int, set[int]] = {}
-        self.auto_reaction_channels: Dict[int, int] = {}
         self.nsfw_covers: set[int] = set()
-        self.pinboard: Dict[int, int] = {}
+        self.pinboard: dict[int, int] = {}
         self.lastfm: dict[int, str] = {}
         self.anilist: dict[int, str] = {}
         # Owner-managed userinfo badges.  Keep the source fields available so
@@ -122,29 +129,15 @@ class db_cache:
         self.globally_blocked_users: set[int] = set()
         self.tracking_disabled_users: set[int] = set()
         self.private_history_users: set[int] = set()
-        # Discord bot accounts are always treated as having public history.
-        # The IDs are populated whenever a user is resolved and from the
-        # member cache at startup, so privacy checks remain synchronous.
-        self.bot_users: set[int] = set()
-        self.known_non_bot_users: set[int] = set()
-        # History is private by default.  Keep an explicit allow-list for
-        # users who chose to make their saved history public so an absent
-        # database row cannot accidentally expose data.
-        self.public_history_users: set[int] = set()
+        self.history_visibility: dict[int, dict[str, bool]] = {}
         self.game_tracking_disabled_users: set[int] = set()
         # Currency commands persist wallet, wager, and reward history.  Keep
         # a separate opt-out cache so command checks never need a database
         # round-trip and can enforce the setting consistently.
         self.currency_tracking_disabled_users: set[int] = set()
         self.private_game_history_users: set[int] = set()
-        self.public_game_history_users: set[int] = set()
         self.guild_tracking_disabled: set[int] = set()
         self.private_guild_history: set[int] = set()
-        # Users must explicitly acknowledge the non-game history consent
-        # prompt before their saved history is exposed.  This is separate
-        # from the public-history setting so an absent row cannot be treated
-        # as consent.
-        self.tracking_consent_users: set[int] = set()
         self.reaction_tracking_users: set[int] = set()
         # Presence here means opted in; the value permits historical imports.
         self.message_tracking_users: dict[int, bool] = {}
@@ -222,18 +215,6 @@ class db_cache:
             return self.remove_user_color(user_id)
         return self.set_user_color(user_id, color_key, hex_value)
 
-    def add_lastfm(self, user_id: int, username: str) -> None:
-        self.lastfm[user_id] = username
-
-    def remove_lastfm(self, user_id: int) -> None:
-        self.lastfm.pop(user_id, None)
-
-    def add_anilist(self, user_id: int, username: str) -> None:
-        self.anilist[user_id] = username
-
-    def remove_anilist(self, user_id: int) -> None:
-        self.anilist.pop(user_id, None)
-
     def update_accounts(
         self,
         user_id: int,
@@ -243,20 +224,20 @@ class db_cache:
     ) -> None:
         """Synchronize the cached account names for one user."""
         if last_fm:
-            self.add_lastfm(user_id, str(last_fm))
+            self.lastfm[user_id] = str(last_fm)
         else:
-            self.remove_lastfm(user_id)
+            self.lastfm.pop(user_id, None)
         if anilist:
-            self.add_anilist(user_id, str(anilist))
+            self.anilist[user_id] = str(anilist)
         else:
-            self.remove_anilist(user_id)
+            self.anilist.pop(user_id, None)
 
     # Keep the old method name for extensions that still use it.
     def add_account(self, user_id: int, last_fm: str) -> None:
-        self.add_lastfm(user_id, last_fm)
+        self.lastfm[user_id] = last_fm
 
     def remove_account(self, user_id: int):
-        self.remove_lastfm(user_id)
+        self.lastfm.pop(user_id, None)
 
     def add_disabled_command(
         self, guild_id: int, command: str, channel_id: int
@@ -346,9 +327,6 @@ class db_cache:
         current = self.get_board(guild_id, board_type)
         if current is None:
             raise KeyError(f"Board is not configured: {guild_id}/{board_type}")
-        immutable = {"guild_id", "board_type"}.intersection(changes)
-        if immutable:
-            raise ValueError("Board guild and type cannot be changed")
         updated = replace(current, **changes)
         return self.set_board(
             updated.guild_id,
@@ -432,29 +410,6 @@ class db_cache:
         if not targets:
             self.board_blocks.pop(key, None)
 
-    def is_board_blocked(
-        self,
-        guild_id: int,
-        board_type: str,
-        target_type: str,
-        target_id: int,
-    ) -> bool:
-        return int(target_id) in self.board_blocks.get(
-            (int(guild_id), board_type.casefold(), target_type.casefold()), set()
-        )
-
-    def board_message_is_blocked(
-        self,
-        guild_id: int,
-        board_type: str,
-        *,
-        author_id: int,
-        channel_id: int,
-    ) -> bool:
-        return self.is_board_blocked(
-            guild_id, board_type, "user", author_id
-        ) or self.is_board_blocked(guild_id, board_type, "channel", channel_id)
-
     def add_opt_out(self, object_id: int, value: str):
         try:
             if value not in self.opted_out[object_id]:
@@ -464,24 +419,11 @@ class db_cache:
 
         return self.opted_out[object_id]
 
-    def remove_opt_out(self, object_id: int, value: str):
-        try:
-            self.opted_out[object_id].remove(value)
-        except KeyError:
-            return []
-        except ValueError:
-            return self.opted_out[object_id]
-
-        return self.opted_out[object_id]
-
     def add_adl(self, channel_id: int):
         self.auto_downloads.add(channel_id)
 
     def remove_adl(self, channel_id: int):
-        try:
-            self.auto_downloads.remove(channel_id)
-        except KeyError:
-            pass
+        self.auto_downloads.discard(channel_id)
 
     def add_auto_upload(
         self,
@@ -534,22 +476,11 @@ class db_cache:
     def add_hourly_post_block(self, guild_id: int, user_id: int) -> None:
         self.hourly_post_blocks.setdefault(guild_id, set()).add(user_id)
 
-    def remove_hourly_post_block(self, guild_id: int, user_id: int) -> None:
-        blocked = self.hourly_post_blocks.get(guild_id)
-        if blocked is None:
-            return
-        blocked.discard(user_id)
-        if not blocked:
-            self.hourly_post_blocks.pop(guild_id, None)
-
     def add_poketwo(self, guild_id: int):
         self.poketwo_guilds.add(guild_id)
 
     def remove_poketwo(self, guild_id: int):
-        try:
-            self.poketwo_guilds.remove(guild_id)
-        except KeyError:
-            pass
+        self.poketwo_guilds.discard(guild_id)
 
     def set_poketwo_channel(self, guild_id: int, channel_id: int | None) -> None:
         if channel_id is None:
@@ -561,49 +492,20 @@ class db_cache:
         self.auto_reaction_guilds.add(guild_id)
 
     def remove_reaction_guilds(self, guild_id: int):
-        try:
-            self.auto_reaction_guilds.remove(guild_id)
-        except KeyError:
-            pass
+        self.auto_reaction_guilds.discard(guild_id)
 
     def set_auto_reaction_channels(
         self, guild_id: int, channel_ids: Iterable[int] | None
     ) -> None:
-        """Set channel targets for automatic reactions.
-
-        ``None`` (and an empty iterable) means that the enabled rule applies
-        server-wide.  A non-empty iterable scopes the rule to those channels.
-        The old one-channel cache is maintained for compatibility with older
-        settings/API code.
-        """
-        if channel_ids is None:
+        """An empty selection applies the enabled rule server-wide."""
+        targets = set() if channel_ids is None else set(map(int, channel_ids))
+        if targets:
+            self.auto_reaction_targets[guild_id] = targets
+        else:
             self.auto_reaction_targets.pop(guild_id, None)
-            self.auto_reaction_channels.pop(guild_id, None)
-            return
-        targets = {int(channel_id) for channel_id in channel_ids}
-        if not targets:
-            self.auto_reaction_targets.pop(guild_id, None)
-            self.auto_reaction_channels.pop(guild_id, None)
-            return
-        self.auto_reaction_targets[guild_id] = targets
-        self.auto_reaction_channels[guild_id] = next(iter(targets))
 
     def add_auto_reaction_channel(self, guild_id: int, channel_id: int) -> None:
-        """Add one channel to a scoped automatic-reaction rule."""
-        targets = self.auto_reaction_targets.setdefault(guild_id, set())
-        targets.add(int(channel_id))
-        self.auto_reaction_channels[guild_id] = next(iter(targets))
-
-    def remove_auto_reaction_channel(self, guild_id: int, channel_id: int) -> None:
-        """Remove one channel target, falling back to server-wide when empty."""
-        targets = self.auto_reaction_targets.get(guild_id)
-        if targets is None:
-            return
-        targets.discard(int(channel_id))
-        if not targets:
-            self.set_auto_reaction_channels(guild_id, None)
-        else:
-            self.auto_reaction_channels[guild_id] = next(iter(targets))
+        self.auto_reaction_targets.setdefault(guild_id, set()).add(int(channel_id))
 
     def auto_reaction_channel_allowed(self, guild_id: int, channel_id: int) -> bool:
         """Return whether a channel is eligible for an enabled guild rule."""
@@ -617,7 +519,7 @@ class db_cache:
             guild_id, None if channel_id is None else {channel_id}
         )
 
-    def get_opted_out(self, object_id: int) -> List[str]:
+    def get_opted_out(self, object_id: int) -> list[str]:
         try:
             return self.opted_out[object_id]
         except KeyError:
@@ -628,40 +530,32 @@ class db_cache:
             user_id
         )
 
-    def user_history_is_public(self, user_id: int) -> bool:
-        return user_id in self.public_history_users or user_id in self.bot_users
+    def user_history_is_public(self, user_id: int, item: str | None = None) -> bool:
+        if user_id in self.tracking_disabled_users:
+            return False
+        public = user_id not in self.private_history_users
+        if item is None:
+            return public
+        if item not in HISTORY_CATEGORIES or item in self.get_opted_out(user_id):
+            return False
+        return self.history_visibility.get(user_id, {}).get(item, public)
 
-    def history_visible_to(self, owner_id: int, viewer_id: int) -> bool:
-        """Return whether ``viewer_id`` may see an owner's saved history.
+    def history_visible_to(
+        self, owner_id: int, viewer_id: int, item: str | None = None
+    ) -> bool:
+        return owner_id == viewer_id or self.user_history_is_public(owner_id, item)
 
-        Owners can always view their own data.  Everyone else needs an
-        explicit public setting.  Keeping this check in the cache makes the
-        private-by-default policy easy to apply consistently to leaderboards.
-        """
-        return owner_id == viewer_id or self.user_history_is_public(owner_id)
-
-    def set_history_public(self, user_id: int, public: bool) -> None:
-        """Cache an explicit saved-history visibility choice.
-
-        A missing choice remains private. Keeping this operation centralized
-        prevents callers from only removing the private marker and thereby
-        accidentally treating an unknown user as public.
-        """
+    def set_history_public(
+        self, user_id: int, public: bool, overrides: dict[str, bool] | None = None
+    ) -> None:
         if public:
-            self.public_history_users.add(user_id)
             self.private_history_users.discard(user_id)
         else:
-            self.public_history_users.discard(user_id)
             self.private_history_users.add(user_id)
-
-    def tracking_consent_given(self, user_id: int) -> bool:
-        return user_id in self.tracking_consent_users
-
-    def set_tracking_consent(self, user_id: int, consented: bool = True) -> None:
-        if consented:
-            self.tracking_consent_users.add(user_id)
+        if overrides:
+            self.history_visibility[user_id] = dict(overrides)
         else:
-            self.tracking_consent_users.discard(user_id)
+            self.history_visibility.pop(user_id, None)
 
     def user_game_tracking_enabled(self, user_id: int) -> bool:
         """Return whether game results may be saved for a user."""
@@ -697,31 +591,19 @@ class db_cache:
             self.currency_tracking_disabled_users.add(user_id)
 
     def user_game_history_is_public(self, user_id: int) -> bool:
-        return user_id in self.public_game_history_users or user_id in self.bot_users
-
-    def game_history_visible_to(self, owner_id: int, viewer_id: int) -> bool:
         return (
-            owner_id == viewer_id
-            or owner_id in self.bot_users
-            or self.user_game_history_is_public(owner_id)
+            user_id not in self.private_game_history_users
+            and self.user_game_tracking_enabled(user_id)
         )
 
-    def remember_user(self, user_id: int, *, is_bot: bool) -> None:
-        """Cache whether a resolved Discord user is a bot account."""
-        if is_bot:
-            self.bot_users.add(user_id)
-            self.known_non_bot_users.discard(user_id)
-        else:
-            self.bot_users.discard(user_id)
-            self.known_non_bot_users.add(user_id)
+    def game_history_visible_to(self, owner_id: int, viewer_id: int) -> bool:
+        return owner_id == viewer_id or self.user_game_history_is_public(owner_id)
 
     def set_game_history_public(self, user_id: int, public: bool) -> None:
         """Cache an explicit game-history visibility choice."""
         if public:
-            self.public_game_history_users.add(user_id)
             self.private_game_history_users.discard(user_id)
         else:
-            self.public_game_history_users.discard(user_id)
             self.private_game_history_users.add(user_id)
 
     def guild_tracking_enabled(
@@ -828,3 +710,342 @@ class db_cache:
         return len(self.reputation_user_bonus_givers.get(giver_id, ())) + len(
             self.reputation_guild_bonus_givers.get(giver_id, ())
         )
+
+    async def _load_reputation(self, pool: asyncpg.Pool) -> None:
+        # Reputation XP bonuses are shared by Fishie and imported Tatsu
+        # events.  Load only the active UTC day/week once at startup, then
+        # reputation.py updates these sets as new events arrive.
+        now = datetime.now(timezone.utc)
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        week_start = day_start - timedelta(days=(day_start.weekday() + 1) % 7)
+        self.reset_reputation_bonus_cache(now)
+        reputation_events = await pool.fetch(
+            """
+            SELECT giver_id, kind, source
+            FROM reputation_events
+            WHERE (
+                kind = 'user'
+                AND receiver_id = $1
+                AND created_at >= $2
+                AND created_at < $5
+            ) OR (
+                kind = 'guild'
+                AND guild_id = $3
+                AND created_at >= $4
+                AND created_at < $5
+            )
+            """,
+            REPUTATION_BONUS_USER_ID,
+            day_start,
+            REPUTATION_BONUS_GUILD_ID,
+            week_start,
+            now,
+        )
+        for row in reputation_events:
+            if row["kind"] == "user":
+                self.add_reputation_user_bonus(row["giver_id"], row["source"], now)
+            else:
+                self.add_reputation_guild_bonus(row["giver_id"], row["source"], now)
+
+    async def _load_commands(self, pool: asyncpg.Pool) -> None:
+        for row in await pool.fetch("SELECT guild_id, prefix FROM guild_prefixes"):
+            self.add_prefix(row["guild_id"], row["prefix"])
+
+        disabled_commands = await pool.fetch(
+            "SELECT guild_id, command, channel_id FROM command_disables"
+        )
+        for row in disabled_commands:
+            self.add_disabled_command(
+                row["guild_id"], row["command"], row["channel_id"]
+            )
+
+        global_command_disables = await pool.fetch(
+            "SELECT target, target_type FROM global_command_disables"
+        )
+        for row in global_command_disables:
+            target = str(row["target"]).casefold()
+            if row["target_type"] == "cog":
+                self.globally_disabled_cogs.add(target)
+            else:
+                self.globally_disabled_commands.add(target)
+
+        global_user_blocks = await pool.fetch("SELECT user_id FROM global_user_blocks")
+        self.globally_blocked_users.update(
+            int(row["user_id"]) for row in global_user_blocks
+        )
+
+    async def _load_privacy(self, pool: asyncpg.Pool) -> None:
+        for row in await pool.fetch("SELECT user_id, items FROM opted_out"):
+            for item in row["items"]:
+                self.add_opt_out(row["user_id"], item)
+        for row in await pool.fetch("SELECT guild_id, items FROM guild_opted_out"):
+            for item in row["items"]:
+                self.add_opt_out(row["guild_id"], item)
+
+        user_privacy_settings = await pool.fetch("""
+            SELECT
+                user_id,
+                tracking_enabled,
+                history_public,
+                game_tracking_enabled,
+                game_history_public,
+                currency_tracking_enabled,
+                history_visibility
+            FROM user_settings
+            """)
+        for row in user_privacy_settings:
+            user_id = row["user_id"]
+            if not row["tracking_enabled"]:
+                self.tracking_disabled_users.add(user_id)
+            self.set_history_public(
+                user_id, row["history_public"], row["history_visibility"]
+            )
+            if not row["game_tracking_enabled"]:
+                self.game_tracking_disabled_users.add(user_id)
+            if not row.get("currency_tracking_enabled", True):
+                self.currency_tracking_disabled_users.add(user_id)
+            self.set_game_history_public(user_id, bool(row["game_history_public"]))
+
+    async def _load_opt_ins(self, pool: asyncpg.Pool) -> None:
+        reaction_tracking = await pool.fetch(
+            "SELECT user_id FROM reaction_tracking WHERE enabled = TRUE"
+        )
+        for row in reaction_tracking:
+            self.enable_reaction_tracking(row["user_id"])
+
+        for row in await pool.fetch(
+            "SELECT user_id, include_history FROM message_tracking WHERE enabled"
+        ):
+            self.message_tracking_users[row["user_id"]] = row["include_history"]
+
+    async def _load_guilds(self, pool: asyncpg.Pool) -> None:
+        guild_settings = await pool.fetch("SELECT * FROM guild_settings")
+        for row in guild_settings:
+            guild_id = row["guild_id"]
+            adl = row["auto_download"]
+            auto_upload = row.get("auto_upload")
+            auto_upload_types = {
+                key
+                for key, enabled in (
+                    ("images", row.get("auto_upload_images", True)),
+                    ("gifs", row.get("auto_upload_gifs", True)),
+                    ("videos", row.get("auto_upload_videos", True)),
+                )
+                if enabled
+            }
+            poketwo = row["poketwo"]
+            poketwo_channel = row.get("poketwo_channel")
+            auto_reactions = row["auto_reactions"]
+            auto_reactions_channel = row.get("auto_reactions_channel")
+            pinboard = row["pinboard"]
+            if not row["tracking_enabled"]:
+                self.guild_tracking_disabled.add(guild_id)
+            self.set_guild_history_public(guild_id, bool(row["history_public"]))
+
+            if adl:
+                self.add_adl(adl)
+
+            if auto_upload:
+                self.add_auto_upload(auto_upload, auto_upload_types)
+
+            if pinboard:
+                self.add_pinboard(guild_id, pinboard)
+
+            if poketwo:
+                self.add_poketwo(guild_id)
+                self.set_poketwo_channel(guild_id, poketwo_channel)
+
+            if auto_reactions:
+                self.add_reaction_guilds(guild_id)
+                # A missing target row means the rule applies server-wide.
+                # The legacy column is still loaded for databases that have
+                # not yet run the multi-channel migration.
+                self.set_auto_reaction_channel(guild_id, auto_reactions_channel)
+
+        # Multi-channel reaction targets are kept separately from the legacy
+        # guild_settings column.  Loading them after the legacy values lets
+        # the new table take precedence while preserving old installations.
+        try:
+            reaction_targets = await pool.fetch(
+                "SELECT guild_id, channel_id FROM guild_auto_reaction_channels"
+            )
+        except asyncpg.UndefinedTableError:
+            # Older databases may not have the optional table until the next
+            # migration.  Keep the legacy cache in that case.
+            reaction_targets = []
+        for target in reaction_targets:
+            self.add_auto_reaction_channel(target["guild_id"], target["channel_id"])
+
+    async def _load_hourly_posts(self, pool: asyncpg.Pool) -> None:
+        # Hourly-post settings live in their own table, so load them
+        # independently of ``guild_settings``.  A guild that only enables
+        # hourly posts must not need an unrelated server setting row to have
+        # its scheduler restored after a restart.
+        hourly_posts = await pool.fetch(
+            "SELECT guild_id, channel_id, images, gifs, videos, interval_minutes, "
+            "next_post_at FROM guild_hourly_posts"
+        )
+        for hourly in hourly_posts:
+            guild_id = hourly["guild_id"]
+            hourly_types = {
+                key
+                for key, enabled in (
+                    ("images", hourly["images"]),
+                    ("gifs", hourly["gifs"]),
+                    ("videos", hourly["videos"]),
+                )
+                if enabled
+            }
+            self.set_hourly_posts(
+                guild_id,
+                hourly["channel_id"],
+                hourly_types,
+                int(hourly.get("interval_minutes") or 60),
+                hourly.get("next_post_at"),
+            )
+
+        hourly_blocks = await pool.fetch(
+            "SELECT guild_id, user_id FROM guild_hourly_post_blocks"
+        )
+        for blocked in hourly_blocks:
+            self.add_hourly_post_block(blocked["guild_id"], blocked["user_id"])
+
+    async def _load_boards(self, pool: asyncpg.Pool) -> None:
+        board_rows = await pool.fetch(
+            "SELECT guild_id, board_type, channel_id, enabled, threshold, "
+            "allow_nsfw, emoji_name, emoji_id, emoji_animated, emoji_set_by "
+            "FROM guild_boards"
+        )
+        for board in board_rows:
+            self.set_board(
+                board["guild_id"],
+                board["board_type"],
+                board["channel_id"],
+                enabled=board["enabled"],
+                threshold=board["threshold"],
+                allow_nsfw=board["allow_nsfw"],
+                emoji_name=board["emoji_name"],
+                emoji_id=board["emoji_id"],
+                emoji_animated=board["emoji_animated"],
+                emoji_set_by=board["emoji_set_by"],
+            )
+
+        board_blocks = await pool.fetch(
+            "SELECT guild_id, board_type, target_type, target_id "
+            "FROM guild_board_blocks"
+        )
+        for blocked in board_blocks:
+            self.add_board_block(
+                blocked["guild_id"],
+                blocked["board_type"],
+                blocked["target_type"],
+                blocked["target_id"],
+            )
+
+    async def _load_accounts(self, pool: asyncpg.Pool, logger: Logger) -> None:
+        accounts = await pool.fetch("SELECT user_id, lastfm, anilist FROM accounts")
+        for row in accounts:
+            self.update_accounts(
+                row["user_id"], last_fm=row["lastfm"], anilist=row["anilist"]
+            )
+
+        user_badges = await pool.fetch("""
+            SELECT user_id, emoji_name, emoji_id, is_custom, animated,
+                   badge_key, text, created_at
+            FROM user_badges
+            WHERE active
+            ORDER BY id
+            """)
+        for row in user_badges:
+            user_id = int(row["user_id"])
+            self.user_badges.setdefault(user_id, []).append(
+                {
+                    "emoji_name": row["emoji_name"],
+                    "emoji_id": row["emoji_id"],
+                    "is_custom": bool(row["is_custom"]),
+                    "animated": bool(row["animated"]),
+                    "text": row["text"],
+                    "badge_key": row["badge_key"],
+                    "created_at": row["created_at"],
+                }
+            )
+
+        user_colors = await pool.fetch("""
+            SELECT user_id, color_key, hex_value
+            FROM user_colors
+            WHERE active AND equipped
+            """)
+        for row in user_colors:
+            try:
+                self.set_user_color(
+                    int(row["user_id"]),
+                    str(row["color_key"]),
+                    str(row["hex_value"]),
+                )
+            except (TypeError, ValueError):
+                logger.warning(
+                    "Ignoring invalid equipped user color for user %s",
+                    row.get("user_id") if hasattr(row, "get") else "unknown",
+                )
+
+
+async def populate_cache(bot: Fishie) -> None:
+    """Stage database-backed values without clearing live preferences mid-refresh."""
+    pool = bot.pool
+    cache = db_cache()
+    await cache._load_reputation(pool)
+    await cache._load_commands(pool)
+    await cache._load_privacy(pool)
+    await cache._load_opt_ins(pool)
+    await cache._load_guilds(pool)
+    await cache._load_hourly_posts(pool)
+    await cache._load_boards(pool)
+    await cache._load_accounts(pool, bot.logger)
+
+    cached_roblox_templates = {}
+    cached_honeypots: dict[int, set[int]] = {}
+    roblox_templates = await pool.fetch(
+        "SELECT asset_id, image_url, extra FROM roblox_templates"
+    )
+    for row in roblox_templates:
+        extra = (
+            json.loads(row["extra"])
+            if isinstance(row["extra"], str)
+            else (row["extra"] or {})
+        )
+        cached_roblox_templates[row["asset_id"]] = (
+            row["image_url"],
+            extra,
+            datetime.now(timezone.utc),
+        )
+
+    consent_rows = await pool.fetch(
+        "SELECT user_id FROM mudae_dm_consent WHERE consented = TRUE"
+    )
+    cached_mudae_consent = {row["user_id"] for row in consent_rows}
+
+    honeypot_rows = await pool.fetch(
+        "SELECT guild_id, channel_id FROM honeypot_channels"
+    )
+    for row in honeypot_rows:
+        cached_honeypots.setdefault(row["guild_id"], set()).add(row["channel_id"])
+
+    banned_rows = await pool.fetch("SELECT ip FROM banned_ips")
+    cached_banned_ips = {row["ip"] for row in banned_rows}
+
+    # Keep the cache object's identity. Publish only after every read succeeds.
+    vars(bot.db_cache).update(vars(cache))
+    bot.cached_roblox_templates = cached_roblox_templates
+    bot.cached_mudae_consent = cached_mudae_consent
+    bot.cached_honeypots = cached_honeypots
+    bot.cached_banned_ips = cached_banned_ips
+    bot.logger.info(
+        "Cache loaded: %d guild prefixes, %d disabled commands, %d boards, "
+        "%d Last.fm accounts, %d AniList accounts, %d honeypots",
+        sum(map(len, cache.prefixes.values())),
+        len(cache.disabled_commands),
+        len(cache.boards),
+        len(cache.lastfm),
+        len(cache.anilist),
+        len(honeypot_rows),
+    )

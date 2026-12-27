@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 import re
+from dataclasses import dataclass, field
 from textwrap import dedent
 from typing import (
     TYPE_CHECKING,
@@ -22,6 +23,7 @@ from utils import (
     AuthorView,
     LayoutPageModal,
     build_layout_pagination_row,
+    delete_panel,
     human_join,
 )
 
@@ -31,45 +33,83 @@ if TYPE_CHECKING:
 
 CogMapping: TypeAlias = Mapping[Optional[Cog], List[commands.Command[Any, ..., Any]]]
 
+HELP_INTRO = (
+    "Start with `fish` or mention me.\n\n"
+    "Try `fish avatars @gup` or `fish help avatars`.\n"
+    "Browse commands in the menu below.\n\n"
+    "`<required>` and `[optional]` arguments go in without the brackets."
+)
 
-class _GamesHelpCategory:
-    """Virtual help category for the games owned by the Fun cog.
 
-    The game commands intentionally remain bound to ``Fun`` because they
-    share controllers and persistent state with the other fun features.  A
-    small virtual category lets the help UI group them under ``Games``
-    without duplicating command registrations or changing their ownership.
-    """
+def command_category(command: Any) -> str:
+    """Group whole command trees by their root, independent of their runtime cog."""
+    root = command.root_parent or command
+    cog = getattr(root, "cog", None) or getattr(command, "binding", None)
+    return (
+        root.extras.get("help_category")
+        or (
+            command.extras.get("help_category")
+            if isinstance(command, discord.app_commands.Command)
+            else None
+        )
+        or getattr(cog, "help_category", None)
+        or getattr(cog, "qualified_name", None)
+        or "Other"
+    )
 
-    qualified_name = "Games"
-    aliases: list[str] = []
-    description = "Play minigames against players or solo."
-    emoji = discord.PartialEmoji(name="🎮")
-    hidden = False
-    is_virtual = True
 
-    def __init__(self, bot: Any) -> None:
-        self.bot = bot
+@dataclass
+class _HelpCategory:
+    qualified_name: str
+    description: str
+    emoji: discord.PartialEmoji | discord.Emoji
+    aliases: tuple[str, ...] = ()
+    entries: list[commands.Command[Any, ..., Any]] = field(default_factory=list)
 
     def get_commands(self) -> list[commands.Command[Any, ..., Any]]:
-        unique: dict[str, commands.Command[Any, ..., Any]] = {}
-        # Most games live on Fun, while currency-backed games such as the
-        # hourly lottery live on Currency so they can share its wallet and
-        # purchase services.  Both still belong in the Games help category.
-        for cog_name in ("Fun", "Currency"):
-            cog = self.bot.get_cog(cog_name)
-            if cog is None:
-                continue
-            for command in cog.get_commands():
-                if (
-                    str(
-                        getattr(command, "extras", {}).get("help_category", "")
-                    ).casefold()
-                    != "games"
-                ):
-                    continue
-                unique.setdefault(command.qualified_name.casefold(), command)
-        return list(unique.values())
+        return self.entries
+
+
+def _categories(bot: Any) -> list[_HelpCategory]:
+    """Build a view of registered roots without moving commands between cogs."""
+    groups = {
+        "Games": _HelpCategory(
+            "Games",
+            "Play minigames against players or solo.",
+            discord.PartialEmoji(name="🎮"),
+        ),
+        "Music": _HelpCategory(
+            "Music",
+            "Find songs, play music and manage voice channels.",
+            discord.PartialEmoji(name="🔊"),
+            ("Voice Master",),
+        ),
+    }
+    for cog in bot.cogs.values():
+        if isinstance(cog, Cog) and not cog.hidden:
+            groups[cog.qualified_name] = _HelpCategory(
+                cog.qualified_name, _cog_description(cog), cog.emoji, tuple(cog.aliases)
+            )
+    for command in bot.commands:
+        if not command.hidden and (group := groups.get(command_category(command))):
+            group.entries.append(command)
+    return sorted(
+        (group for group in groups.values() if group.entries),
+        key=lambda group: group.qualified_name,
+    )
+
+
+def _find_category(categories: list[_HelpCategory], name: str) -> _HelpCategory | None:
+    key = name.casefold()
+    return next(
+        (
+            group
+            for group in categories
+            if group.qualified_name.casefold() == key
+            or any(a.casefold() == key for a in group.aliases)
+        ),
+        None,
+    )
 
 
 def command_usage(ctx: Context, command: commands.Command[Any, ..., Any]) -> str:
@@ -79,7 +119,32 @@ def command_usage(ctx: Context, command: commands.Command[Any, ..., Any]) -> str
     if isinstance(custom_usage, str):
         signature = _collapse_custom_usage_flags(command, custom_usage)
     suffix = f" {signature}" if signature else ""
-    return f"{ctx.get_prefix}{command.qualified_name}{suffix}"
+    return f"{ctx.get_prefix or 'fish '}{command.qualified_name}{suffix}"
+
+
+def command_example(
+    ctx: Context, command: commands.Command[Any, ..., Any]
+) -> str | None:
+    """Generate just this command's directory example, not the full catalog."""
+    from web_api.command_docs import enrich_command, text_parameters
+
+    if command.hidden or not command.clean_params:
+        return None
+    usage, params = text_parameters(command)
+    entry = {
+        "name": command.qualified_name,
+        "text_command": command.qualified_name,
+        "category": command_category(command),
+        "usage": command.extras.get("slash_usage") or usage,
+        "params": params,
+        "slash_params": [],
+    }
+    enrich_command(entry)
+    if example := entry.get("example"):
+        example = (ctx.get_prefix or "fish ") + example.removeprefix("fish ")
+        if example != command_usage(ctx, command):
+            return example
+    return None
 
 
 def chunk_usage_lines(lines: list[str], limit: int = 1016) -> list[str]:
@@ -249,9 +314,7 @@ def _collapse_custom_usage_flags(
         replaced = True
         return "[flags...]"
 
-    collapsed, replacements = bracket_pattern.subn(replace_bracket, usage)
-    if replacements:
-        usage = collapsed
+    usage = bracket_pattern.sub(replace_bracket, usage)
 
     # Required flags such as ``-text`` and ``-second`` are not wrapped in
     # brackets. Collapse those too, while preserving the positional arguments
@@ -263,21 +326,7 @@ def _collapse_custom_usage_flags(
             prefix = prefix[:-1].rstrip()
         return f"{prefix} [flags...]" if prefix else "[flags...]"
 
-    if replacements:
-        return re.sub(r"\s{2,}", " ", usage).strip()
-
-    # A few usages include a required flag outside brackets, such as
-    # ``<media> -audio <media>``. Keep the positional arguments and collapse
-    # the flag portion without touching another alternative separated by ``|``.
-    parts = re.split(r"(\s+\|\s+)", usage)
-    for index, part in enumerate(parts):
-        if re.fullmatch(r"\s+\|\s+", part or ""):
-            continue
-        match = re.search(flag_token, part)
-        if match:
-            prefix = part[: match.start()].rstrip()
-            parts[index] = f"{prefix} [flags...]" if prefix else "[flags...]"
-    return "".join(parts)
+    return re.sub(r"\s{2,}", " ", usage).strip()
 
 
 def _command_description(command: commands.Command[Any, ..., Any]) -> str:
@@ -353,6 +402,8 @@ def make_command_embed(
         title=command.name.capitalize(),
         description=_command_description(command),
     )
+    if example := command_example(ctx, command):
+        embed.add_field(name="Example", value=f"`{example}`", inline=False)
     embed.add_field(
         name="Usage",
         value=f"`{command_usage(ctx, command)}`",
@@ -389,27 +440,6 @@ class LegacyHelpCommand(commands.HelpCommand):
         bot = ctx.bot
         embed = discord.Embed(color=bot.embedcolor)
 
-        field_1 = """
-        My default prefix is `fish` however mentioning me also works.
-        
-        Commands help will be displayed as `fish avatars [user]`.
-        
-        You will see a few symbols around an argument while looking for help.
-
-        **[]** means that it is optional.
-        **<>** means that it is required.
-        
-        However, do not actually include those symbols in the command.
-
-        For reference this is how you would run the avatars command:
-        `fish avatars` or
-        `fish avatars @fishie#3245`."""
-
-        field_2 = """
-        To get help with a command or category you can run the command: `fish help <command/category>`.
-        
-        Or optionally you can use the select menu down below to browse through them all."""
-
         field_3 = """
         [Support Server](https://discord.com/invite/rM9u4MRFBE)
         [Terms of Service](https://github.com/fishie-bot/fishie-bot/blob/main/Terms%20of%20Service.md)
@@ -417,25 +447,25 @@ class LegacyHelpCommand(commands.HelpCommand):
         [Donate](https://ko-fi.com/crygup)
         """
 
-        embed.add_field(name="Command usage", value=dedent(field_1))
-        embed.add_field(name="Getting started", value=dedent(field_2))
+        embed.add_field(name="Getting started", value=HELP_INTRO, inline=False)
         embed.add_field(name="Links", value=dedent(field_3), inline=False)
         await ctx.send(
             embed=embed,
-            view=CogHelpView(self.context, [cog for cog, _ in mapping.items() if cog]),
+            view=CogHelpView(ctx, _categories(bot)),
         )
 
     # fish help <command>
     async def send_command_help(self, command: commands.Command[Cog, ..., Any]):
         ctx = self.context
         embed = make_command_embed(ctx, command)
-        if command.cog is None:
+        categories = _categories(ctx.bot)
+        category = _find_category(categories, command_category(command))
+        if category is None:
             await ctx.send(embed=embed)
             return
 
-        cmds = await self.filter_commands(command.cog.get_commands(), sort=True)
-        all_cogs = [c for _, c in ctx.bot.cogs.items() if c]
-        view = CogHelpView(ctx, all_cogs, selected_cog=command.cog)
+        cmds = await self.filter_commands(category.get_commands(), sort=True)
+        view = CogHelpView(ctx, categories, selected_cog=category)
         _add_command_help_dropdowns(view, ctx, cmds)
         await ctx.send(embed=embed, view=view)
 
@@ -444,28 +474,36 @@ class LegacyHelpCommand(commands.HelpCommand):
         embed = make_command_embed(ctx, group)
         cmds = await self.filter_commands(group.commands, sort=True)
         if group.cog:
-            all_cogs = [c for _, c in ctx.bot.cogs.items() if c]
-            view = CogHelpView(ctx, all_cogs, selected_cog=group.cog)
+            categories = _categories(ctx.bot)
+            view = CogHelpView(
+                ctx,
+                categories,
+                selected_cog=_find_category(categories, command_category(group)),
+            )
             _add_command_help_dropdowns(view, ctx, cmds)
         else:
             view = CommandHelpView(ctx, cmds)
         await ctx.send(embed=embed, view=view)
 
     # fish help <cog>
-    async def send_cog_help(self, cog: Cog):
+    async def send_cog_help(self, cog: Cog | _HelpCategory):
         ctx = self.context
         bot = ctx.bot
-        cmds = await self.filter_commands(cog.get_commands(), sort=True)
+        categories = _categories(bot)
+        category = _find_category(categories, cog.qualified_name)
+        if category is None:
+            raise commands.BadArgument("Choose a category from `fish help`.")
+        cmds = await self.filter_commands(category.get_commands(), sort=True)
 
         embed = discord.Embed(
-            title=f"{cog.emoji} {cog.qualified_name}",
+            title=f"{category.emoji} {category.qualified_name}",
             color=bot.embedcolor,
-            description=_cog_description(cog),
+            description=category.description,
         )
-        if cog.aliases:
+        if category.aliases:
             embed.add_field(
                 name="Aliases",
-                value=human_join([f"`{a}`" for a in cog.aliases], final="and"),
+                value=human_join([f"`{a}`" for a in category.aliases], final="and"),
                 inline=False,
             )
 
@@ -478,12 +516,9 @@ class LegacyHelpCommand(commands.HelpCommand):
             ),
         )
 
-        filtered = await self.filter_commands(
-            [c for c in cog.get_commands()], sort=True
-        )
-        view = CogHelpView(self.context, [c for _, c in bot.cogs.items()])
-        if filtered:
-            _add_command_help_dropdowns(view, ctx, filtered)
+        view = CogHelpView(ctx, categories, selected_cog=category)
+        if cmds:
+            _add_command_help_dropdowns(view, ctx, cmds)
         await ctx.send(embed=embed, view=view)
 
     async def send_error_message(self, error: commands.CommandError):
@@ -498,11 +533,9 @@ class LegacyHelpCommand(commands.HelpCommand):
 
         match = results.group("name").lower()
 
-        for _, cog in bot.cogs.items():
-            if match == cog.qualified_name.lower() or match in [
-                a.lower() for a in cog.aliases
-            ]:
-                return await self.send_cog_help(cog)
+        if category := _find_category(_categories(bot), match):
+            return await self.send_cog_help(category)
+        raise commands.BadArgument(str(error))
 
 
 HELP_PAGE_SIZE = 5
@@ -628,7 +661,7 @@ class HelpCategorySelect(discord.ui.Select):
                     value=_t(cog.qualified_name),
                     emoji=cog.emoji,
                     description=_t(
-                        _category_help_text(_cog_description(cog).splitlines()[0], 100)
+                        _category_help_text(cog.description.partition("\n")[0], 100)
                     ),
                     default=cog is view.selected_cog,
                 )
@@ -647,15 +680,11 @@ class HelpCategorySelect(discord.ui.Select):
 class HelpCommandSelect(discord.ui.Select):
     """Select one of the commands shown on the current category page."""
 
+    subcommand = False
+
     def __init__(self, view: "HelpLayoutView") -> None:
         self.help_view = view
-        # While a command is open, ``page`` belongs to that group's
-        # subcommands. Keep the category command selector on the page that
-        # opened the detail view instead of making it disappear or pointing
-        # at the wrong slice.
-        category_page = view._category_page if view.detail is not None else view.page
-        start = category_page * HELP_PAGE_SIZE
-        page_commands = view.commands_list[start : start + HELP_PAGE_SIZE]
+        page_commands = view._page_commands(subcommand=self.subcommand)
         options = [
             discord.SelectOption(
                 label=_t(discord.utils.escape_markdown(command.qualified_name)),
@@ -665,41 +694,24 @@ class HelpCommandSelect(discord.ui.Select):
             for index, command in enumerate(page_commands)
         ]
         super().__init__(
-            placeholder="Choose a command",
+            placeholder="Choose a subcommand"
+            if self.subcommand
+            else "Choose a command",
             min_values=1,
             max_values=1,
             options=options,
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        await self.help_view.select_command(interaction, int(self.values[0]))
+        await self.help_view.select_command(
+            interaction, int(self.values[0]), subcommand=self.subcommand
+        )
 
 
-class HelpSubcommandSelect(discord.ui.Select):
+class HelpSubcommandSelect(HelpCommandSelect):
     """Select one of the subcommands shown on the current group page."""
 
-    def __init__(self, view: "HelpLayoutView") -> None:
-        self.help_view = view
-        subcommands = view._detail_commands()
-        start = view.page * HELP_PAGE_SIZE
-        page_commands = subcommands[start : start + HELP_PAGE_SIZE]
-        options = [
-            discord.SelectOption(
-                label=_t(discord.utils.escape_markdown(command.qualified_name)),
-                value=str(index),
-                description=_t(_short_command_help(command)),
-            )
-            for index, command in enumerate(page_commands)
-        ]
-        super().__init__(
-            placeholder="Choose a subcommand",
-            min_values=1,
-            max_values=1,
-            options=options,
-        )
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        await self.help_view.select_subcommand(interaction, int(self.values[0]))
+    subcommand = True
 
 
 class HelpBackButton(discord.ui.Button):
@@ -722,9 +734,9 @@ class HelpLayoutView(discord.ui.LayoutView):
     def __init__(
         self,
         ctx: Context,
-        categories: list[Any],
+        categories: list[_HelpCategory],
         *,
-        selected_cog: Any | None = None,
+        selected_cog: _HelpCategory | None = None,
         commands_list: list[commands.Command[Any, ..., Any]] | None = None,
         detail: commands.Command[Any, ..., Any] | None = None,
         help_command: "ComponentsHelpCommand | None" = None,
@@ -741,45 +753,7 @@ class HelpLayoutView(discord.ui.LayoutView):
         # returns to the same list instead of resetting to page one.
         self._category_page = 0
         self.message: discord.Message | None = None
-        self._navigation_buttons: tuple[discord.ui.Button, ...] = ()
         self._render()
-
-    def _category_commands(
-        self, category: Any
-    ) -> list[commands.Command[Any, ..., Any]]:
-        """Return visible commands for a real or virtual help category."""
-
-        commands_list = [
-            command for command in category.get_commands() if not command.hidden
-        ]
-        # Commands remain attached to Fun at runtime, but the Games virtual
-        # category owns those tagged commands in the help navigation.
-        if not getattr(category, "is_virtual", False):
-            commands_list = [
-                command
-                for command in commands_list
-                if str(
-                    getattr(command, "extras", {}).get("help_category", "")
-                ).casefold()
-                != "games"
-            ]
-        unique: dict[str, commands.Command[Any, ..., Any]] = {}
-        for command in commands_list:
-            unique.setdefault(command.qualified_name.casefold(), command)
-        return list(unique.values())
-
-    def _find_category(self, value: str) -> Any | None:
-        normalized = value.casefold()
-        return next(
-            (
-                category
-                for category in self.categories
-                if category.qualified_name.casefold() == normalized
-                or normalized
-                in {alias.casefold() for alias in getattr(category, "aliases", ())}
-            ),
-            None,
-        )
 
     @property
     def page_count(self) -> int:
@@ -800,26 +774,19 @@ class HelpLayoutView(discord.ui.LayoutView):
             return []
         return [child for child in self.detail.commands if not child.hidden]
 
+    def _page_commands(
+        self, *, subcommand: bool = False
+    ) -> list[commands.Command[Any, ..., Any]]:
+        # Group pagination must not change the category page used by Back.
+        page = self.page if subcommand or self.detail is None else self._category_page
+        entries = self._detail_commands() if subcommand else self.commands_list
+        start = page * HELP_PAGE_SIZE
+        return entries[start : start + HELP_PAGE_SIZE]
+
     def _index_items(self) -> list[discord.ui.Item[Any]]:
-        command_usage_text = dedent("""
-            My default prefix is `fish` however mentioning me also works.
-
-            Commands help will be displayed as `fish avatars [user]`.
-
-            You will see a few symbols around an argument while looking for help.
-
-            **[]** means that it is optional.
-            **<>** means that it is required.
-
-            However, do not actually include those symbols in the command.
-
-            For reference this is how you would run the avatars command:
-            `fish avatars` or
-            `fish avatars @fishie#3245`.
-            """).strip()
         return [
             discord.ui.TextDisplay("## Fishie Help"),
-            discord.ui.TextDisplay(f"### Command usage\n{command_usage_text}"),
+            discord.ui.TextDisplay(HELP_INTRO),
             discord.ui.Separator(),
             discord.ui.TextDisplay(
                 "[Support Server](https://discord.com/invite/rM9u4MRFBE) · "
@@ -836,8 +803,7 @@ class HelpLayoutView(discord.ui.LayoutView):
             f"{discord.utils.escape_markdown(self.selected_cog.qualified_name)}"
         )
         description = _category_help_text(_cog_description(self.selected_cog), 600)
-        start = self.page * HELP_PAGE_SIZE
-        page_commands = self.commands_list[start : start + HELP_PAGE_SIZE]
+        page_commands = self._page_commands()
         items: list[discord.ui.Item[Any]] = [
             discord.ui.TextDisplay(title),
             discord.ui.TextDisplay(description),
@@ -874,8 +840,12 @@ class HelpLayoutView(discord.ui.LayoutView):
             discord.ui.TextDisplay(f"## {name}"),
             discord.ui.TextDisplay(_help_text(_command_description(command), 1_500)),
             discord.ui.Separator(),
-            discord.ui.TextDisplay(f"**Usage**\n`{command_usage(self.ctx, command)}`"),
         ]
+        if example := command_example(self.ctx, command):
+            items.append(discord.ui.TextDisplay(f"**Example**\n`{example}`"))
+        items.append(
+            discord.ui.TextDisplay(f"**Usage**\n`{command_usage(self.ctx, command)}`")
+        )
         if slash := command.extras.get("slash_usage"):
             items.append(discord.ui.TextDisplay(f"**Slash command**\n`{slash}`"))
         permissions = _required_permissions(command)
@@ -963,16 +933,13 @@ class HelpLayoutView(discord.ui.LayoutView):
                 self.add_item(discord.ui.ActionRow(HelpSubcommandSelect(self)))
             elif self.selected_cog is not None and self.commands_list:
                 self.add_item(discord.ui.ActionRow(HelpCommandSelect(self)))
-        elif self.selected_cog is not None:
-            start = self.page * HELP_PAGE_SIZE
-            page_commands = self.commands_list[start : start + HELP_PAGE_SIZE]
-            if page_commands:
-                self.add_item(discord.ui.ActionRow(HelpCommandSelect(self)))
+        elif self.selected_cog is not None and self._page_commands():
+            self.add_item(discord.ui.ActionRow(HelpCommandSelect(self)))
         should_paginate = self.page_count > 1 and (
             self.detail is not None or self.selected_cog is not None
         )
         if should_paginate:
-            row, buttons = build_layout_pagination_row(
+            row, _ = build_layout_pagination_row(
                 page=self.page,
                 page_count=self.page_count,
                 previous=self._previous_page,
@@ -981,10 +948,7 @@ class HelpLayoutView(discord.ui.LayoutView):
                 go_to_page=self._open_page_modal,
                 trash=self._delete,
             )
-            self._navigation_buttons = buttons
             self.add_item(row)
-        else:
-            self._navigation_buttons = ()
         if self.detail is not None:
             self.add_item(discord.ui.ActionRow(HelpBackButton(self)))
 
@@ -1016,17 +980,17 @@ class HelpLayoutView(discord.ui.LayoutView):
             self.commands_list = []
             self.detail = None
         else:
-            cog = self._find_category(value)
-            if cog is None or cog.hidden:
+            cog = _find_category(self.categories, value)
+            if cog is None:
                 raise commands.BadArgument("That help category is not available.")
             self.selected_cog = cog
             self.detail = None
             if self.help_command is not None:
                 self.commands_list = await self.help_command.filter_commands(
-                    self._category_commands(cog), sort=True
+                    cog.get_commands(), sort=True
                 )
             else:
-                self.commands_list = self._category_commands(cog)
+                self.commands_list = cog.get_commands()
         self.page = 0
         self._category_page = 0
         self._render()
@@ -1036,40 +1000,19 @@ class HelpLayoutView(discord.ui.LayoutView):
         )
 
     async def select_command(
-        self, interaction: discord.Interaction, index: int
+        self, interaction: discord.Interaction, index: int, *, subcommand: bool = False
     ) -> None:
-        category_page = self._category_page if self.detail is not None else self.page
-        start = category_page * HELP_PAGE_SIZE
-        page_commands = self.commands_list[start : start + HELP_PAGE_SIZE]
-        if index < 0 or index >= len(page_commands):
+        page_commands = self._page_commands(subcommand=subcommand)
+        if not 0 <= index < len(page_commands):
+            noun = "subcommand" if subcommand else "command"
             await interaction.response.send_message(
-                "That command is no longer available on this page.",
+                f"That {noun} is no longer available on this page.",
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        self._category_page = category_page
-        self.detail = page_commands[index]
-        self.page = 0
-        self._render()
-        await interaction.response.edit_message(
-            view=self,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
-    async def select_subcommand(
-        self, interaction: discord.Interaction, index: int
-    ) -> None:
-        subcommands = self._detail_commands()
-        start = self.page * HELP_PAGE_SIZE
-        page_commands = subcommands[start : start + HELP_PAGE_SIZE]
-        if index < 0 or index >= len(page_commands):
-            await interaction.response.send_message(
-                "That subcommand is no longer available on this page.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
+        if not subcommand and self.detail is None:
+            self._category_page = self.page
         self.detail = page_commands[index]
         self.page = 0
         self._render()
@@ -1130,12 +1073,7 @@ class HelpLayoutView(discord.ui.LayoutView):
         await interaction.response.send_modal(LayoutPageModal(self, self.page_count))
 
     async def _delete(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        if self.message:
-            await self.message.delete()
-        else:
-            await interaction.delete_original_response()
-        self.stop()
+        await delete_panel(self, interaction)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.ctx.author.id:
@@ -1200,64 +1138,27 @@ class HelpLayoutView(discord.ui.LayoutView):
 class ComponentsHelpCommand(commands.HelpCommand):
     """Components V2 help command used by ``fish help``."""
 
-    @staticmethod
-    def _categories(bot: Any) -> list[Any]:
-        categories: list[Any] = [
-            cog for cog in bot.cogs.values() if isinstance(cog, Cog) and not cog.hidden
-        ]
-        games = _GamesHelpCategory(bot)
-        if games.get_commands():
-            categories.append(games)
-        return categories
-
-    @staticmethod
-    def _category_commands(
-        category: Any,
-    ) -> list[commands.Command[Any, ..., Any]]:
-        commands_list = [
-            command for command in category.get_commands() if not command.hidden
-        ]
-        if not getattr(category, "is_virtual", False):
-            commands_list = [
-                command
-                for command in commands_list
-                if str(
-                    getattr(command, "extras", {}).get("help_category", "")
-                ).casefold()
-                != "games"
-            ]
-        unique: dict[str, commands.Command[Any, ..., Any]] = {}
-        for command in commands_list:
-            unique.setdefault(command.qualified_name.casefold(), command)
-        return list(unique.values())
-
-    @classmethod
-    def _category_for_command(cls, bot: Any, command: Any) -> Any | None:
-        if str(getattr(command, "extras", {}).get("help_category", "")) == "Games":
-            games = _GamesHelpCategory(bot)
-            if games.get_commands():
-                return games
-        return getattr(command, "cog", None)
-
     async def send_bot_help(self, mapping: CogMapping) -> None:
         del mapping
         ctx = cast(Context, self.context)
         view = HelpLayoutView(
             ctx,
-            self._categories(ctx.bot),
+            _categories(ctx.bot),
             help_command=self,
         )
         await view.start()
 
-    async def send_cog_help(self, cog: Cog) -> None:
+    async def send_cog_help(self, cog: Cog | _HelpCategory) -> None:
         ctx = cast(Context, self.context)
-        commands_list = await self.filter_commands(
-            self._category_commands(cog), sort=True
-        )
+        categories = _categories(ctx.bot)
+        category = _find_category(categories, cog.qualified_name)
+        if category is None:
+            raise commands.BadArgument("Choose a category from `fish help`.")
+        commands_list = await self.filter_commands(category.get_commands(), sort=True)
         view = HelpLayoutView(
             ctx,
-            self._categories(ctx.bot),
-            selected_cog=cog,
+            categories,
+            selected_cog=category,
             commands_list=commands_list,
             help_command=self,
         )
@@ -1265,15 +1166,16 @@ class ComponentsHelpCommand(commands.HelpCommand):
 
     async def send_command_help(self, command: commands.Command[Any, ..., Any]) -> None:
         ctx = cast(Context, self.context)
-        selected_cog = self._category_for_command(ctx.bot, command)
+        categories = _categories(ctx.bot)
+        selected_cog = _find_category(categories, command_category(command))
         commands_list: list[commands.Command[Any, ..., Any]] = []
-        if selected_cog is not None and hasattr(selected_cog, "get_commands"):
+        if selected_cog is not None:
             commands_list = await self.filter_commands(
-                self._category_commands(selected_cog), sort=True
+                selected_cog.get_commands(), sort=True
             )
         view = HelpLayoutView(
             ctx,
-            self._categories(ctx.bot),
+            categories,
             selected_cog=selected_cog,
             commands_list=commands_list,
             detail=command,
@@ -1281,7 +1183,7 @@ class ComponentsHelpCommand(commands.HelpCommand):
         )
         if selected_cog is not None:
             try:
-                command_index = commands_list.index(command)
+                command_index = commands_list.index(command.root_parent or command)
             except ValueError:
                 command_index = 0
             view._category_page = command_index // HELP_PAGE_SIZE
@@ -1289,6 +1191,13 @@ class ComponentsHelpCommand(commands.HelpCommand):
         await view.start()
 
     async def send_group_help(self, group: commands.Group[Any, ..., Any]) -> None:
+        # A category can share its name with a group (e.g. Music).
+        if (
+            group.parent is None
+            and group.name.casefold() == command_category(group).casefold()
+        ):
+            if category := _find_category(_categories(self.context.bot), group.name):
+                return await self.send_cog_help(category)
         await self.send_command_help(group)
 
     async def send_error_message(self, error: commands.CommandError) -> None:
@@ -1297,14 +1206,8 @@ class ComponentsHelpCommand(commands.HelpCommand):
         if name in {"help", "h"}:
             await self.send_bot_help({})
             return
-        if name:
-            for cog in self._categories(self.context.bot):
-                if name in {
-                    cog.qualified_name.casefold(),
-                    *(a.casefold() for a in cog.aliases),
-                }:
-                    await self.send_cog_help(cog)
-                    return
+        if name and (category := _find_category(_categories(self.context.bot), name)):
+            return await self.send_cog_help(category)
         raise commands.BadArgument(str(error))
 
 
@@ -1326,16 +1229,18 @@ def _add_command_help_dropdowns(
 class CogHelpDropdown(discord.ui.Select):
     view: CogHelpView
 
-    def __init__(self, ctx: Context, cogs: List[Cog], selected_cog: Cog | None = None):
+    def __init__(
+        self,
+        ctx: Context,
+        cogs: list[_HelpCategory],
+        selected_cog: _HelpCategory | None = None,
+    ):
         self.cogs = cogs
         self.ctx = ctx
 
         options = []
 
         for cog in cogs:
-            if cog is None or cog and cog.hidden:
-                continue
-
             options.append(
                 discord.SelectOption(
                     label=_t(cog.qualified_name),
@@ -1352,7 +1257,7 @@ class CogHelpDropdown(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         ctx = self.ctx
         bot = ctx.bot
-        cog = bot.get_cog(self.values[0])
+        cog = _find_category(_categories(bot), self.values[0])
 
         if cog is None:
             raise commands.BadArgument("Somehow I could not find that category.")
@@ -1385,7 +1290,12 @@ class CogHelpDropdown(discord.ui.Select):
 
 
 class CogHelpView(AuthorView):
-    def __init__(self, ctx: Context, cogs: List[Cog], selected_cog: Cog | None = None):
+    def __init__(
+        self,
+        ctx: Context,
+        cogs: list[_HelpCategory],
+        selected_cog: _HelpCategory | None = None,
+    ):
         super().__init__(ctx)
         self.add_item(CogHelpDropdown(ctx, cogs, selected_cog=selected_cog))
 
@@ -1457,8 +1367,7 @@ class CommandHelpDropdown(discord.ui.Select):
                 raw = []
             subcmds = [c for c in raw if not c.hidden]
             if subcmds and command.cog:
-                all_cogs = [c for _, c in ctx.bot.cogs.items() if c]
-                view_ref = CogHelpView(ctx, all_cogs)
+                view_ref = CogHelpView(ctx, _categories(ctx.bot))
                 _add_command_help_dropdowns(view_ref, ctx, subcmds)
         await interaction.message.edit(embed=embed, view=view_ref)
 
@@ -1478,8 +1387,9 @@ class Help(Cog):
     def __init__(self, bot: Fishie) -> None:
         super().__init__()
         self.bot = bot
-        self.old_help = LegacyHelpCommand()
-        self.help_command = ComponentsHelpCommand()
+        extras = {"disable_exempt": "server", "help_category": "Tools"}
+        self.old_help = LegacyHelpCommand(command_attrs={"extras": extras})
+        self.help_command = ComponentsHelpCommand(command_attrs={"extras": extras})
 
     @commands.command(name="oldhelp", hidden=True)
     async def oldhelp(self, ctx: Context, *, command: Optional[str] = None) -> None:

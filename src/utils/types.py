@@ -89,6 +89,7 @@ class Keys(TypedDict):
     twitch_secret: str
     twitch_eventsub_secret: str
     google: List[str]
+    brave_keys: NotRequired[List[str]]
     google_id: str
     spotify_id: str
     spotify_secret: str

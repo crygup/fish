@@ -13,20 +13,25 @@ def interaction_only():
         if ctx.interaction:
             return True
 
-        raise commands.BadArgument(
-            "Please use the slash command version of this command!"
-        )
+        raise commands.BadArgument("Use the slash command instead.")
 
     return commands.check(predicate)
 
 
+def require_lastfm(ctx: Context, user_id: int | None = None) -> str:
+    """Get a linked listener without prompting users to link someone else's account."""
+    target = user_id if user_id is not None else ctx.author.id
+    username = ctx.bot.db_cache.lastfm.get(target)
+    if username:
+        return username
+    if target != ctx.author.id:
+        raise commands.BadArgument("They haven't linked Last.fm.")
+    raise commands.BadArgument("Link Last.fm with `fish accounts`.")
+
+
 def lastfm_command():
     def predicate(ctx: Context):
-        if ctx.author.id in ctx.bot.db_cache.lastfm:
-            return True
-
-        raise commands.BadArgument(
-            "Please connect your Last.fm account before using this command. Use `fish accounts` to connect it."
-        )
+        require_lastfm(ctx)
+        return True
 
     return commands.check(predicate)

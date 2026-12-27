@@ -14,7 +14,6 @@ from typing import (
     List,
     Literal,
     Optional,
-    TypeAlias,
     Union,
     cast,
 )
@@ -26,7 +25,8 @@ from discord.ext import commands
 from discord.interactions import Interaction
 
 from core import Cog
-from core.privacy import can_view_statuses, last_seen_statuses, status_label
+from services.click_reef import profile as reef
+from services.privacy.privacy import can_view_statuses, last_seen_statuses, status_label
 from utils import (
     AllChannels,
     AuthorView,
@@ -36,6 +36,7 @@ from utils import (
     ReviewPageSource,
     ReviewSender,
     build_layout_pagination_row,
+    delete_panel,
     fish_go_back,
     get_user_badges,
     human_join,
@@ -43,13 +44,11 @@ from utils import (
     render_user_badge,
 )
 
+from .emojis import Emojis
+
 if TYPE_CHECKING:
     from extensions.context import Context, GuildContext
-
-statuses: TypeAlias = Union[
-    Literal["online"], Literal["offline"], Literal["dnd"], Literal["idle"]
-]
-
+    from extensions.logging import Logging
 
 AVATAR_GRID_RE = re.compile(
     r"^(?P<width>\d{1,2})\s*x\s*(?P<height>\d{1,2})$", re.IGNORECASE
@@ -166,6 +165,41 @@ _PERM_CATEGORIES = {
         "send_tts_messages",
     ),
 }
+
+
+def _history_options(
+    arguments: list[str], asset: Literal["avatar", "icon"]
+) -> tuple[Literal["grid", "list"] | None, tuple[int, int] | None, bool, list[str]]:
+    mode: Literal["grid", "list"] | None = None
+    size = None
+    edit = False
+    remaining: list[str] = []
+    for argument in arguments:
+        value = argument.strip() if asset == "avatar" else argument
+        option = value.casefold()
+        if asset == "avatar":
+            option = option.lstrip("-")
+        if option == "edit":
+            edit = True
+            continue
+        if match := AVATAR_GRID_RE.fullmatch(value):
+            if size is not None:
+                raise commands.BadArgument(f"Only one {asset} grid size is allowed.")
+            width, height = int(match["width"]), int(match["height"])
+            if not (1 <= width <= 10 and 1 <= height <= 10):
+                raise commands.BadArgument("Grid sizes must be between 1x1 and 10x10.")
+            size = (width, height)
+            option = "grid"
+        if option in {"grid", "history", "list"}:
+            selected: Literal["grid", "list"] = "list" if option == "list" else "grid"
+            if mode and mode != selected:
+                raise commands.BadArgument("Choose either history/grid or list, not both.")
+            mode = selected
+        elif asset == "avatar":
+            remaining.append(value)
+        else:
+            raise commands.BadArgument(f"Unknown icon option: {argument}")
+    return mode, size, edit, remaining
 
 
 class RoleDropdown(discord.ui.Select):
@@ -333,16 +367,8 @@ async def _fetch_review_entries(
     if not isinstance(reviews, list) or not reviews:
         return []
 
-    # ReviewDB normally prefixes the list with a summary record. Some users
-    # receive only review records, so only discard that prefix when it is not
-    # shaped like a review.
-    first = reviews[0]
-    rows = (
-        reviews[1:] if not isinstance(first, dict) or "sender" not in first else reviews
-    )
-
     entries: List[Review] = []
-    for row in rows:
+    for row in reviews:
         if not isinstance(row, dict):
             continue
         sender = row.get("sender")
@@ -437,25 +463,25 @@ class UserView(discord.ui.LayoutView):
         ctx: Context,
         user: Union[discord.User, discord.Member],
         fetched_user: discord.User,
-        index_body: str,
+        info: Info,
         footer_text: str,
         server_tag: str | None = None,
         avatar_media_url: str = "",
         accent_color: discord.Colour | None = None,
-        profile_title: str | None = None,
         relationship_line: str | None = None,
     ) -> None:
         super().__init__(timeout=120)
         self.ctx = ctx
         self.user = user
         self.fetched_user = fetched_user
-        self.index_body = index_body
+        self.info = info
+        self.index_body = ""
         self.footer_text = footer_text
         self.server_tag = server_tag
         self.avatar_media_url = avatar_media_url or user.display_avatar.url
         default_accent = getattr(ctx, "embedcolor", ctx.bot.embedcolor)
         self.accent_color = default_accent if accent_color is None else accent_color
-        self.profile_title = profile_title
+        self.profile_title: str | None = None
         self.relationship_line = relationship_line
         self._pet_line: str | None = None
         self._last_seen: str | None = None
@@ -463,9 +489,20 @@ class UserView(discord.ui.LayoutView):
         self._reviews: List[Review] = []
         self._review_index = 0
         self._review_source: ReviewPageSource | None = None
-        self._review_navigation_buttons: tuple[discord.ui.Button, ...] = ()
         self._bot_data: Dict[Any, Any] | None = None
         self.message: Optional[discord.Message] = None
+
+    async def load_profile(self) -> None:
+        # A player can hide or delete their game history while the menu is open.
+        rewards = await reef.read(self.ctx.bot, self.user.id)
+        entries = await self.info.get_badge_entries(
+            self.user, self.ctx, self.fetched_user, rewards=rewards
+        )
+        lines = [entry["_rendered"] for entry in reef.featured(entries)]
+        self.index_body = "**Badges:**\n" + "\n".join(lines) if lines else ""
+        titles = await self.info._active_profile_titles(self.user.id)
+        self.profile_title = " · ".join(titles) if titles else rewards.title
+        await self.load_pet_status()
 
     async def load_pet_status(self) -> None:
         # A public profile would reveal the other person even on a self-lookup.
@@ -589,9 +626,8 @@ class UserView(discord.ui.LayoutView):
         self.dropdown = UserDropdown(self)
         self.add_item(discord.ui.ActionRow(self.dropdown))
 
-        self._review_navigation_buttons = ()
         if self._page == "reviews" and self._reviews:
-            row, buttons = build_layout_pagination_row(
+            row, _ = build_layout_pagination_row(
                 page=self._review_index,
                 page_count=len(self._reviews),
                 previous=self._previous_review,
@@ -600,7 +636,6 @@ class UserView(discord.ui.LayoutView):
                 go_to_page=self._open_review_page_modal,
                 trash=self._delete_review_view,
             )
-            self._review_navigation_buttons = buttons
             self.add_item(row)
 
     def _review_children(self) -> list[discord.ui.Item[Any]]:
@@ -661,7 +696,7 @@ class UserView(discord.ui.LayoutView):
             elif value in {"statuses", "index"}:
                 await self.load_statuses()
                 if value == "index":
-                    await self.load_pet_status()
+                    await self.load_profile()
             elif value == "bot":
                 url = f"https://discord.com/api/v10/oauth2/applications/{self.user.id}/rpc"
                 async with self.ctx.session.get(url) as response:
@@ -710,12 +745,7 @@ class UserView(discord.ui.LayoutView):
         choices = [
             index for index in range(len(self._reviews)) if index != self._review_index
         ]
-        self._review_index = random.choice(choices)
-        self._render()
-        await interaction.response.edit_message(
-            view=self,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._set_layout_page(interaction, random.choice(choices))
 
     async def _open_review_page_modal(self, interaction: Interaction) -> None:
         if not self._reviews:
@@ -755,12 +785,7 @@ class UserView(discord.ui.LayoutView):
             )
 
     async def _delete_review_view(self, interaction: Interaction) -> None:
-        await interaction.response.defer()
-        if self.message:
-            await self.message.delete()
-        else:
-            await interaction.delete_original_response()
-        self.stop()
+        await delete_panel(self, interaction)
 
     async def interaction_check(self, interaction: Interaction) -> bool:
         if interaction.user.id == self.ctx.author.id:
@@ -848,8 +873,7 @@ class BadgeView(discord.ui.LayoutView):
         lines = [str(entry.get("_rendered") or "") for entry in self.entries]
         lines = [line for line in lines if line]
         body = "\n".join(lines) if lines else "No badges."
-        # A user can own many custom badges. Keep each TextDisplay under
-        # Discord's 4,000-character limit while still showing every badge.
+        # Leave room for the notice within Discord's 4,000-character limit.
         if len(body) > 3_900:
             body = body[:3_850].rsplit("\n", 1)[0]
             body += "\n…"
@@ -863,16 +887,6 @@ class BadgeView(discord.ui.LayoutView):
         self.add_item(
             discord.ui.Container(section, accent_color=self.ctx.bot.embedcolor)
         )
-
-    async def interaction_check(self, interaction: Interaction) -> bool:
-        if interaction.user.id == self.ctx.author.id:
-            return True
-        await interaction.response.send_message(
-            "Only the person who ran this command can use these controls.",
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        return False
 
 
 def _badge_order_selectors(value: str) -> list[str]:
@@ -1070,7 +1084,7 @@ class AvatarView(AuthorView):
     @discord.ui.button(label="Edit", row=0, style=BURPLE)
     async def edit(self, interaction: discord.Interaction, _):
         if interaction.message is None:
-            raise commands.BadArgument("Somehow message was none, try again.")
+            raise commands.BadArgument("I couldn't find that message.")
 
         view = EditView(self.ctx, self.user, self.embed, self.asset)
 
@@ -1084,17 +1098,13 @@ class AvatarView(AuthorView):
     )
     async def save(self, interaction: discord.Interaction, _):
         if interaction.message is None:
-            raise commands.BadArgument("Somehow message was none, try again.")
+            raise commands.BadArgument("I couldn't find that message.")
 
         file = await self.asset.to_file()
         self.embed.set_image(url=f"attachment://{file.filename}")
         await interaction.message.edit(embed=self.embed, attachments=[file], view=None)
         await interaction.response.send_message(
-            "Avatar saved! Here's how saving avatars works: the avatar is saved as a "
-            "file in this message instead of using the avatar URL. This means that "
-            "unless the message with the file gets deleted, the url to the file "
-            "will remain forever, unlike avatars URLs, which will be deleted if "
-            "the user decides to change their avatar later on.",
+            "Avatar saved.",
             ephemeral=True,
         )
 
@@ -1282,23 +1292,27 @@ class Info(Cog):
         return [str(value) for value in values if str(value).strip()]
 
     async def _save_badge_order(self, user_id: int, keys: list[str]) -> None:
-        await self.bot.pool.execute(
-            """
-            INSERT INTO user_badge_orders (user_id, badge_keys, updated_at)
-            VALUES ($1, $2::text[], now())
-            ON CONFLICT (user_id) DO UPDATE
-            SET badge_keys = EXCLUDED.badge_keys,
-                updated_at = now()
-            """,
-            int(user_id),
-            keys,
-        )
+        async with self.bot.pool.acquire() as conn, conn.transaction():
+            other_keys = await reef.save_positions(conn, user_id, keys)
+            await conn.execute(
+                """
+                INSERT INTO user_badge_orders (user_id, badge_keys, updated_at)
+                VALUES ($1, $2::text[], now())
+                ON CONFLICT (user_id) DO UPDATE
+                SET badge_keys = EXCLUDED.badge_keys,
+                    updated_at = now()
+                """,
+                int(user_id),
+                other_keys,
+            )
 
     async def get_badge_entries(
         self,
         member: Union[discord.Member, discord.User],
         ctx: Context,
         fetched_user: Optional[discord.User] = None,
+        *,
+        rewards: reef.Rewards | None = None,
     ) -> list[dict[str, Any]]:
         """Collect active badges and apply the user's saved display order."""
 
@@ -1409,7 +1423,10 @@ class Info(Cog):
                 self._badge_entry_key(badge, f"db:{member.id}:{badge_id}"),
             )
 
-        saved_order = await self._badge_order(member.id)
+        rewards = rewards or await reef.read(self.bot, member.id)
+        for badge in rewards.badges:
+            add_entry(badge, badge["badge_key"])
+        saved_order = rewards.badge_order(await self._badge_order(member.id))
         if saved_order:
             by_key = {str(entry["_badge_key"]): entry for entry in entries}
             ordered: list[dict[str, Any]] = []
@@ -1445,14 +1462,6 @@ class Info(Cog):
 
     async def user_info(self, ctx: Context, user: Union[discord.Member, discord.User]):
         fuser = await self.bot.fetch_user(user.id)
-
-        badge_entries = await self.get_badge_entries(user, ctx, fuser)
-        badge_lines = [
-            str(entry["_rendered"]) for entry in badge_entries if entry.get("_rendered")
-        ]
-        index_body = "**Badges:**\n" + "\n".join(badge_lines) if badge_lines else ""
-        profile_titles = await self._active_profile_titles(user.id)
-        profile_title = " · ".join(profile_titles) if profile_titles else None
 
         primary_guild = getattr(fuser, "primary_guild", None)
         server_tag = getattr(primary_guild, "tag", None)
@@ -1493,18 +1502,17 @@ class Info(Cog):
             ctx,
             user,
             fuser,
-            index_body,
+            self,
             "\n".join(footer_lines),
             server_tag,
             f"attachment://{avatar_file.filename}",
             # The command author's equipped colour takes precedence over the
             # profile accent colour of the user being inspected.
             ctx.embed_color,
-            profile_title,
             relationship_line=relationship_line,
         )
         await view.load_statuses()
-        await view.load_pet_status()
+        await view.load_profile()
         view._render()
         view.message = await ctx.send(
             view=view,
@@ -1587,8 +1595,7 @@ class Info(Cog):
                 )
                 return
 
-            selectors = _badge_order_selectors(badge_order)
-            if not selectors:
+            if not badge_order.strip():
                 await ctx.send(
                     view=BadgeView(ctx, user, entries),
                     allowed_mentions=discord.AllowedMentions.none(),
@@ -1610,6 +1617,12 @@ class Info(Cog):
                         exact.append(entry)
                 return exact
 
+            # A single multi-word badge name does not need quotes.
+            selectors = (
+                [badge_order]
+                if find_matches(badge_order)
+                else _badge_order_selectors(badge_order)
+            )
             selected: list[dict[str, Any]] = []
             selected_keys: set[str] = set()
             for selector in selectors:
@@ -1654,13 +1667,13 @@ class Info(Cog):
         embed.set_author(name=f"{user}'s avatar", icon_url=user.display_avatar.url)
         embed.set_image(url=user.display_avatar.url)
 
-        sql = """SELECT created_at FROM avatars WHERE user_id = $1 ORDER BY created_at DESC"""
-        last_av: Optional[datetime.datetime] = await self.bot.pool.fetchval(
-            sql, user.id
-        )
-        if last_av:
-            embed.timestamp = last_av
-            embed.set_footer(text="Last avatar saved")
+        if self.bot.db_cache.history_visible_to(user.id, ctx.author.id, "avatar"):
+            last_av = await self.bot.pool.fetchval(
+                "SELECT max(created_at) FROM avatars WHERE user_id = $1", user.id
+            )
+            if last_av:
+                embed.timestamp = last_av
+                embed.set_footer(text="Last avatar saved")
 
         await ctx.send(embed=embed, view=AvatarView(ctx, user, embed, fuser))
 
@@ -1796,54 +1809,16 @@ class Info(Cog):
         if not logging:
             raise commands.BadArgument("Could not find logging cog.")
 
-        raw_arguments = supplied_arguments
-        selected_mode: Literal["grid", "list"] | None = None
+        selected_mode, selected_grid_size, edit_mode, remaining = _history_options(
+            supplied_arguments, "avatar"
+        )
         use_server = False
-        edit_mode = False
-        selected_grid_size: tuple[int, int] | None = None
         user_arguments: list[str] = []
-
-        for argument in raw_arguments:
-            value = argument.strip()
-            lowered = value.casefold()
-            if lowered.startswith("-"):
-                lowered = lowered.lstrip("-")
-
-            if lowered in {"history", "grid"}:
-                if selected_mode == "list":
-                    raise commands.BadArgument(
-                        "Choose either history/grid or list, not both."
-                    )
-                selected_mode = "grid"
-                continue
-            if lowered == "list":
-                if selected_mode == "grid":
-                    raise commands.BadArgument(
-                        "Choose either history/grid or list, not both."
-                    )
-                selected_mode = "list"
-                continue
-            if lowered in {"server", "guild"}:
+        for value in remaining:
+            if value.casefold().lstrip("-") in {"server", "guild"}:
                 use_server = True
-                continue
-            if lowered == "edit":
-                edit_mode = True
-                continue
-
-            match = AVATAR_GRID_RE.fullmatch(value)
-            if match:
-                if selected_grid_size is not None:
-                    raise commands.BadArgument("Only one avatar grid size is allowed.")
-                width = int(match.group("width"))
-                height = int(match.group("height"))
-                if not 1 <= width <= 10 or not 1 <= height <= 10:
-                    raise commands.BadArgument(
-                        "Avatar grid sizes must be between 1x1 and 10x10."
-                    )
-                selected_grid_size = (width, height)
-                continue
-
-            user_arguments.append(value)
+            else:
+                user_arguments.append(value)
 
         if (getattr(ctx, "invoked_with", "") or "").casefold() == "guilds":
             use_server = True
@@ -1859,11 +1834,6 @@ class Info(Cog):
         else:
             target_user = ctx.author
 
-        if selected_grid_size is not None and selected_mode == "list":
-            raise commands.BadArgument("Grid size can only be used with history/grid.")
-        if selected_grid_size is not None:
-            selected_mode = "grid"
-
         # ``server`` without another mode keeps the old server-avatar list
         # behavior. Supplying ``server history`` or ``server 6x7`` selects the
         # grid instead.
@@ -1877,9 +1847,6 @@ class Info(Cog):
 
         if selected_mode is None:
             await self._send_user_avatar(ctx, target_user)
-            return
-
-        if not await self._ensure_avatar_history_consent(ctx):
             return
 
         guild_id: int | None = None
@@ -1922,6 +1889,21 @@ class Info(Cog):
         """Show a user's avatar, history grid, or paginated avatar list."""
         await self._avatar_dispatch(ctx, arguments.split())
 
+    @staticmethod
+    async def _valid_history_options(
+        interaction: Interaction, item: str, history: bool, list_mode: bool, edit: bool
+    ) -> bool:
+        if history and list_mode:
+            error = "Choose either history or list, not both."
+        elif edit and not list_mode:
+            error = f"Edit mode can only be used with the {item} list."
+        else:
+            return True
+        await interaction.response.send_message(
+            error, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+        return False
+
     @app_commands.command(name="avatar")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -1954,19 +1936,9 @@ class Info(Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        if history and list_mode:
-            await interaction.response.send_message(
-                "Choose either history or list, not both.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        if edit and not list_mode:
-            await interaction.response.send_message(
-                "Edit mode can only be used with the avatar list.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+        if not await self._valid_history_options(
+            interaction, "avatar", history, list_mode, edit
+        ):
             return
         # ``get_context`` is parameterized with the concrete Fishie client,
         # while discord.py exposes an unparameterized client on interactions.
@@ -1987,29 +1959,6 @@ class Info(Cog):
             arguments.append("edit")
         await self._avatar_dispatch(ctx, arguments)
 
-    async def _ensure_avatar_history_consent(self, ctx: Context) -> bool:
-        """Ask for saved-avatar consent only when ``avatar`` opens history."""
-        if (
-            ctx.author.bot
-            or ctx.bot.db_cache.tracking_consent_given(ctx.author.id)
-            or ctx.author.id in ctx.bot.db_cache.tracking_disabled_users
-        ):
-            return True
-
-        # Import lazily to avoid making the info cog depend on the bot module
-        # while the core package is still initializing.
-        from core.bot import TrackingConsentView
-
-        view = TrackingConsentView(ctx)
-        send_kwargs: dict[str, Any] = {
-            "view": view,
-            "allowed_mentions": discord.AllowedMentions.none(),
-        }
-        if ctx.interaction is not None:
-            send_kwargs["ephemeral"] = True
-        view.message = await ctx.send(**send_kwargs)
-        return False
-
     @commands.command(name="banner")
     async def user_banner(
         self,
@@ -2017,7 +1966,7 @@ class Info(Cog):
         *,
         user: Union[discord.Member, discord.User] = commands.Author,
     ):
-        """Get or edit a user's banner"""
+        """Show a user's banner."""
         await self._send_user_banner(ctx, user)
 
     async def _send_user_banner(
@@ -2027,7 +1976,7 @@ class Info(Cog):
     ) -> None:
         user = await self.bot.fetch_user(user.id)
         if not user.banner:
-            raise commands.BadArgument("User has no banner.")
+            raise commands.BadArgument("This user doesn't have a banner.")
 
         embed = discord.Embed(color=ctx.embed_color)
         embed.set_author(name=f"{user}'s banner", icon_url=user.display_avatar.url)
@@ -2051,6 +2000,12 @@ class Info(Cog):
         """Get a user's current avatar."""
         await self._send_user_avatar(ctx, user)
 
+    def _require_logging(self) -> Logging:
+        logging = self.bot.logging
+        if logging is None:
+            raise commands.BadArgument("Could not find logging cog.")
+        return logging
+
     @user_avatar_group.command(
         name="history", with_app_command=HISTORY_APP_COMMANDS_ENABLED
     )
@@ -2061,10 +2016,7 @@ class Info(Cog):
         self, ctx: Context, *, user: discord.User = commands.Author
     ) -> None:
         """Show a user's saved avatar history in a grid."""
-        logging = self.bot.logging
-        if logging is None:
-            raise commands.BadArgument("Could not find logging cog.")
-        await logging.avatars_grid(ctx, user)
+        await self._require_logging().avatars_grid(ctx, user)
 
     @user_avatar_group.command(
         name="list", with_app_command=HISTORY_APP_COMMANDS_ENABLED
@@ -2082,10 +2034,7 @@ class Info(Cog):
         edit: bool = False,
     ) -> None:
         """List a user's saved avatars."""
-        logging = self.bot.logging
-        if logging is None:
-            raise commands.BadArgument("Could not find logging cog.")
-        await logging.avatars_func(ctx, user, edit=edit)
+        await self._require_logging().avatars_func(ctx, user, edit=edit)
 
     @userinfo.command(name="banner")
     @app_commands.describe(user="User whose banner should be shown.")
@@ -2135,10 +2084,7 @@ class Info(Cog):
         self, ctx: GuildContext, *, member: discord.Member = commands.Author
     ) -> None:
         """Show a member's nickname history in this server."""
-        logging = self.bot.logging
-        if logging is None:
-            raise commands.BadArgument("Could not find logging cog.")
-        await logging._nicknames(ctx, member)
+        await self._require_logging()._nicknames(ctx, member)
 
     @userinfo.command(name="usernames", with_app_command=HISTORY_APP_COMMANDS_ENABLED)
     @app_commands.describe(user="User whose username history should be shown.")
@@ -2148,10 +2094,7 @@ class Info(Cog):
         self, ctx: Context, *, user: discord.User = commands.Author
     ) -> None:
         """Show a user's previous usernames."""
-        logging = self.bot.logging
-        if logging is None:
-            raise commands.BadArgument("Could not find logging cog.")
-        await logging._usernames(ctx, user)
+        await self._require_logging()._usernames(ctx, user)
 
     @userinfo.command(
         name="names",
@@ -2165,10 +2108,7 @@ class Info(Cog):
         self, ctx: Context, *, user: discord.User = commands.Author
     ) -> None:
         """Show a user's previous display names."""
-        logging = self.bot.logging
-        if logging is None:
-            raise commands.BadArgument("Could not find logging cog.")
-        await logging._display_names(ctx, user)
+        await self._require_logging()._display_names(ctx, user)
 
     @userinfo.command(name="discrims", aliases=("discriminators",))
     @app_commands.describe(user="User whose discriminator history should be shown.")
@@ -2178,10 +2118,7 @@ class Info(Cog):
         self, ctx: Context, *, user: discord.User = commands.Author
     ) -> None:
         """Show a user's previous discriminators."""
-        logging = self.bot.logging
-        if logging is None:
-            raise commands.BadArgument("Could not find logging cog.")
-        await logging._discrims(ctx, user)
+        await self._require_logging()._discrims(ctx, user)
 
     @userinfo.command(name="servertags", aliases=("stags", "servertag"))
     @app_commands.describe(user="User whose server tag history should be shown.")
@@ -2191,10 +2128,7 @@ class Info(Cog):
         self, ctx: Context, *, user: discord.User = commands.Author
     ) -> None:
         """Show a user's previous primary server tags."""
-        logging = self.bot.logging
-        if logging is None:
-            raise commands.BadArgument("Could not find logging cog.")
-        await logging._server_tags(ctx, user)
+        await self._require_logging()._server_tags(ctx, user)
 
     @userinfo.command(name="joins")
     @app_commands.describe(user="User whose server join history should be shown.")
@@ -2204,10 +2138,7 @@ class Info(Cog):
         self, ctx: Context, *, user: discord.User = commands.Author
     ) -> None:
         """Show a user's server join statistics."""
-        logging = self.bot.logging
-        if logging is None:
-            raise commands.BadArgument("Could not find logging cog.")
-        await logging._joins_user_stats(ctx, user)
+        await self._require_logging()._joins_user_stats(ctx, user)
 
     @userinfo.command(name="stats")
     @app_commands.describe(user="User whose command statistics should be shown.")
@@ -2231,9 +2162,7 @@ class Info(Cog):
         self, ctx: GuildContext, *, query: str | None = None
     ) -> None:
         """Show activity details and members sharing that activity."""
-        logging = self.bot.logging
-        if logging is None:
-            raise commands.BadArgument("Could not find logging cog.")
+        logging = self._require_logging()
         activity_command = getattr(logging, "activity", None)
         callback = getattr(activity_command, "callback", None)
         if callback is None:
@@ -2254,9 +2183,7 @@ class Info(Cog):
         self, ctx: GuildContext, *, member: discord.Member = commands.Author
     ) -> None:
         """Show a member's daily status activity over the last 31 days."""
-        logging = self.bot.logging
-        if logging is None:
-            raise commands.BadArgument("Could not find logging cog.")
+        logging = self._require_logging()
         async with ctx.typing():
             await logging._status_calendar(ctx, member)
 
@@ -2406,61 +2333,51 @@ class Info(Cog):
         """Set, move, or disable the automatic reaction channel."""
         await self._server_edit_destination(ctx, "auto_reactions")
 
-    async def server_icon(self, ctx: Context, guild: discord.Guild):
-        if guild.icon is None:
-            raise commands.BadArgument(f"{guild} has no icon.")
+    async def _send_server_asset(
+        self, ctx: Context, guild: discord.Guild, asset: discord.Asset | None, label: str
+    ) -> None:
+        if asset is None:
+            raise commands.BadArgument(f"{guild} has no {label}.")
 
-        embed = discord.Embed(color=self.bot.embedcolor, title=f"{guild}'s icon")
-        file = await guild.icon.to_file()
-
+        embed = discord.Embed(color=self.bot.embedcolor, title=f"{guild}'s {label}")
+        file = await asset.to_file()
         embed.set_image(url=f"attachment://{file.filename}")
-
         await ctx.send(embed=embed, file=file)
 
-    async def server_banner(self, ctx: Context, guild: discord.Guild):
-        if guild.banner is None:
-            raise commands.BadArgument(f"{guild} has no banner.")
-
-        embed = discord.Embed(color=self.bot.embedcolor, title=f"{guild}'s banner")
-
-        file = await guild.banner.to_file()
-
-        embed.set_image(url=f"attachment://{file.filename}")
-
-        await ctx.send(embed=embed, file=file)
-
-    async def server_splash(self, ctx: Context, guild: discord.Guild):
-        if guild.splash is None:
-            raise commands.BadArgument(f"{guild} has no splash.")
-
-        embed = discord.Embed(color=self.bot.embedcolor, title=f"{guild}'s splash")
-
-        file = await guild.splash.to_file()
-
-        embed.set_image(url=f"attachment://{file.filename}")
-
-        await ctx.send(embed=embed, file=file)
+    @serverinfo.command(name="names")
+    @commands.guild_only()
+    async def serverinfo_names(
+        self, ctx: GuildContext, *, guild: discord.Guild = commands.CurrentGuild
+    ) -> None:
+        """Show a server's previous names."""
+        command = self.bot.get_command("servernames")
+        if command is None:
+            raise commands.BadArgument("Server name history is unavailable right now.")
+        # Context.invoke skips checks; respect restrictions on the original command.
+        if not await command.can_run(ctx):
+            raise commands.CheckFailure()
+        await ctx.invoke(cast(Any, command), guild=guild)
 
     @serverinfo.command(name="icon")
     async def serverinfo_icon(
         self, ctx: Context, *, guild: discord.Guild = commands.CurrentGuild
     ):
         """Show a server's icon."""
-        await self.server_icon(ctx, guild)
+        await self._send_server_asset(ctx, guild, guild.icon, "icon")
 
     @serverinfo.command(name="banner")
     async def serverinfo_banner(
         self, ctx: Context, *, guild: discord.Guild = commands.CurrentGuild
     ):
         """Show a server's banner."""
-        await self.server_banner(ctx, guild)
+        await self._send_server_asset(ctx, guild, guild.banner, "banner")
 
     @serverinfo.command(name="splash", aliases=("invitebackground", "invitebg", "ibg"))
     async def serverinfo_splash(
         self, ctx: Context, *, guild: discord.Guild = commands.CurrentGuild
     ):
         """Show a server's invite background."""
-        await self.server_splash(ctx, guild)
+        await self._send_server_asset(ctx, guild, guild.splash, "splash")
 
     @serverinfo.group(name="emojis", fallback="get")
     @app_commands.describe(
@@ -2476,17 +2393,7 @@ class Info(Cog):
         ids: bool = False,
     ):
         """List the custom emojis in a server."""
-        # The emoji cog owns the implementation and this Discord cog exposes
-        # it under the ``server`` command group for a consistent UX.
-        # ``Emojis`` is mixed into the ``Discord`` cog, rather than loaded as
-        # its own cog. Reuse the existing callback directly so both commands
-        # share the same paginator and formatting.
-        emoji_command = getattr(self, "emojis", None)
-        if emoji_command is None:
-            raise commands.BadArgument("Emoji commands are unavailable right now.")
-        await cast(Any, emoji_command).callback(
-            self, ctx, guild=guild, name=name, ids=ids
-        )
+        await Emojis.send_server_emojis(ctx, guild, name, ids)
 
     @server_emojis.command(name="download")
     @app_commands.describe(disabled="Include emojis that are currently disabled.")
@@ -2500,47 +2407,11 @@ class Info(Cog):
         ),
     ):
         """Download a server's custom emojis as a zip file."""
-        emoji_download = getattr(self, "emoji_download", None)
-        if emoji_download is None:
-            raise commands.BadArgument("Emoji commands are unavailable right now.")
-        await cast(Any, emoji_download).callback(self, ctx, disabled=disabled)
+        await Emojis.download_server_emojis(ctx, disabled)
 
     async def _icon_dispatch(self, ctx: Context, arguments: list[str]) -> None:
         """Dispatch current-server icon and saved icon history views."""
-        selected_mode: Literal["grid", "list"] | None = None
-        edit_mode = False
-        grid_size: tuple[int, int] | None = None
-        for argument in arguments:
-            value = argument.casefold()
-            if value in {"history", "grid"}:
-                if selected_mode == "list":
-                    raise commands.BadArgument("Choose either history/grid or list.")
-                selected_mode = "grid"
-                continue
-            if value == "list":
-                if selected_mode == "grid":
-                    raise commands.BadArgument("Choose either history/grid or list.")
-                selected_mode = "list"
-                continue
-            if value == "edit":
-                edit_mode = True
-                continue
-            match = AVATAR_GRID_RE.fullmatch(argument)
-            if match:
-                if grid_size is not None:
-                    raise commands.BadArgument("Only one icon grid size is allowed.")
-                width = int(match.group("width"))
-                height = int(match.group("height"))
-                if not 1 <= width <= 10 or not 1 <= height <= 10:
-                    raise commands.BadArgument(
-                        "Icon grid sizes must be between 1x1 and 10x10."
-                    )
-                grid_size = (width, height)
-                continue
-            raise commands.BadArgument(f"Unknown icon option: {argument}")
-
-        if grid_size is not None:
-            selected_mode = "grid"
+        selected_mode, grid_size, edit_mode, _ = _history_options(arguments, "icon")
         if edit_mode and selected_mode != "list":
             raise commands.BadArgument(
                 "Edit mode can only be used with the server icon list."
@@ -2550,7 +2421,7 @@ class Info(Cog):
                 raise commands.NoPrivateMessage(
                     "This command can only be used in a server."
                 )
-            await self.server_icon(ctx, ctx.guild)
+            await self._send_server_asset(ctx, ctx.guild, ctx.guild.icon, "icon")
             return
 
         logging = self.bot.logging
@@ -2597,19 +2468,9 @@ class Info(Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        if history and list_mode:
-            await interaction.response.send_message(
-                "Choose either history or list, not both.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        if edit and not list_mode:
-            await interaction.response.send_message(
-                "Edit mode can only be used with the server icon list.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+        if not await self._valid_history_options(
+            interaction, "server icon", history, list_mode, edit
+        ):
             return
         ctx = cast("Context", await self.bot.get_context(cast(Any, interaction)))
         if ctx.guild is None:
@@ -2632,25 +2493,14 @@ class Info(Cog):
         self, ctx: Context, *, guild: discord.Guild = commands.CurrentGuild
     ):
         """Show a server's banner."""
-        await self.server_banner(ctx, guild)
+        await self._send_server_asset(ctx, guild, guild.banner, "banner")
 
     @commands.command(name="splash", aliases=("invitebackground", "invitebg", "ibg"))
     async def splash(
         self, ctx: Context, *, guild: discord.Guild = commands.CurrentGuild
     ):
         """Show a server's invite background."""
-        await self.server_splash(ctx, guild)
-
-    @commands.command(name="reviews")
-    async def reviews(
-        self, ctx: Context, user: discord.User = commands.Author, hidden: bool = False
-    ):
-        """Get reviews for a user.
-
-        These reviews are provided by ReviewDB ONLY. (for now)
-        """
-
-        await self.review_func(ctx, user, hidden)
+        await self._send_server_asset(ctx, guild, guild.splash, "splash")
 
     @commands.command(name="roleinfo")
     @commands.guild_only()

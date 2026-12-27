@@ -12,6 +12,7 @@ from typing import (
     Dict,
     Iterable,
     List,
+    NamedTuple,
     Optional,
     Protocol,
     Tuple,
@@ -24,9 +25,8 @@ from dateutil.parser import parse
 from discord.ext import commands, menus
 
 from .emojis import fish_check
-from .functions import human_join
 from .vars import Review
-from .views import notice_kwargs
+from .views import control_error, delete_panel, notice_kwargs
 
 if TYPE_CHECKING:
     from extensions.context import Context
@@ -37,6 +37,13 @@ class Disableable(Protocol):
     disabled: bool
 
 
+class HistoryImage(NamedTuple):
+    url: str
+    created_at: datetime.datetime
+    id: int
+    key: str
+
+
 class Pager(discord.ui.View):
     def __init__(
         self,
@@ -45,9 +52,10 @@ class Pager(discord.ui.View):
         ctx: Context,
         check_embeds: bool = True,
         compact: bool = False,
-        delete_page: Callable[[int], Awaitable[bool]] | None = None,
-        delete_prompt: Callable[[int], str] | None = None,
+        delete_page: Callable[[HistoryImage], Awaitable[bool]] | None = None,
+        delete_prompt: str = "Delete this saved entry?",
         privacy_subjects: tuple[tuple[str, int], ...] = (),
+        privacy_category: str | None = None,
     ):
         super().__init__()
         self.source: menus.PageSource = source
@@ -60,6 +68,11 @@ class Pager(discord.ui.View):
         self.delete_page = delete_page
         self.delete_prompt = delete_prompt
         self.privacy_subjects = privacy_subjects
+        self.privacy_category = privacy_category
+        self.check_discrim = privacy_category == "username" and any(
+            scope == "user" and ctx.bot.db_cache.history_visible_to(subject, ctx.author.id, "discrim")
+            for scope, subject in privacy_subjects
+        )
         if self.delete_page is not None:
             self.stop_pages.style = discord.ButtonStyle.danger
 
@@ -82,41 +95,28 @@ class Pager(discord.ui.View):
         max_pages = self.source.get_max_pages()
         if max_pages is not None and max_pages > 0:
             page_number %= max_pages
-        try:
-            if max_pages is None:
+        if max_pages is None or max_pages > 0:
+            try:
                 await self.show_page(interaction, page_number)
-            elif max_pages > 0:
-                await self.show_page(interaction, page_number)
-        except IndexError:
-            message = "That page does not exist."
-            if interaction.response.is_done():
-                await interaction.followup.send(
-                    message,
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            else:
-                await interaction.response.send_message(
-                    message,
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-        if max_pages is not None and max_pages <= 0:
-            message = "That page does not exist."
-            if interaction.response.is_done():
-                await interaction.followup.send(
-                    message,
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            else:
-                await interaction.response.send_message(
-                    message,
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+                return
+            except IndexError:
+                pass
+
+        send = (
+            interaction.followup.send
+            if interaction.response.is_done()
+            else interaction.response.send_message
+        )
+        await send(
+            "That page does not exist.",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     def _update_labels(self, page_number: int) -> None:
+        if self.delete_page is not None:
+            # A late click on the previous image must not select the new row.
+            self.stop_pages.custom_id = f"history-delete:{self.id}:{page_number}"
         self.go_to_next_page.disabled = False
         self.go_to_previous_page.disabled = False
         self.go_to_random_page.disabled = False
@@ -152,23 +152,41 @@ class Pager(discord.ui.View):
     async def show_page(
         self, interaction: discord.Interaction, page_number: int
     ) -> None:
-        page = await self.source.get_page(page_number)
-        self.current_page = page_number
-        kwargs = await self._get_kwargs_from_page(page)
-        self._update_labels(page_number)
-        if kwargs:
-            kwargs["allowed_mentions"] = discord.AllowedMentions.none()
-            if interaction.response.is_done():
-                if self.message:
-                    await self.message.edit(
-                        **kwargs,
-                        view=self,
-                    )
-            else:
-                await interaction.response.edit_message(**kwargs, view=self)
+        async with self.input_lock:
+            if self.is_finished():
+                if not interaction.response.is_done():
+                    await interaction.response.defer()
+                return
+            page = await self.source.get_page(page_number)
+            self.current_page = page_number
+            kwargs = await self._get_kwargs_from_page(page)
+            self._update_labels(page_number)
+            if kwargs:
+                kwargs["allowed_mentions"] = discord.AllowedMentions.none()
+                if interaction.response.is_done():
+                    if self.message:
+                        await self.message.edit(**kwargs, view=self)
+                else:
+                    await interaction.response.edit_message(**kwargs, view=self)
 
-    async def interaction_check(self, interaction: discord.Interaction):
-        if interaction.user and interaction.user == self.ctx.author:
+    async def _close_history(self) -> None:
+        self.stop()
+        if self.message is not None:
+            try:
+                await self.message.edit(
+                    content="Saved data has changed. Run the command again to view the current history.",
+                    embed=None,
+                    attachments=[],
+                    view=None,
+                )
+            except discord.NotFound:
+                pass
+
+    async def _unavailable(self, interaction: discord.Interaction) -> str | None:
+        expired = "These controls have expired. Run the command again."
+        if self.is_finished():
+            return expired
+        if interaction.user and interaction.user.id == self.ctx.author.id:
             # A history page source may hold rows fetched before a deletion.
             # Invalidate that snapshot instead of serving removed data again.
             if self.privacy_subjects:
@@ -181,26 +199,52 @@ class Pager(discord.ui.View):
                     [scope for scope, _ in self.privacy_subjects],
                     [subject for _, subject in self.privacy_subjects],
                 )
+                if self.is_finished():
+                    return expired
                 cache = self.ctx.bot.db_cache
                 for scope, subject in self.privacy_subjects:
-                    if scope == "user" and not cache.history_visible_to(subject, interaction.user.id):
+                    if scope == "user" and not cache.history_visible_to(
+                        subject, interaction.user.id, self.privacy_category
+                    ):
                         changed = True
-                    if scope == "guild" and ("user", interaction.user.id) not in self.privacy_subjects:
+                    if (
+                        scope == "user"
+                        and self.check_discrim
+                        and not cache.history_visible_to(
+                            subject, interaction.user.id, "discrim"
+                        )
+                    ):
+                        changed = True
+                    if (
+                        scope == "guild"
+                        and ("user", interaction.user.id) not in self.privacy_subjects
+                    ):
                         guild = self.ctx.bot.get_guild(subject)
-                        if guild is None or not cache.guild_history_visible_to(guild, interaction.user.id):
+                        if guild is None or not cache.guild_history_visible_to(
+                            guild, interaction.user.id
+                        ):
                             changed = True
                 if changed:
-                    self.stop()
-                    await interaction.response.edit_message(
-                        content="Saved data has changed. Run the command again to view the current history.",
-                        embed=None,
-                        attachments=[],
-                        view=None,
-                    )
-                    return False
+                    await self._close_history()
+                    return "Saved data has changed. Run the command again."
+            return None
+        return "Run the command yourself to use these controls."
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self.input_lock.locked():
+            error = "This page is changing. Try again in a moment."
+        else:
+            async with self.input_lock:
+                error = await self._unavailable(interaction)
+        if not error:
             return True
-        await interaction.response.send_message(
-            f"You can't use this, sorry. \nIf you'd like to use this then run the command `{self.ctx.command}{self.ctx.invoked_subcommand or ''}`",
+        send = (
+            interaction.followup.send
+            if interaction.response.is_done()
+            else interaction.response.send_message
+        )
+        await send(
+            error,
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -208,12 +252,10 @@ class Pager(discord.ui.View):
 
     @discord.ui.button(label="<", style=discord.ButtonStyle.secondary)
     async def go_to_previous_page(self, interaction: discord.Interaction, __):
-        """go to the previous page"""
         await self.show_checked_page(interaction, self.current_page - 1)
 
     @discord.ui.button(label=">", style=discord.ButtonStyle.secondary)
     async def go_to_next_page(self, interaction: discord.Interaction, __):
-        """go to the next page"""
         await self.show_checked_page(interaction, self.current_page + 1)
 
     @discord.ui.button(emoji="\U0001f500", style=discord.ButtonStyle.secondary)
@@ -239,12 +281,13 @@ class Pager(discord.ui.View):
             stuff = discord.ui.TextInput(
                 label=f"Enter a number (1/{max_pages})",
                 min_length=0,
+                max_length=8,
                 required=True,
                 style=discord.TextStyle.short,
             )
 
             async def on_submit(self, interaction: discord.Interaction) -> None:
-                if self.stuff.value and self.stuff.value.isdigit():
+                if self.stuff.value.isdecimal():
                     page = int(self.stuff.value)
                 else:
                     await interaction.response.send_message(
@@ -263,16 +306,22 @@ class Pager(discord.ui.View):
                     return
 
                 await interaction.response.defer()
-                await menu.show_page(interaction, page - 1)
+                if await menu.interaction_check(interaction):
+                    await menu.show_page(interaction, page - 1)
 
         await interaction.response.send_modal(GoPage())
 
     @discord.ui.button(emoji="\U0001f5d1\ufe0f", style=discord.ButtonStyle.secondary)
     async def stop_pages(self, interaction: discord.Interaction, __):
-        """stops the pagination session."""
         if self.delete_page is not None:
+            if (interaction.data or {}).get("custom_id") != self.stop_pages.custom_id:
+                await interaction.response.send_message(
+                    "This page has changed. Select the entry again.", ephemeral=True
+                )
+                return
             await self._confirm_page_delete(interaction)
             return
+        self.stop()
         await interaction.response.defer()
         if self.message:
             await self.message.delete()
@@ -283,17 +332,16 @@ class Pager(discord.ui.View):
                 await self.ctx.message.add_reaction(fish_check)
             except discord.HTTPException:
                 pass
-        self.stop()
 
     async def _confirm_page_delete(self, interaction: discord.Interaction) -> None:
         """Ask before deleting the database row represented by this page."""
+        delete_page = self.delete_page
+        if delete_page is None:
+            return
         pager = self
         page_number = self.current_page
-        prompt = (
-            self.delete_prompt(page_number)
-            if self.delete_prompt is not None
-            else "Delete this saved history entry from Fishie's database?"
-        )
+        entries = cast(AvatarsPageSource, self.source).entries
+        entry = entries[page_number]
 
         class DeletePageConfirmation(discord.ui.View):
             def __init__(self) -> None:
@@ -317,45 +365,34 @@ class Pager(discord.ui.View):
                 confirmation: discord.Interaction,
                 _button: discord.ui.Button,
             ) -> None:
-                await confirmation.response.defer()
-                delete_page = pager.delete_page
-                deleted = delete_page is not None and await delete_page(page_number)
-                if not deleted:
-                    await confirmation.edit_original_response(
-                        content="That history entry no longer exists.",
-                        view=None,
-                    )
-                    self.stop()
+                if self.is_finished():
+                    await confirmation.response.defer()
                     return
-
-                entries = getattr(pager.source, "entries", None)
-                if isinstance(entries, list) and 0 <= page_number < len(entries):
-                    entries.pop(page_number)
-
-                if entries:
-                    new_page = min(page_number, len(entries) - 1)
-                    page = await pager.source.get_page(new_page)
-                    pager.current_page = new_page
-                    kwargs = await pager._get_kwargs_from_page(page)
-                    pager._update_labels(new_page)
-                    kwargs["allowed_mentions"] = discord.AllowedMentions.none()
-                    if pager.message is not None:
-                        await pager.message.edit(**kwargs, view=pager)
-                else:
-                    pager.stop()
-                    if pager.message is not None:
-                        await pager.message.edit(
-                            content="No saved history entries remain.",
-                            embed=None,
-                            view=None,
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        )
-
-                await confirmation.edit_original_response(
-                    content="Deleted that saved history entry.",
-                    view=None,
-                )
                 self.stop()
+                await confirmation.response.defer()
+                async with pager.input_lock:
+                    error = await pager._unavailable(confirmation)
+                    if not error and (
+                        pager.current_page != page_number
+                        or page_number >= len(entries)
+                        or entries[page_number] is not entry
+                        or pager.delete_page is not delete_page
+                    ):
+                        error = "The selected history entry changed. Open a new confirmation."
+                    if not error:
+                        try:
+                            deleted = await delete_page(entry)
+                        except commands.MissingPermissions as exc:
+                            error = control_error(exc)
+                        else:
+                            if deleted:
+                                entries.remove(entry)
+                            else:
+                                error = "That history entry no longer exists."
+                            await pager._close_history()
+                await confirmation.edit_original_response(
+                    content=error or "Entry deleted.", view=None
+                )
 
             @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
             async def cancel_delete(
@@ -363,14 +400,17 @@ class Pager(discord.ui.View):
                 confirmation: discord.Interaction,
                 _button: discord.ui.Button,
             ) -> None:
+                if self.is_finished():
+                    await confirmation.response.defer()
+                    return
+                self.stop()
                 await confirmation.response.edit_message(
                     content="Deletion cancelled.",
                     view=None,
                 )
-                self.stop()
 
         await interaction.response.send_message(
-            prompt,
+            self.delete_prompt,
             view=DeletePageConfirmation(),
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -393,7 +433,7 @@ class LayoutPageModal(discord.ui.Modal, title="Go to page"):
         self.paginator = paginator
         self.page_count = page_count
         self.page = discord.ui.TextInput(
-            label=f"Enter a page number (1/{page_count})",
+            label=f"Page number (1 to {page_count})",
             min_length=1,
             max_length=8,
             required=True,
@@ -406,26 +446,20 @@ class LayoutPageModal(discord.ui.Modal, title="Go to page"):
             await interaction.response.send_message(
                 **notice_kwargs(
                     self.paginator.ctx,
-                    "Only the person who opened this paginator can change its page.",
+                    "Run the command yourself to use these controls.",
                 ),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         value = str(self.page.value).strip()
-        if not value.isdigit():
+        page = int(value) if value.isdecimal() else 0
+        if not 1 <= page <= self.page_count:
             await interaction.response.send_message(
                 **notice_kwargs(
-                    self.paginator.ctx, "Please enter a valid page number."
+                    self.paginator.ctx,
+                    f"Enter a page number from 1 to {self.page_count}.",
                 ),
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        page = int(value)
-        if page < 1 or page > self.page_count:
-            await interaction.response.send_message(
-                **notice_kwargs(self.paginator.ctx, f"Page **{page}** does not exist."),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -628,10 +662,7 @@ class LayoutPager(discord.ui.LayoutView):
             # If the requested page itself is unavailable, leave the current
             # page visible and report the failure instead of rendering stale
             # or empty content as though the navigation succeeded.
-            if page != requested_page and not await self._prepare_page(page):
-                await self._send_page_error(interaction)
-                return
-            if page == requested_page:
+            if page == requested_page or not await self._prepare_page(page):
                 await self._send_page_error(interaction)
                 return
         self.page = page
@@ -660,12 +691,7 @@ class LayoutPager(discord.ui.LayoutView):
         await interaction.response.send_modal(LayoutPageModal(self, self.page_count))
 
     async def _delete(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        if self.message:
-            await self.message.delete()
-        else:
-            await interaction.delete_original_response()
-        self.stop()
+        await delete_panel(self, interaction)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.ctx.author.id:
@@ -673,7 +699,7 @@ class LayoutPager(discord.ui.LayoutView):
         await interaction.response.send_message(
             **notice_kwargs(
                 self.ctx,
-                "Only the person who opened this paginator can use its controls.",
+                "Run the command yourself to use these controls.",
             ),
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -701,7 +727,7 @@ class LayoutPager(discord.ui.LayoutView):
         except Exception:
             self.ctx.bot.logger.exception("Could not send paginator error report")
 
-        message = str(error) or "That paginator could not be updated."
+        message = control_error(error)
         try:
             if interaction.response.is_done():
                 await interaction.followup.send(
@@ -732,7 +758,7 @@ class LayoutPager(discord.ui.LayoutView):
 
 
 class ReviewPageSource:
-    """Components V2 page source shared by ``userinfo`` and ``reviews``."""
+    """ReviewDB pages for ``userinfo`` and ``user reviews``."""
 
     def __init__(self, entries: List[Review], *, user_label: str):
         self.entries = entries
@@ -837,24 +863,18 @@ class UrbanPageSource(menus.ListPageSource):
 
 
 class AvatarsPageSource(menus.ListPageSource):
-    """A page source that requires (avatar, created_at) tuple items."""
-
-    def __init__(
-        self, entries: List[Tuple[str, datetime.datetime, int]], *, per_page=1
-    ):
+    def __init__(self, entries: List[HistoryImage], *, per_page=1):
         super().__init__(entries, per_page=per_page)
         self.embed = discord.Embed(colour=0x2F3136)
 
-    async def format_page(
-        self, menu: Pager, entries: Tuple[str, datetime.datetime, int]
-    ):
+    async def format_page(self, menu: Pager, entry: HistoryImage):
         maximum = self.get_max_pages()
 
         self.embed.set_footer(
-            text=f"Page {menu.current_page + 1}/{maximum} (ID: {entries[2]}) \nChanged"
+            text=f"Page {menu.current_page + 1}/{maximum} (ID: {entry.id}) \nChanged"
         )
-        self.embed.timestamp = entries[1]
-        self.embed.set_image(url=entries[0])
+        self.embed.timestamp = entry.created_at
+        self.embed.set_image(url=entry.url)
 
         return self.embed
 

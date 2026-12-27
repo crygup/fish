@@ -7,8 +7,7 @@ from typing import TYPE_CHECKING
 import discord
 from discord.ext import commands
 
-from core import SILENT_COMMAND_USERS, Cog, is_operational_guild
-from utils import ignored_errors
+from core import Cog, is_operational_guild
 from utils.views import notice_kwargs
 
 if TYPE_CHECKING:
@@ -16,8 +15,6 @@ if TYPE_CHECKING:
 
 
 class CommandErrors(Cog):
-    error_logs: discord.Webhook
-
     @staticmethod
     def _cooldown_message(retry_after: float) -> str:
         """Render cooldown expiry as Discord's relative timestamp."""
@@ -25,7 +22,7 @@ class CommandErrors(Cog):
         expires_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
             seconds=max(0.0, float(retry_after))
         )
-        return f"You are on cooldown. Try again {discord.utils.format_dt(expires_at, 'R')}."
+        return f"Try again {discord.utils.format_dt(expires_at, 'R')}."
 
     @commands.Cog.listener("on_command_error")
     async def on_command_error(self, ctx: Context, error: commands.CommandError):
@@ -35,9 +32,7 @@ class CommandErrors(Cog):
         if command is None:
             return
 
-        if ctx.author.id in SILENT_COMMAND_USERS.get(
-            command.qualified_name.casefold(), frozenset()
-        ):
+        if ctx.author.id in command.extras.get("silent_users", ()):
             return
 
         if hasattr(ctx.command, "on_error"):
@@ -46,26 +41,40 @@ class CommandErrors(Cog):
         if cog and cog._get_overridden_method(cog.cog_command_error) is not None:
             return
 
-        if isinstance(error, ignored_errors):
+        if isinstance(error, commands.NotOwner):
             return
 
-        error_id = secrets.token_hex(4)
-        ctx.bot.logger.error(
-            "Command %s failed (reference %s)",
-            command.qualified_name,
-            error_id,
-            exc_info=(type(error), error, error.__traceback__),
+        expected = isinstance(
+            error,
+            (
+                commands.UserInputError,
+                commands.CheckFailure,
+                commands.CommandOnCooldown,
+                commands.DisabledCommand,
+                commands.MaxConcurrencyReached,
+            ),
         )
+        if not expected:
+            error_id = secrets.token_hex(4)
+            ctx.bot.logger.error(
+                "Command %s failed (reference %s)",
+                command.qualified_name,
+                error_id,
+                exc_info=(type(error), error, error.__traceback__),
+            )
 
         try:
             if isinstance(error, commands.CommandOnCooldown):
                 error_str = self._cooldown_message(error.retry_after)
+            elif isinstance(error, commands.MissingRequiredArgument):
+                name = (error.param.displayed_name or error.param.name).replace("_", " ")
+                error_str = f"Missing {name}. Try `fish help {command.qualified_name}`."
+            elif isinstance(error, commands.DisabledCommand):
+                error_str = "This command is disabled."
             elif isinstance(
-                error, (commands.CommandInvokeError, commands.HybridCommandError)
+                error, (commands.CommandInvokeError, commands.HybridCommandError, commands.ConversionError)
             ):
-                error_str = (
-                    f"Something went wrong. Please try again. Reference: `{error_id}`."
-                )
+                error_str = f"Something went wrong. Try again. Reference: `{error_id}`."
             else:
                 error_str = self.bot.redact(str(error))
             await ctx.send(
@@ -88,7 +97,7 @@ class CommandErrors(Cog):
         # is excluded from external error telemetry just like the other event
         # streams.  Keep the user-facing error above so a failed command still
         # receives a useful response there.
-        if not is_operational_guild(ctx.guild):
+        if not expected and not is_operational_guild(ctx.guild):
             await self.bot.log_error(
                 error,
                 context=ctx,

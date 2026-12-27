@@ -84,7 +84,12 @@ def dependencies(name: str, source: Source, changed: set[str]) -> set[str]:
     return (paths & changed) - {name}
 
 
-def _bind(node: Import, package: str, staged: dict[str, ModuleType]) -> dict[str, Any]:
+def _bind(
+    node: Import,
+    package: str,
+    staged: dict[str, ModuleType],
+    exports: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Read already loaded exports; never call import hooks or lazy __getattr__."""
 
     def resolve(name: str) -> ModuleType:
@@ -108,7 +113,9 @@ def _bind(node: Import, package: str, staged: dict[str, ModuleType]) -> dict[str
                 result[key] = staged[f"{base}.{alias.name}"]
                 continue
             parent = resolve(base)
-            if alias.name in vars(parent):
+            if exports and alias.name in exports.get(base, {}):
+                result[key] = exports[base][alias.name]
+            elif alias.name in vars(parent):
                 result[key] = vars(parent)[alias.name]
             else:
                 result[key] = resolve(f"{base}.{alias.name}")
@@ -116,7 +123,11 @@ def _bind(node: Import, package: str, staged: dict[str, ModuleType]) -> dict[str
 
 
 def added_imports(
-    module: ModuleType, before: bytes, after: bytes, staged: dict[str, ModuleType]
+    module: ModuleType,
+    before: bytes,
+    after: bytes,
+    staged: dict[str, ModuleType],
+    exports: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Remove only additive imports from the structural comparison."""
     original = {
@@ -150,7 +161,9 @@ def added_imports(
                     and all(ast.dump(a) in aliases for a in prior.names)
                 ):
                     keep.append(prior)
-        for key, value in _bind(node, module.__package__ or "", staged).items():
+        for key, value in _bind(
+            node, module.__package__ or "", staged, exports
+        ).items():
             if key.startswith("__"):
                 raise UnsafeChange(f"reserved import name {key}")
             if key in vars(module) or key in additions:
@@ -165,7 +178,11 @@ def added_imports(
 
 
 def stage_module(
-    name: str, source: Source, staged: dict[str, ModuleType], new_package: bool = False
+    name: str,
+    source: Source,
+    staged: dict[str, ModuleType],
+    new_package: bool = False,
+    exports: dict[str, dict[str, Any]] | None = None,
 ) -> ModuleType:
     """Materialize helpers or a declarative extension in an isolated namespace."""
     check_scope(name)
@@ -199,7 +216,9 @@ def stage_module(
                 raise UnsafeChange("unsupported future import")
             continue
         if isinstance(node, (ast.Import, ast.ImportFrom)):
-            for key, value in _bind(node, module.__package__ or parent, staged).items():
+            for key, value in _bind(
+                node, module.__package__ or parent, staged, exports
+            ).items():
                 if key.startswith("__") or key in seen:
                     raise UnsafeChange(f"duplicate module binding {key}")
                 seen.add(key)
@@ -242,6 +261,15 @@ def stage_module(
         if key.startswith("__") or key in seen:
             raise UnsafeChange(f"reserved or duplicate name {key}")
         seen.add(key)
+        if (
+            isinstance(node, ast.Assign)
+            and key.isupper()
+            and isinstance(node.value, ast.Call)
+        ):
+            from .structural import constant
+
+            namespace[key] = constant(node.value, namespace)
+            continue
         for value in literals:
             if value is not None:
                 try:
@@ -255,7 +283,7 @@ def stage_module(
         definitions.append(node)
 
     if extension:
-        from .command_reload import validate_extension
+        from .commands import validate_extension
 
         if cog is None or setup is None:
             raise UnsafeChange("expected one command-only cog with setup")

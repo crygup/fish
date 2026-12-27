@@ -282,18 +282,9 @@ def extract_matches(
 
     top_score = matches[0][1]
     to_return = []
-    index = 0
-    while True:
-        try:
-            match = matches[index]
-        except IndexError:
-            break
-        else:
-            index += 1
-
+    for match in matches:
         if match[1] != top_score:
             break
-
         to_return.append(match)
     return to_return
 

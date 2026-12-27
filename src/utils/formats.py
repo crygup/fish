@@ -2,12 +2,32 @@ from __future__ import annotations
 
 from datetime import timedelta
 from typing import Optional, Sequence
+from urllib.parse import urlparse
+
+import discord
 
 VOICE_ACTIVITIES = (
     ("screen_share", "Screen sharing"),
     ("mute", "Muted"),
     ("deafen", "Deafened"),
 )
+
+
+def display_url(value: object) -> str | None:
+    """Format an external link for display, not for outbound requests."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    parsed = urlparse(value)
+    return value if parsed.scheme in {"http", "https"} and parsed.netloc else None
+
+
+def component_text(value: object, limit: int) -> str:
+    """Escape and clip external text before displaying it in a Discord component."""
+    text = discord.utils.escape_mentions(discord.utils.escape_markdown(str(value or ""))).strip()
+    if len(text) > limit:
+        text = text[: limit - 1].rsplit(" ", 1)[0].rstrip() + "…"
+    return text
 
 
 def voice_duration(value: timedelta) -> str:

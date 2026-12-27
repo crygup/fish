@@ -9,12 +9,11 @@ from typing import NamedTuple
 import asyncpg
 from asyncpg.pool import PoolConnectionProxy
 
+from services.economy.catalogs import sync_shop_catalog
 from utils.paths import REPOSITORY_ROOT
 
-from .catalogs import sync_shop_catalog
-
 DATABASE = REPOSITORY_ROOT / "database"
-SCHEMA_VERSION = 109
+SCHEMA_VERSION = 117
 BASELINE = 97
 LOCK_ID = 0x464953484945  # Same advisory lock as earlier Fishie releases.
 # Digest of the previous release's verified ledger (baseline 92 through 97).
@@ -35,6 +34,7 @@ FEATURES = (
     "moderation",
     "reference",
     "history",
+    "giveaways",
     "privacy",
 )
 

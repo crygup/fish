@@ -15,9 +15,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from .app_layout import build_layout
+from core.app_layout import build_layout
+
 from .live_code import InvalidChange, UnsafeChange, Update, _outline, _validate
-from .module_reload import MEDIA_MENU
+from .modules import MEDIA_MENU
 
 _ROOTS = {
     "commands.command",
@@ -300,7 +301,7 @@ def validate_extension(
     data: bytes,
 ) -> None:
     """Only allow registration equivalent to adding a plain command cog."""
-    from .cog import Cog
+    from core.cog import Cog
 
     bases = {
         "commands.Cog": namespace.get("commands") is commands,
@@ -537,8 +538,6 @@ def _keep_app_checks(previous: Any, replacement: Any) -> None:
             _keep_app_checks(child, replacement.get_command(child.name))
     else:
         replacement.checks = previous.checks.copy()
-        if getattr(previous, "_fishie_tracking_check", False):
-            replacement._fishie_tracking_check = True
 
 
 class Registry:
@@ -560,6 +559,26 @@ class Registry:
                 self._set(package, child, update.module)
             for key, value in (update.bindings or {}).items():
                 self._set(sys.modules[name], key, value)
+            for func, replacement in (update.signatures or {}).items():
+                # The dispatcher forwards the actual arguments, so each pinned
+                # implementation continues to use its own defaults.
+                self.edits[func, "__signature__"] = (
+                    inspect.signature(func),
+                    inspect.signature(replacement),
+                )
+                for field in ("__defaults__", "__kwdefaults__", "__annotations__"):
+                    self.edits[func, field] = (
+                        getattr(func, field),
+                        getattr(replacement, field),
+                    )
+            for (cls, key), value in (update.methods or {}).items():
+                if key in vars(cls) or any(
+                    isinstance(cog, cls)
+                    and inspect.getattr_static(cog, key, _MISSING) is not _MISSING
+                    for cog in bot.cogs.values()
+                ):
+                    raise UnsafeChange(f"{cls.__name__}.{key} already exists")
+                self._set(cls, key, value)
         self.bot = bot
         self.text: Any = commands.core.GroupMixin()
         self.text.case_insensitive = bot.case_insensitive
@@ -795,7 +814,7 @@ class Registry:
                 raise InvalidChange(f"{name}: import changed during registration")
         for (obj, key), pair in self.edits.items():
             if (
-                isinstance(obj, ModuleType)
+                isinstance(obj, (ModuleType, type))
                 and vars(obj).get(key, _MISSING) is not pair[int(reverse)]
             ):
                 raise InvalidChange(

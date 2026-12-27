@@ -24,16 +24,20 @@ fish_download = PartialEmoji(id=1132532062344204390, name="fish_download")
 fish_go_back = PartialEmoji(id=1132755899908358204, name="fish_go_back")
 replies = PartialEmoji(id=1095204164985958530, name="replies")
 reply = PartialEmoji(id=1095204167666106390, name="reply")
-user = PartialEmoji(id=1095204170748936212, name="user")
+user = PartialEmoji(id=971924020389892106, name="user")
 greenTick = PartialEmoji(id=949147449077944341, name="greenTick")
 greyTick = PartialEmoji(id=949147450386575400, name="greyTick")
 python = PartialEmoji(id=949147461849604176, name="python")
-user = PartialEmoji(id=971924020389892106, name="user")
 loading = PartialEmoji(id=974280851762327563, name="loading", animated=True)
 pokeball = PartialEmoji(id=1006847357381521428, name="pokeball")
 lfm_emoji = PartialEmoji(id=1006848047923351612, name="lastfm")
 steam = PartialEmoji(id=1095791386999132231, name="steam")
 roblox = PartialEmoji(id=1095791384893603840, name="roblox")
+anilist = PartialEmoji(id=1585692333553356821, name="anilist")
+letterboxd = PartialEmoji(id=1585422757599117483, name="letterboxd")
+imdb = PartialEmoji(id=1585422777815662644, name="imdb")
+rottentomatoes = PartialEmoji(id=1585422741748719716, name="rottentomatoes")
+metacritic = PartialEmoji(id=1585422749499785316, name="metacritic")
 mudae_circle = PartialEmoji(id=1522435062765715526, name="mudae_circle")
 drpepper = PartialEmoji(id=1526723524587421778, name="drpepper", animated=True)
 spotify = PartialEmoji(id=1526723506631479377, name="Spotify")
@@ -228,12 +232,16 @@ class Emojis:
     greenTick = greenTick
     greyTick = greyTick
     python = python
-    user = user
     loading = loading
     pokeball = pokeball
     lfm_emoji = lfm_emoji
     steam = steam
     roblox = roblox
+    anilist = anilist
+    letterboxd = letterboxd
+    imdb = imdb
+    rottentomatoes = rottentomatoes
+    metacritic = metacritic
     balance = balance
     booster = booster
     bot = bot
@@ -338,6 +346,11 @@ emoji_list = [
     lfm_emoji,
     steam,
     roblox,
+    anilist,
+    letterboxd,
+    imdb,
+    rottentomatoes,
+    metacritic,
     balance,
     booster,
     bot,

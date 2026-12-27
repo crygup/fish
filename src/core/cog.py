@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Union
+from collections.abc import Iterator
+from copy import copy
+from typing import TYPE_CHECKING
 
 import discord
 from discord.ext import commands
@@ -44,7 +46,34 @@ if TYPE_CHECKING:
 
 
 class Cog(commands.Cog):
-    emoji: Union[discord.Emoji, discord.PartialEmoji]
-    aliases: List[str] = []
+    emoji: discord.Emoji | discord.PartialEmoji
+    aliases: list[str] = []
     bot: Fishie
     hidden: bool = False
+
+
+def command_paths(command: object) -> Iterator[str]:
+    """Visit a command and each parent from most to least specific."""
+    # A shorter control must not bypass a restriction on its full command.
+    for path in (
+        getattr(command, "qualified_name", ""),
+        getattr(command, "extras", {}).get("control", ""),
+    ):
+        while path:
+            yield path.casefold()
+            path = path.rpartition(" ")[0]
+
+
+def invoked_command(ctx: commands.Context) -> commands.Command | None:
+    """Resolve nested text commands without consuming the real arguments."""
+    command = ctx.command
+    view = copy(ctx.view)
+    while isinstance(command, commands.Group):
+        if not command.invoke_without_command:
+            return None  # The parent parses its own arguments first.
+        view.skip_ws()
+        child = command.all_commands.get(view.get_word())
+        if child is None:
+            break
+        command = child
+    return command

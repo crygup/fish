@@ -8,9 +8,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
+from core.reload.live_code import InvalidChange
 from utils.vars import USER_BADGES_PATH
-
-from .live_code import InvalidChange
 
 if TYPE_CHECKING:
     from .bot import Fishie

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import gzip
 import hashlib
 import hmac
 import ipaddress
@@ -12,7 +13,8 @@ import os
 import re
 import secrets
 import time
-from typing import Any, cast
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -37,6 +39,9 @@ from utils.network import (
 from . import auth as api_auth
 from . import state as api_state
 
+if TYPE_CHECKING:
+    from core import Fishie
+
 router = APIRouter()
 
 
@@ -46,6 +51,7 @@ async def tracking_categories():
         SERVER_TRACKING_CATEGORY_LABELS,
         TRACKING_CATEGORY_LABELS,
     )
+    from services.privacy.visibility import HISTORY_CATEGORIES
 
     def entries(labels):
         return [
@@ -63,59 +69,69 @@ async def tracking_categories():
         ]
 
     return {
+        "history": [{"key": k, "label": v} for k, v in HISTORY_CATEGORIES.items()],
         "user": entries(TRACKING_CATEGORY_LABELS),
         "guild": entries(SERVER_TRACKING_CATEGORY_LABELS),
     }
 
 
-@router.get("/commands")
-async def list_commands():
-    if not api_state.bot_ref:
-        raise HTTPException(503, "Bot not ready")
-    from extensions.help import _permission_label, _required_permissions
+def _slash_params(app: app_commands.Command) -> list[dict[str, Any]]:
+    params = []
+    for p in app.parameters:
+        param: dict[str, Any] = {
+            "name": p.display_name,
+            "description": p.description,
+            "required": "required" if p.required else "optional",
+            "default": p.default if isinstance(p.default, (str, int, float, bool)) else None,
+        }
+        if p.choices:
+            param["choices"] = [choice.name for choice in p.choices]
+        if p.min_value is not None:
+            param["min_value"] = p.min_value
+        if p.max_value is not None:
+            param["max_value"] = p.max_value
+        params.append(param)
+    return params
+
+
+def _build_commands(bot: Fishie) -> list[dict[str, Any]]:
+    from core.command_limits import command_limits
+    from extensions.help import (
+        _permission_label,
+        _required_permissions,
+        command_category,
+    )
+
+    from .command_docs import enrich_command, text_parameters
 
     # Inspect the registered app tree, not aliases or merely the hybrid class.
     registered_apps = [
         app
-        for app in api_state.bot_ref.tree.walk_commands()
+        for app in bot.tree.walk_commands()
         if isinstance(app, app_commands.Command)
     ]
     by_path = {app.qualified_name: app for app in registered_apps}
+    wrapped_apps: dict[Any, list[app_commands.Command]] = {}
+    for app in registered_apps:
+        if (wrapped := getattr(app, "wrapped", None)) is not None:
+            wrapped_apps.setdefault(wrapped, []).append(app)
     cmds = []
-    for c in api_state.bot_ref.walk_commands():
+    shortcuts: dict[str, list[str]] = {}
+    for c in bot.walk_commands():
+        if target := c.extras.get("alias_for"):
+            shortcuts.setdefault(target, []).extend([c.name, *c.aliases])
+            continue
         if c.hidden or c.cog_name in ("Owner", "Jishaku"):
             continue
         if re.match(r"^effect(?:-\d+)?\s+", c.qualified_name.casefold()):
             continue
-        apps = [app for app in registered_apps if getattr(app, "wrapped", None) is c]
+        apps = wrapped_apps.get(c, [])
         route = c.extras.get("slash_path")
         slash_usage = None
         if route in by_path:
             apps = [by_path[route]]
-            slash_usage = c.extras["slash_usage"]
-        usage = c.extras.get("usage") or c.usage or ""
-        params = []
-        for name, param in c.clean_params.items():
-            required = param.default is param.empty
-            default = None if required else getattr(param, "displayed_default", None)
-            params.append(
-                {
-                    "name": name,
-                    "required": "required" if required else "optional",
-                    "description": getattr(param, "description", None) or "",
-                    "default": (
-                        default
-                        if isinstance(default, (str, int, float, bool))
-                        else None
-                    ),
-                }
-            )
-        # Dynamic parsers expose one internal parameter, not their public inputs.
-        if usage and len(params) == 1 and params[0]["name"] in {
-            "argument", "arguments", "args", "pipeline"
-        }:
-            params[0]["syntax"] = usage
-            params[0]["default"] = None
+            slash_usage = c.extras.get("slash_usage") or f"/{route}"
+        usage, params = text_parameters(c)
         # Media cards already list the text syntax under Text arguments.
         # Show the slash invocation (including its preset) in the usage line.
         if slash_usage:
@@ -128,33 +144,19 @@ async def list_commands():
                 label = _permission_label(permission)
                 if label not in permissions:
                     permissions.append(label)
-        category = c.extras.get("help_category") or c.cog_name or "Other"
-        if c.qualified_name.casefold().startswith("game "):
-            category = "Games"
         cmds.append(
             {
                 "name": c.qualified_name,
                 "description": c.description or c.short_doc or "",
-                "category": category,
+                "category": command_category(c),
                 "usage": usage,
                 "aliases": ", ".join(c.aliases),
                 "params": params,
                 "text_command": c.qualified_name,
+                "rate_limits": command_limits(c),
                 "slash_commands": [app.qualified_name for app in apps],
-                "slash_params": [
-                    {
-                        "name": p.display_name,
-                        "description": p.description,
-                        "required": "required" if p.required else "optional",
-                        "default": (
-                            p.default
-                            if isinstance(p.default, (str, int, float, bool))
-                            else None
-                        ),
-                    }
-                    for app in apps
-                    for p in app.parameters
-                ],
+                "slash_rate_limits": [limit for app in apps for limit in command_limits(app)],
+                "slash_params": [param for app in apps for param in _slash_params(app)],
                 "permissions": permissions,
             }
         )
@@ -166,23 +168,14 @@ async def list_commands():
             {
                 "name": app.qualified_name,
                 "description": app.description,
-                "category": app.extras.get("help_category")
-                or getattr(app.binding, "qualified_name", None)
-                or "Other",
+                "category": command_category(app),
                 "usage": "",
                 "aliases": "",
                 "params": [],
                 "text_command": None,
                 "slash_commands": [app.qualified_name],
-                "slash_params": [
-                    {
-                        "name": p.display_name,
-                        "description": p.description,
-                        "required": "required" if p.required else "optional",
-                        "default": None,
-                    }
-                    for p in app.parameters
-                ],
+                "slash_rate_limits": command_limits(app),
+                "slash_params": _slash_params(app),
                 "permissions": [
                     _permission_label(name)
                     for name, enabled in (app.default_permissions or [])
@@ -190,7 +183,36 @@ async def list_commands():
                 ],
             }
         )
-    return {"commands": sorted(cmds, key=lambda c: (c["category"], c["name"]))}
+    for entry in cmds:
+        if aliases := shortcuts.get(entry["name"]):
+            names = entry["aliases"].split(", ") if entry["aliases"] else []
+            entry["aliases"] = ", ".join(dict.fromkeys(names + aliases))
+        enrich_command(entry)
+    return sorted(cmds, key=lambda c: (c["category"], c["name"]))
+
+
+@lru_cache(maxsize=1)
+def _command_catalog(bot: Fishie, revision: int) -> tuple[int, bytes, bytes, str]:
+    # Build once per bot revision, not once per HTTP request on the gateway loop.
+    commands_data = _build_commands(bot)
+    body = json.dumps({"commands": commands_data}, ensure_ascii=False, separators=(",", ":")).encode()
+    etag = f'W/"{hashlib.sha256(body).hexdigest()}"'
+    return len(commands_data), body, gzip.compress(body, compresslevel=5), etag
+
+
+@router.get("/commands")
+async def list_commands(request: Request) -> Response:
+    bot = api_state.bot_ref
+    if not bot or not bot.is_ready():
+        raise HTTPException(503, "Bot not ready")
+    _, body, compressed, etag = _command_catalog(bot, bot.reload_manager.version)
+    headers = {"Cache-Control": "private, max-age=60", "ETag": etag, "Vary": "Accept-Encoding"}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    if "gzip" in request.headers.get("accept-encoding", "").lower().replace(" ", "").split(","):
+        headers["Content-Encoding"] = "gzip"
+        body = compressed
+    return Response(body, media_type="application/json", headers=headers)
 
 
 _stats_cache: tuple[float, dict[str, Any]] | None = None
@@ -199,7 +221,7 @@ _stats_cache: tuple[float, dict[str, Any]] | None = None
 @router.get("/stats")
 async def bot_stats():
     global _stats_cache
-    if not api_state.bot_ref:
+    if not api_state.bot_ref or not api_state.bot_ref.is_ready():
         raise HTTPException(503, "Bot not ready")
     now_monotonic = time.monotonic()
     if _stats_cache and now_monotonic - _stats_cache[0] < 300:
@@ -235,6 +257,24 @@ async def bot_stats():
                     COUNT(*) FILTER (WHERE created_at >= $1) FROM guild_icons
                 UNION ALL SELECT 'guild_avatars', COUNT(*),
                     COUNT(*) FILTER (WHERE created_at >= $1) FROM guild_avatars
+                UNION ALL SELECT 'server_downloads', COUNT(*),
+                    COUNT(*) FILTER (WHERE downloaded_at >= $1) FROM download_events
+                UNION ALL SELECT 'reactions', COUNT(*),
+                    COUNT(*) FILTER (WHERE created_at >= $1) FROM reaction_logs
+                UNION ALL SELECT 'tracks', COUNT(*),
+                    COUNT(*) FILTER (WHERE played_at >= $1) FROM voice_plays WHERE kind = 'track'
+                UNION ALL SELECT 'sound_effects', COUNT(*),
+                    COUNT(*) FILTER (WHERE played_at >= $1) FROM voice_plays WHERE kind = 'sound_effect'
+                UNION ALL SELECT 'voice_sessions', COUNT(*),
+                    COUNT(*) FILTER (WHERE joined_at >= $1) FROM voice_sessions
+                UNION ALL SELECT 'voice_seconds',
+                    COALESCE(SUM(EXTRACT(EPOCH FROM (ended - joined_at))), 0)::bigint,
+                    COALESCE(SUM(EXTRACT(EPOCH FROM (ended - GREATEST(joined_at, $1))))
+                        FILTER (WHERE ended > $1), 0)::bigint
+                FROM (
+                    SELECT joined_at, LEAST(left_at, now()) AS ended
+                    FROM voice_sessions WHERE joined_at <= now()
+                ) AS sessions
                 """,
                 start,
             )
@@ -242,7 +282,7 @@ async def bot_stats():
         result = {
             "guilds": len(api_state.bot_ref.guilds),
             "users": sum(g.member_count or 0 for g in api_state.bot_ref.guilds),
-            "commands": len((await list_commands())["commands"]),
+            "commands": _command_catalog(api_state.bot_ref, api_state.bot_ref.reload_manager.version)[0],
             "uptime_seconds": (
                 (
                     datetime.datetime.now().astimezone() - api_state.bot_ref.start_time
@@ -597,7 +637,6 @@ async def send_message(
         if not hmac.compare_digest(str(user["id"]), payload.discord_id):
             raise HTTPException(403, "The Discord identity does not match your session")
 
-    # sanitize
     name = _sanitize_message_text(
         payload.name.replace("discord.com/api/webhooks", "[redacted]")
     )
@@ -642,11 +681,7 @@ async def send_message(
 @router.get("/ror2-items")
 async def get_ror2_items():
     """Return all RoR2 items from the database."""
-    if not api_state.bot_ref:
-        raise HTTPException(503, "Bot not ready")
-    pool = api_state.bot_ref.pool
-    if not pool:
-        raise HTTPException(503, "Database not connected")
+    pool = api_state._check_pool()
     rows = await pool.fetch("SELECT * FROM ror2_items ORDER BY name")
     items = []
     for r in rows:

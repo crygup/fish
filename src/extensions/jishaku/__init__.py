@@ -16,7 +16,9 @@ if TYPE_CHECKING:
 
 
 class Jishaku(Cog, *OPTIONAL_FEATURES, *STANDARD_FEATURES):
-    """fart"""
+    """Owner debugging tools."""
+
+    disable_exempt = "server"
 
     emoji = fish_owner
     hidden: bool = True

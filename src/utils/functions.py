@@ -10,7 +10,6 @@ import textwrap
 from io import BytesIO, StringIO
 from typing import (
     TYPE_CHECKING,
-    Any,
     Awaitable,
     Callable,
     List,
@@ -28,6 +27,7 @@ from aiohttp import ClientResponse
 from discord.ext import commands
 from PIL import Image, ImageSequence
 
+from .formats import human_join as _human_join
 from .types import P, T
 from .vars import get_user_badges, render_user_badge
 
@@ -43,27 +43,16 @@ def to_thread(func: Callable[P, T]) -> Callable[P, Awaitable[T]]:
 
 
 async def create_pool(connection_url: str) -> asyncpg.Pool:
-    def _encode_jsonb(value: Any) -> Any:
-        return json.dumps(value)
-
-    def _decode_jsonb(value: Any) -> Any:
-        return json.loads(value)
-
     async def init(con: asyncpg.Connection):
         await con.set_type_codec(
             "jsonb",
             schema="pg_catalog",
-            encoder=_encode_jsonb,
-            decoder=_decode_jsonb,
+            encoder=json.dumps,
+            decoder=json.loads,
             format="text",
         )
 
-    connection = await asyncpg.create_pool(connection_url, init=init)
-
-    if connection is None:
-        raise Exception("Failed to connect to database")
-
-    return connection
+    return await asyncpg.create_pool(connection_url, init=init)
 
 
 def format_name(user: Union[discord.User, discord.Member]) -> str:
@@ -77,18 +66,9 @@ def format_name(user: Union[discord.User, discord.Member]) -> str:
 
 
 def human_join(seq: Sequence[str], delim=", ", final="or", spaces: bool = True) -> str:
-    size = len(seq)
-    if size == 0:
-        return ""
-
-    if size == 1:
-        return seq[0]
-
-    if size == 2:
-        return f"{seq[0]} {final} {seq[1]}"
-
-    final = f" {final} " if spaces else final
-    return delim.join(seq[:-1]) + f"{final}{seq[-1]}"
+    if not spaces and len(seq) > 2:
+        return delim.join(seq[:-1]) + f"{final}{seq[-1]}"
+    return _human_join(seq, delim, final)
 
 
 def response_checker(response: ClientResponse) -> bool:
@@ -102,9 +82,8 @@ def response_checker(response: ClientResponse) -> bool:
         401: "The request requires authentication.",
         403: "The request was forbidden.",
     }
-    for br, reason in bad_response.items():
-        if br == response.status:
-            raise commands.BadArgument(reason)
+    if reason := bad_response.get(response.status):
+        raise commands.BadArgument(reason)
 
     if str(response.status).startswith("5"):
         reason = (
@@ -147,15 +126,11 @@ async def get_sp_cover(bot: Fishie, query: str) -> Tuple[str, bool]:
     try:
         cover = results["albums"]["items"][0]["images"][0]["url"]
         nsfw = results["albums"]["items"][0]["id"] in bot.db_cache.nsfw_covers
-
-        try:
-            bot.cached_covers[query] = (cover, nsfw)
-        except KeyError:
-            pass
-
-        return cover, nsfw
     except (IndexError, KeyError):
         raise commands.BadArgument("No cover found for this album, sorry.")
+
+    bot.cached_covers[query] = (cover, nsfw)
+    return cover, nsfw
 
 
 async def to_image(
@@ -218,7 +193,12 @@ def resize_to_limit(data: BytesIO, limit: int) -> BytesIO:
 # https://github.com/CuteFwan/Koishi/blob/master/cogs/avatar.py#L82-L102
 @to_thread
 def format_bytes(
-    filesize_limit: int, images: List[bytes], *, xbound: int = 0, ybound: int = 0
+    filesize_limit: int,
+    images: List[bytes],
+    *,
+    xbound: int = 0,
+    ybound: int = 0,
+    skip_invalid: bool = False,
 ) -> BytesIO:
     if not xbound:
         xbound = math.ceil(math.sqrt(len(images)))
@@ -229,18 +209,24 @@ def format_bytes(
     with Image.new(
         "RGBA", size=(xbound * size, ybound * size), color=(0, 0, 0, 0)  # type: ignore
     ) as base:
-        x, y = 0, 0
-        for avy in images:
-            if avy:
-                im = Image.open(BytesIO(avy)).resize(
-                    (size, size), resample=Image.BICUBIC  # type: ignore
-                )
-                base.paste(im, box=(x * size, y * size))
-            if x < xbound - 1:
-                x += 1
-            else:
-                x = 0
-                y += 1
+        position = 0
+        for data in images:
+            if data:
+                try:
+                    with Image.open(BytesIO(data)) as image:
+                        tile = image.resize((size, size), Image.Resampling.BICUBIC)
+                except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+                    if skip_invalid:
+                        continue
+                    raise
+                y, x = divmod(position, xbound)
+                base.paste(tile, box=(x * size, y * size))
+            elif skip_invalid:
+                continue
+            # Last.fm charts retain a slot for each missing cover.
+            position += 1
+        if skip_invalid and not position:
+            raise commands.BadArgument("No saved images could be decoded for this grid.")
         buffer = BytesIO()
         base.save(buffer, "png")
         buffer.seek(0)
@@ -282,12 +268,6 @@ async def get_or_fetch_user(bot: Fishie, user_id: int) -> discord.User:
 
     if user is None:
         user = await bot.fetch_user(user_id)
-
-    # Keep history visibility checks aware of bot accounts even when the
-    # account was resolved outside a guild member cache.
-    db_cache = getattr(bot, "db_cache", None)
-    if db_cache is not None:
-        db_cache.remember_user(user.id, is_bot=user.bot)
 
     return user
 
@@ -361,9 +341,7 @@ async def litterbox(
     session: aiohttp.ClientSession,
     file: bytes,
     filename: str,
-    time: Union[
-        Literal["1h"], Literal["12h"], Literal["12h"], Literal["24h"], Literal["72h"]
-    ] = "72h",
+    time: Literal["1h", "12h", "24h", "72h"] = "72h",
 ) -> str:
     data = aiohttp.FormData()
     data.add_field(

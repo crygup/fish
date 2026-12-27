@@ -6,7 +6,7 @@ import difflib
 import os
 import re
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from typing import TYPE_CHECKING, Any, List, Literal, Optional, Union, cast
 from uuid import uuid4
 
@@ -15,7 +15,9 @@ from discord.abc import Messageable
 from discord.ext import commands
 
 from core import Cog, is_operational_guild
-from core.currency import (
+from extensions.fun.burger import add_burger_asset, remove_burger_asset
+from extensions.fun.minigames import add_word_bomb_words, normalize_word_bomb_words
+from services.economy.wallet import (
     EVERYTHING_AMOUNT,
     BalanceOverflow,
     CoinAmountError,
@@ -23,14 +25,11 @@ from core.currency import (
     InvalidAmount,
     parse_coin_amount,
 )
-from core.message_tracking import save_messages
-from extensions.fun.burger import add_burger_asset, remove_burger_asset
-from extensions.fun.minigames import add_word_bomb_words, normalize_word_bomb_words
+from services.history.messages import save_messages
 from utils import (
     AllMsgbleChannels,
     TwemojiConverter,
     fish_owner,
-    fish_x,
     greenTick,
     remove_user_badge,
     remove_user_badge_entry,
@@ -41,6 +40,8 @@ from utils.channel_permissions import require_channel_access
 from utils.converters import resolve_gif_page
 
 if TYPE_CHECKING:
+    import asyncpg
+
     from core import Fishie
     from extensions.context import Context
 
@@ -255,13 +256,11 @@ class GuildDirectoryPaginator(discord.ui.LayoutView):
         )
 
     async def _previous(self, interaction: discord.Interaction) -> None:
-        if self.snapshots:
-            self.index = (self.index - 1) % len(self.snapshots)
+        self.index = (self.index - 1) % len(self.snapshots)
         await self._edit(interaction)
 
     async def _next(self, interaction: discord.Interaction) -> None:
-        if self.snapshots:
-            self.index = (self.index + 1) % len(self.snapshots)
+        self.index = (self.index + 1) % len(self.snapshots)
         await self._edit(interaction)
 
     async def _leave_quiet(self, interaction: discord.Interaction) -> None:
@@ -306,6 +305,7 @@ class GuildDirectoryPaginator(discord.ui.LayoutView):
 
 
 class Owner(Cog):
+    disable_exempt = "global"
     emoji = fish_owner
     hidden: bool = True
 
@@ -372,81 +372,30 @@ class Owner(Cog):
             raise commands.BadArgument("Badge names cannot contain null characters.")
         return value
 
-    @staticmethod
-    def _badge_row_value(
-        row: object,
-    ) -> tuple[int, str, int | None, bool, bool, str, object]:
-        """Read a badge row from either asyncpg.Record or a test mapping."""
-
-        def get(name: str, default: object = None) -> object:
-            if isinstance(row, dict):
-                return row.get(name, default)
-            try:
-                return row[name]  # type: ignore[index]
-            except (KeyError, IndexError, TypeError):
-                return getattr(row, name, default)
-
-        user_id = int(cast(Any, get("user_id", 0)))
-        emoji_name = str(get("emoji_name", ""))
-        emoji_id_value = get("emoji_id")
-        emoji_id = (
-            int(cast(Any, emoji_id_value)) if emoji_id_value is not None else None
-        )
-        is_custom = bool(get("is_custom", emoji_id is not None))
-        animated = bool(get("animated", False)) if is_custom else False
-        text = str(get("text", ""))
-        rendered = render_user_badge(
-            {
-                "emoji_name": emoji_name,
-                "emoji_id": emoji_id,
-                "is_custom": is_custom,
-                "animated": animated,
-                "text": "",
-            }
-        )
-        return user_id, rendered, emoji_id, is_custom, animated, text, get("created_at")
-
-    def _cache_badge(self, row: object) -> None:
-        """Update the runtime cache and editable JSON badge catalog."""
-
-        user_id, rendered, emoji_id, is_custom, animated, text, created_at = (
-            self._badge_row_value(row)
-        )
-        emoji_name = ""
-        if is_custom and emoji_id is not None:
-            match = self._CUSTOM_EMOJI_RE.fullmatch(rendered)
-            if match:
-                emoji_name = match.group("name")
-        else:
-            emoji_name = rendered
-        if isinstance(row, dict):
-            badge_key = str(row.get("badge_key") or "custom")
-        else:
-            try:
-                badge_key = str(row["badge_key"])  # type: ignore[index]
-            except (KeyError, IndexError, TypeError):
-                badge_key = "custom"
-        set_user_badge(
-            user_id,
-            emoji_name=emoji_name,
-            emoji_id=emoji_id,
-            is_custom=is_custom,
-            animated=animated,
-            text=text,
-            badge_key=badge_key,
-        )
+    def _cache_badge(self, row: asyncpg.Record | Mapping[str, Any]) -> str:
+        """Publish the returned badge fields and return its validated emoji."""
+        data = dict(row)
+        user_id = int(data["user_id"])
+        badge_key = str(data.get("badge_key") or "custom")
+        emoji_id = data.get("emoji_id")
+        is_custom = bool(data.get("is_custom", emoji_id is not None))
+        entry: dict[str, Any] = {
+            "emoji_name": str(data.get("emoji_name", "")),
+            "emoji_id": int(emoji_id) if emoji_id is not None else None,
+            "is_custom": is_custom,
+            "animated": is_custom and bool(data.get("animated")),
+            "badge_key": badge_key,
+        }
+        # Validate historic custom emoji names and IDs before publishing them.
+        rendered = render_user_badge(entry)
+        if not is_custom or not rendered:
+            entry["emoji_name"] = rendered
+        entry["text"] = str(data.get("text", ""))
+        set_user_badge(user_id, **entry)
         cache = getattr(self.bot, "db_cache", None)
         user_badges = getattr(cache, "user_badges", None)
         if isinstance(user_badges, dict):
-            entry = {
-                "emoji_name": emoji_name,
-                "emoji_id": emoji_id,
-                "is_custom": is_custom,
-                "animated": animated,
-                "text": text,
-                "created_at": created_at,
-                "badge_key": badge_key,
-            }
+            entry["created_at"] = data.get("created_at")
             current = user_badges.get(user_id)
             if isinstance(current, list):
                 current[:] = [
@@ -455,6 +404,7 @@ class Owner(Cog):
                 current.append(entry)
             else:
                 user_badges[user_id] = [entry]
+        return rendered
 
     def _uncache_badge(self, user_id: int) -> None:
         remove_user_badge(int(user_id))
@@ -466,19 +416,6 @@ class Owner(Cog):
     @staticmethod
     def _badge_user_text(user: discord.User) -> str:
         return f"{user} (`{user.id}`)"
-
-    async def _badge_for_user(self, user_id: int) -> object | None:
-        return await self.bot.pool.fetchrow(
-            """
-            SELECT user_id, emoji_name, emoji_id, is_custom, animated, badge_key,
-                   text, created_at
-            FROM user_badges
-            WHERE user_id = $1 AND badge_key LIKE 'custom:%'
-            ORDER BY id DESC
-            LIMIT 1
-            """,
-            int(user_id),
-        )
 
     async def _badges_for_user(self, user_id: int) -> list[object]:
         return list(
@@ -620,8 +557,7 @@ class Owner(Cog):
                 f"{self._badge_user_text(user)} does not have a custom badge yet."
             )
         self._cache_badge(row)
-        _, _, _, _, _, badge_name, _ = self._badge_row_value(row)
-        display_name = discord.utils.escape_markdown(badge_name)
+        display_name = discord.utils.escape_markdown(str(row["text"]))
         await ctx.send(
             f"Updated {self._badge_user_text(user)}'s badge emoji to "
             f"{rendered} {display_name}.",
@@ -657,8 +593,7 @@ class Owner(Cog):
             raise commands.BadArgument(
                 f"{self._badge_user_text(user)} does not have a custom badge yet."
             )
-        self._cache_badge(row)
-        _, rendered, _, _, _, _, _ = self._badge_row_value(row)
+        rendered = self._cache_badge(row)
         display_name = discord.utils.escape_markdown(badge_name)
         await ctx.send(
             f"Updated {self._badge_user_text(user)}'s badge name to "
@@ -711,19 +646,9 @@ class Owner(Cog):
         )
         if row is None:
             raise commands.BadArgument("That badge no longer exists.")
-        remove_user_badge_entry(user.id, str(row["badge_key"]))
-        cache = getattr(self.bot, "db_cache", None)
-        user_badges = getattr(cache, "user_badges", None)
-        if isinstance(user_badges, dict):
-            entries = user_badges.get(user.id)
-            if isinstance(entries, list):
-                entries[:] = [
-                    entry
-                    for entry in entries
-                    if entry.get("badge_key") != str(row["badge_key"])
-                ]
-                if not entries:
-                    user_badges.pop(user.id, None)
+        badge_key = str(row["badge_key"])
+        remove_user_badge_entry(user.id, badge_key)
+        self.bot.db_cache.remove_user_badge(user.id, badge_key)
         await ctx.send(
             f"Removed badge `{badge_id}` from {self._badge_user_text(user)}.",
             allowed_mentions=discord.AllowedMentions.none(),
@@ -733,6 +658,26 @@ class Owner(Cog):
     async def dev(self, ctx: Context) -> None:
         """Owner-only development and maintenance commands."""
         await ctx.send_help(ctx.command)
+
+    @dev.command(name="vip")
+    @commands.max_concurrency(1, wait=True)
+    async def dev_vip(
+        self, ctx: Context, action: Literal["add", "remove", "status"], user: discord.User
+    ) -> None:
+        """Grant, revoke, or check a user's VIP command and hosting perks."""
+        if action == "add":
+            await self.bot.pool.execute(
+                "INSERT INTO command_vips(user_id) VALUES ($1) ON CONFLICT DO NOTHING", user.id
+            )
+            self.bot.command_vips.add(user.id)
+        elif action == "remove":
+            await self.bot.pool.execute("DELETE FROM command_vips WHERE user_id = $1", user.id)
+            self.bot.command_vips.discard(user.id)
+        state = "enabled" if user.id in self.bot.command_vips else "disabled"
+        await ctx.send(
+            f"VIP is **{state}** for {user.mention}.",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @dev.command(
         name="logmessages",
@@ -1050,9 +995,7 @@ class Owner(Cog):
                 amount,
                 f"dev_add:{ctx.author.id}",
             )
-        except InvalidAmount as error:
-            raise commands.BadArgument(str(error)) from error
-        except BalanceOverflow as error:
+        except (InvalidAmount, BalanceOverflow) as error:
             raise commands.BadArgument(str(error)) from error
         await ctx.send(
             f"Added **{amount:,} Coins** to {user}.\n"
@@ -1109,6 +1052,35 @@ class Owner(Cog):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
+    async def _set_upload_block(
+        self,
+        ctx: Context,
+        user: discord.User,
+        kind: Literal["video", "post"],
+        *,
+        blocked: bool,
+    ) -> None:
+        table = {"video": "video_upload_blocks", "post": "post_upload_blocks"}[kind]
+        if blocked:
+            await self.bot.pool.execute(
+                f"INSERT INTO {table} (user_id, blocked_by) VALUES ($1, $2) "
+                "ON CONFLICT (user_id) DO UPDATE SET blocked_by = EXCLUDED.blocked_by, "
+                "blocked_at = now()",
+                user.id,
+                ctx.author.id,
+            )
+            message = f"{user} is now blocked from submitting {kind}s."
+        else:
+            result = await self.bot.pool.execute(
+                f"DELETE FROM {table} WHERE user_id = $1", user.id
+            )
+            message = (
+                f"{user} can submit {kind}s again."
+                if result.endswith(" 1")
+                else f"{user} was not blocked."
+            )
+        await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
+
     @dev.group(name="video", invoke_without_command=True)
     async def dev_video(self, ctx: Context) -> None:
         """Manage the users allowed to submit videos for review."""
@@ -1117,32 +1089,12 @@ class Owner(Cog):
     @dev_video.command(name="block")
     async def dev_video_block(self, ctx: Context, user: discord.User) -> None:
         """Block a user from submitting videos through `fish video upload`."""
-        await self.bot.pool.execute(
-            "INSERT INTO video_upload_blocks (user_id, blocked_by) VALUES ($1, $2) "
-            "ON CONFLICT (user_id) DO UPDATE SET blocked_by = EXCLUDED.blocked_by, "
-            "blocked_at = now()",
-            user.id,
-            ctx.author.id,
-        )
-        await ctx.send(
-            f"{user} is now blocked from submitting videos.",
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._set_upload_block(ctx, user, "video", blocked=True)
 
     @dev_video.command(name="unblock")
     async def dev_video_unblock(self, ctx: Context, user: discord.User) -> None:
         """Allow a blocked user to submit videos again."""
-        result = await self.bot.pool.execute(
-            "DELETE FROM video_upload_blocks WHERE user_id = $1", user.id
-        )
-        await ctx.send(
-            (
-                f"{user} can submit videos again."
-                if result.endswith(" 1")
-                else f"{user} was not blocked."
-            ),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._set_upload_block(ctx, user, "video", blocked=False)
 
     @dev.group(name="post", invoke_without_command=True)
     async def dev_post(self, ctx: Context) -> None:
@@ -1152,32 +1104,12 @@ class Owner(Cog):
     @dev_post.command(name="block")
     async def dev_post_block(self, ctx: Context, user: discord.User) -> None:
         """Block a user from submitting images or GIFs through `fish post upload`."""
-        await self.bot.pool.execute(
-            "INSERT INTO post_upload_blocks (user_id, blocked_by) VALUES ($1, $2) "
-            "ON CONFLICT (user_id) DO UPDATE SET blocked_by = EXCLUDED.blocked_by, "
-            "blocked_at = now()",
-            user.id,
-            ctx.author.id,
-        )
-        await ctx.send(
-            f"{user} is now blocked from submitting posts.",
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._set_upload_block(ctx, user, "post", blocked=True)
 
     @dev_post.command(name="unblock")
     async def dev_post_unblock(self, ctx: Context, user: discord.User) -> None:
         """Allow a blocked user to submit images and GIFs again."""
-        result = await self.bot.pool.execute(
-            "DELETE FROM post_upload_blocks WHERE user_id = $1", user.id
-        )
-        await ctx.send(
-            (
-                f"{user} can submit posts again."
-                if result.endswith(" 1")
-                else f"{user} was not blocked."
-            ),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._set_upload_block(ctx, user, "post", blocked=False)
 
     @staticmethod
     def _normalise_dev_target(value: str) -> str:
@@ -1484,13 +1416,8 @@ class Owner(Cog):
             except discord.HTTPException:
                 return False
 
-        application_id = getattr(self.bot, "active_application_id", None)
-        if callable(application_id):
-            application_id = application_id()
-        if application_id is None:
-            application_id = self.bot.config["ids"]["bot_id"]
         invite_url = discord.utils.oauth_url(
-            int(cast(Any, application_id)), permissions=self.bot.bot_permissions
+            self.bot.active_application_id, permissions=self.bot.bot_permissions
         )
         view = GuildRemovalNoticeView(
             guild,
@@ -1531,11 +1458,9 @@ class Owner(Cog):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    async def _add_reaction(
-        self, ctx: Context, msg: discord.Message, check: bool = True
-    ):
+    async def _add_reaction(self, ctx: Context) -> None:
         try:
-            await ctx.message.add_reaction(greenTick if check else fish_x)
+            await ctx.message.add_reaction(greenTick)
         except discord.HTTPException:
             pass
 
@@ -1553,7 +1478,7 @@ class Owner(Cog):
 
         await _message.reply(text)
 
-        await self._add_reaction(ctx, ctx.message)
+        await self._add_reaction(ctx)
 
     @commands.command(name="message", aliases=("send", "msg", "dm"))
     async def message(
@@ -1569,7 +1494,7 @@ class Owner(Cog):
         target = cast(Messageable | discord.User, channel or ctx.channel)
         await target.send(text, allowed_mentions=discord.AllowedMentions.all())
 
-        await self._add_reaction(ctx, ctx.message)
+        await self._add_reaction(ctx)
 
     @commands.command(name="banip")
     async def banip(self, ctx: Context, ip: str):
@@ -1577,7 +1502,7 @@ class Owner(Cog):
         sql = "INSERT INTO banned_ips (ip) VALUES ($1) ON CONFLICT DO NOTHING"
         await self.bot.pool.execute(sql, ip)
         self.bot.cached_banned_ips.add(ip)
-        await self._add_reaction(ctx, ctx.message)
+        await self._add_reaction(ctx)
 
     @commands.command(name="botstatus")
     @commands.cooldown(1, 5, commands.BucketType.user)
@@ -1616,19 +1541,19 @@ class Owner(Cog):
             if args[0] == "restart" and result.startswith(("Restart scheduled.", "Restarting now.")):
                 self.bot.reload_manager.restart_message = (message.channel.id, message.id)
 
-    @commands.command(name="shutdown")
+    @commands.command(name="shutdown", extras={"lifecycle": True})
     async def shutdown(self, ctx: Context) -> None:
         """Wait for active work before restarting Fishie."""
         await self._management_result(ctx, ["restart"])
 
-    @dev.command(name="restart")
+    @dev.command(name="restart", extras={"lifecycle": True})
     async def dev_restart(
         self, ctx: Context, mode: Literal["safe", "cancel", "force"] = "safe"
     ) -> None:
         """Drain active work, cancel a scheduled restart, or force an immediate restart."""
         await self._management_result(ctx, ["restart", mode])
 
-    @commands.command(name="reload", usage="[target... | pending | status | history | rollback | catalog]")
+    @commands.command(name="reload", aliases=["deploy"], extras={"lifecycle": True}, usage="[target... | pending | status | history | rollback | catalog]")
     async def reload(self, ctx: Context, *targets: str) -> None:
         """Apply compatible code changes, inspect pending work, or restore the last code revision."""
         args = list(targets)

@@ -5,7 +5,6 @@ import hashlib
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
 GOOGLE_FONTS_REVISION = "7ff85c87f93ea6cca5f41c69f2e4edcb90240f26"
 RAW = "https://raw.githubusercontent.com/google/fonts/" f"{GOOGLE_FONTS_REVISION}"
 FILES = {
@@ -26,21 +25,8 @@ FILES = {
     "NotoSans.ttf": "ofl/notosans/NotoSans%5Bwdth,wght%5D.ttf",
 }
 LICENSES = {
-    "Roboto-OFL.txt": "ofl/roboto/OFL.txt",
-    "OpenSans-OFL.txt": "ofl/opensans/OFL.txt",
-    "Lato-OFL.txt": "ofl/lato/OFL.txt",
-    "Montserrat-OFL.txt": "ofl/montserrat/OFL.txt",
-    "Oswald-OFL.txt": "ofl/oswald/OFL.txt",
-    "Raleway-OFL.txt": "ofl/raleway/OFL.txt",
-    "Poppins-OFL.txt": "ofl/poppins/OFL.txt",
-    "BebasNeue-OFL.txt": "ofl/bebasneue/OFL.txt",
-    "Anton-OFL.txt": "ofl/anton/OFL.txt",
-    "Bangers-OFL.txt": "ofl/bangers/OFL.txt",
-    "ComicNeue-OFL.txt": "ofl/comicneue/OFL.txt",
-    "Lobster-OFL.txt": "ofl/lobster/OFL.txt",
-    "Pacifico-OFL.txt": "ofl/pacifico/OFL.txt",
-    "PlayfairDisplay-OFL.txt": "ofl/playfairdisplay/OFL.txt",
-    "NotoSans-OFL.txt": "ofl/notosans/OFL.txt",
+    f"{Path(name).stem}-OFL.txt": f"{remote.rsplit('/', 1)[0]}/OFL.txt"
+    for name, remote in FILES.items()
 }
 
 
@@ -60,7 +46,7 @@ def main() -> None:
     parser.add_argument(
         "--destination",
         type=Path,
-        default=ROOT / "src" / "files" / "fonts" / "text",
+        default=Path(__file__).resolve().with_name("text"),
     )
     arguments = parser.parse_args()
     destination = arguments.destination.resolve()

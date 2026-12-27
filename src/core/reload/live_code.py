@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 from utils.paths import SOURCE_ROOT
 
 if TYPE_CHECKING:
-    from .command_reload import Family
+    from .commands import Family
 
 _BARRIERS = {
     "__init__",
@@ -32,6 +32,10 @@ _BARRIERS = {
     "__init_subclass__",
     "setup",
     "teardown",
+    "register",
+    "unregister",
+    "attach",
+    "on_ready",
     "cog_load",
     "cog_unload",
     "cog_check",
@@ -73,13 +77,17 @@ class Source:
 def sources(root: Path = SOURCE_ROOT) -> dict[str, Source]:
     """Only application code. Do not follow symlinks or scan user uploads."""
     files = list(root.glob("*.py"))
-    for package in ("extensions", "utils", "core", "web_api"):
+    for package in ("extensions", "utils", "core", "services", "web_api"):
         files.extend((root / package).rglob("*.py"))
     result = {}
     for path in files:
-        if path.resolve() != path or "private" in path.parts:
+        relative = path.relative_to(root)
+        if path.resolve() != path or (
+            "private" in relative.parts
+            and relative.parent != Path("extensions/private")
+        ):
             continue
-        name = ".".join(path.relative_to(root).with_suffix("").parts)
+        name = ".".join(relative.with_suffix("").parts)
         result[name.removesuffix(".__init__")] = Source.read(path)
     return result
 
@@ -91,7 +99,7 @@ def _outline(data: bytes, omit: set[str] | None = None) -> tuple[str, dict[str, 
 
     def visit(items: list[ast.stmt], prefix: str) -> None:
         if omit:
-            from .command_reload import _group_call, _name
+            from .commands import _group_call, _name
 
             items[:] = [
                 node
@@ -200,15 +208,19 @@ class Update:
     families: tuple[Family, ...] = ()
     module: ModuleType | None = None
     bindings: dict[str, Any] | None = None
+    methods: dict[tuple[type, str], Any] | None = None
+    signatures: dict[FunctionType, FunctionType] | None = None
+    replaced: frozenset[str] = frozenset()
 
 
 def check_scope(name: str) -> None:
-    if not name.startswith(("extensions.", "utils.")) or name.startswith(
+    if not name.startswith(("extensions.", "utils.", "services.")) or name.startswith(
         (
             "extensions.owner",
             "extensions.context",
             "extensions.jishaku",
             "extensions.voicemaster.runtime",
+            "services.economy.catalogs",
             "utils.credentials",
             "utils.network",
             "utils.ytdlp_safe",
@@ -224,6 +236,7 @@ def prepare(
     new: Source,
     requested: set[str] | None = None,
     staged: dict[str, ModuleType] | None = None,
+    exports: dict[str, dict[str, Any]] | None = None,
 ) -> Update:
     module = sys.modules.get(name)
     if module is None or not module.__file__:
@@ -235,7 +248,7 @@ def prepare(
         before, previous = _outline(old.data)
         after, current = _outline(new.data)
         if requested and before != after:
-            from .command_reload import selected_source
+            from .commands import selected_source
 
             subset = selected_source(old.data, new.data, requested)
             if subset != new.data:
@@ -250,36 +263,67 @@ def prepare(
     check_scope(name)
     namespace = vars(module)
     bindings: dict[str, Any] = {}
+    methods = {}
+    signatures: dict[str, FunctionType] = {}
+    replaced = frozenset()
+    codes = {c.co_qualname: c for c in _codes(compiled)}
     structural = new.data
     if before != after:
-        from .module_reload import MEDIA_MENU, added_imports, menu_changes
+        from .modules import MEDIA_MENU, added_imports, menu_changes
 
         if name == MEDIA_MENU and (tables := menu_changes(old.data, new.data)):
             return Update({}, bindings=tables)
 
-        structural, bindings = added_imports(module, old.data, new.data, staged or {})
+        structural, bindings = added_imports(
+            module, old.data, new.data, staged or {}, exports
+        )
         if structural != new.data:
             after = _outline(structural)[0]
         if bindings:
             namespace = namespace | bindings
+    if before != after:
+        from .structural import stage_helpers
+
+        additions = stage_helpers(
+            module, old.data, structural, namespace, codes, staged
+        )
+        if additions.helpers or additions.bindings or additions.signatures:
+            structural = additions.source
+            after = _outline(structural)[0]
+            bindings.update(additions.bindings)
+            namespace = namespace | additions.bindings
+            methods = additions.methods
+            signatures = additions.signatures
+            replaced = frozenset(additions.replaced)
+            changed.update(additions.refresh)
+            changed.update(signatures)
+            changed.difference_update(additions.helpers)
+            if requested:
+                requested = requested | additions.refresh | set(signatures)
     families = ()
     if before != after:
-        from .command_reload import plan_families
+        from .commands import plan_families
 
         families = plan_families(
             module, old.data, structural, requested, compiled, namespace, staged
         )
         for family in families:
             changed.difference_update(family.qualified)
-    codes = {c.co_qualname: c for c in _codes(compiled)}
     if requested:
         selected = set(requested)
-        # Include helpers a registered callback delegates to, such as _play_impl.
-        for callback in requested:
-            if callback in codes:
-                scope = callback.rpartition(".")[0]
-                for child in codes[callback].co_names:
-                    selected.update((child, f"{scope}.{child}"))
+        # Follow chains of delegated helpers, including nested callbacks.
+        todo = list(selected)
+        while todo:
+            callback = todo.pop()
+            if callback not in codes:
+                continue
+            scope = callback.rpartition(".")[0]
+            for body in (codes[callback], *_codes(codes[callback])):
+                for child in body.co_names:
+                    for target in (child, f"{scope}.{child}"):
+                        if target in codes and target not in selected:
+                            selected.add(target)
+                            todo.append(target)
         if changed - selected:
             # Keep unrelated bodies pending even if the new parser has changed
             # the file's outline. This also handles a later on-disk revert.
@@ -321,6 +365,7 @@ def prepare(
             raise InvalidChange("invalid media route table") from exc
         changed = {key for key in current if key != "<routes>"}
     changes: Table = {}
+    updated_signatures: Table = {}
     engine = False
     for qual in sorted(changed):
         member = qual.split(".")[-1]
@@ -335,7 +380,13 @@ def prepare(
         ):
             raise UnsafeChange(f"{qual} has incompatible state")
         _validate(code, namespace, staged)
-        changes[func] = _implementation(func, code, namespace)
+        if qual in signatures:
+            changes[func] = updated_signatures[func] = signatures[qual]
+        else:
+            # Added bindings are staged for validation, then published to the
+            # real globals. Don't fork mutable module state into a shadow dict.
+            runtime = namespace if name == "utils.media_sites" else vars(module)
+            changes[func] = _implementation(func, code, runtime)
         if name.startswith("extensions.voicemaster"):
             engine |= (
                 name != "extensions.voicemaster"
@@ -345,7 +396,6 @@ def prepare(
                 or member
                 in {
                     "_run_player",
-                    "_start_worker",
                     "_start_worker_locked",
                     "_stream_url",
                     "_playback_audio",
@@ -353,7 +403,16 @@ def prepare(
                     "_disconnect_if_empty",
                 }
             )
-    return Update(changes, engine, partial, families, bindings=bindings)
+    return Update(
+        changes,
+        engine,
+        partial,
+        families,
+        bindings=bindings,
+        methods=methods,
+        signatures=updated_signatures,
+        replaced=replaced,
+    )
 
 
 def _resolve() -> Callable[..., Any]:
@@ -376,6 +435,7 @@ class _Pin:
 class Router:
     def __init__(self) -> None:
         self.current: Table = {}
+        self.active = 0
         self._installed: set[FunctionType] = set()
         self._pin: ContextVar[_Pin | None] = ContextVar("fishie_version", default=None)
 
@@ -398,12 +458,14 @@ class Router:
     def _use(self, table: Table) -> Iterator[None]:
         scope = _Pin(table)
         token = self._pin.set(scope)
+        self.active += 1
         try:
             yield
         finally:
             # Timers/workers created by a command inherit contextvars. They must
             # not hold an obsolete implementation after that request has ended.
             scope.table = None
+            self.active -= 1
             self._pin.reset(token)
 
     def _install(self, func: FunctionType) -> None:

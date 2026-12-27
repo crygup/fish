@@ -23,6 +23,15 @@ _ROUTES = {
     "albumtracks": "lastfm album-tracks",
     "artisttracks": "lastfm artist-tracks",
     "letterboxd": "films profile",
+    "letterboxd profile": "films profile",
+    "letterboxd import": "films import",
+    "letterboxd stats": "films stats",
+    "letterboxd actors": "films actors",
+    "letterboxd directors": "films directors",
+    "letterboxd collections": "films collections",
+    "letterboxd leaderboard": "films leaderboard",
+    "letterboxd popular": "films popular",
+    "letterboxd activity": "films activity",
     "cover": "spotify cover",
     "dictionary": "tools define",
     "game search": "game list",
@@ -37,6 +46,7 @@ _UNDER = {
         "album",
         "artist",
         "track",
+        "scrobble",
         "love",
         "unlove",
         "chart",
@@ -45,7 +55,16 @@ _UNDER = {
         "streak",
         "taste",
     ),
-    "films": ("movie", "show", "watchlist", "actor", "wherewatch"),
+    "films": (
+        "movie",
+        "show",
+        "poster",
+        "posters",
+        "watchlist",
+        "reviews",
+        "actor",
+        "wherewatch",
+    ),
     "anilist": ("character", "reading", "watching", "recent", "voiceactor", "trace"),
     "steam": ("backlog",),
     "tools": ("choose", "synonym"),
@@ -183,17 +202,65 @@ def build_layout(declared: dict[str, Any]) -> dict[str, Any]:
             # Text-only arguments retain their original defaults in the hybrid parser.
             command._params = {}
             command.description = (
-                "Restore your data pending deletion from the last 31 days."
+                "Restore data you deleted in the last 31 days."
                 if path == "settings restore"
                 else "Browse Fishie's minigames."
             )
-        elif parent_path == "notify" or path == "config data delete":
-            # Missing arguments show help in text. Discord should prompt for them.
+        elif parent_path in {"notify", "giveaway"} or path == "config data delete":
+            # Text can show help or infer the giveaway from a reply. Slash needs a target.
             command._params = {k: copy(v) for k, v in source._params.items()}
             for key, option in command._params.items():
-                if key == "category" or (name != "list" and key in {"service", "item"}):
+                if key in {"category", "giveaway"} or (name != "list" and key in {"service", "item"}):
                     option.required = True
         group(parent_path).add_command(command)
     if len(output) > 100:
         raise app_commands.CommandLimitReached(guild_id=None, limit=100)
     return output
+
+
+APP_PARAMETER_DESCRIPTIONS = {
+    "amount": "Amount to use for this command",
+    "channel": "Discord channel to use",
+    "channel_name": "Channel name to use",
+    "command": "Command to use",
+    "command_name": "Command name to look up",
+    "disabled": "Whether this setting should be disabled",
+    "event": "Event type to configure",
+    "guild": "Discord server to use",
+    "guild_id": "Discord server ID to look up",
+    "hidden": "Whether hidden entries should be included",
+    "id": "Record ID to use",
+    "limit": "Maximum number of results",
+    "member": "Server member to view",
+    "query": "Search query",
+    "server": "Discord server to use",
+    "size": "Grid size such as 3x3",
+    "time_period": "Time period to display",
+    "user": "Discord user to view",
+    "username": "Account username or profile URL",
+}
+
+
+def describe_missing_app_parameters(command: Any) -> None:
+    """Give every app-command option a useful Discord description."""
+    if isinstance(command, app_commands.Group):
+        for child in command.commands:
+            describe_missing_app_parameters(child)
+        return
+    if not isinstance(command, app_commands.Command):
+        return
+    descriptions: dict[str, str] = {}
+    for parameter in command.parameters:
+        if parameter.description and parameter.description not in {
+            "…",
+            "No description provided",
+        }:
+            continue
+        descriptions[parameter.name] = APP_PARAMETER_DESCRIPTIONS.get(
+            parameter.name,
+            f"{parameter.name.replace('_', ' ').capitalize()} for this command",
+        )
+    for name, description in descriptions.items():
+        internal_parameter = command._params.get(name)
+        if internal_parameter is not None:
+            internal_parameter.description = app_commands.locale_str(description)

@@ -20,7 +20,16 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 _INSTANCES = ("new", "testing", "legacy")
-_ACTIONS = ("status", "pending", "reload", "history", "rollback", "catalog", "restart")
+_ACTIONS = (
+    "status",
+    "pending",
+    "deploy",
+    "reload",
+    "history",
+    "rollback",
+    "catalog",
+    "restart",
+)
 _ROOT = Path(__file__).resolve().parents[2]
 _REQUEST_LIMIT = 4096
 # The manager shares these owner-facing responses with Discord. A refused
@@ -61,7 +70,7 @@ def _validate(args: list[str]) -> None:
         isinstance(args, list)
         and 1 <= len(args) <= 32
         and args[0] in _ACTIONS
-        and (len(args) == 1 or args[0] in {"pending", "reload", "restart"})
+        and (len(args) == 1 or args[0] in {"pending", "deploy", "reload", "restart"})
         and (args[0] != "restart" or args[1:] in ([], ["safe"], ["cancel"], ["force"]))
         and all(
             isinstance(arg, str)
@@ -138,7 +147,7 @@ class Control:
             try:
                 result = await self.execute(args)
                 refused = result.startswith(_REFUSED) or (
-                    args[0] == "reload" and " · restart:" in result
+                    args[0] in {"deploy", "reload"} and " · restart:" in result
                 )
                 response = [not refused, result]
             except Exception as error:
@@ -173,8 +182,9 @@ def _request(instance: str, args: list[str]) -> tuple[bool, str]:
         return success, message
 
 
-def _build_inputs() -> dict[str, str]:
+def _build_inputs(*, baked: bool = False) -> dict[str, str]:
     """Only these inputs are baked into the image; Python sources are mounted."""
+    font_installer = "src/files/fonts/fetch_media_fonts.py"
     groups = {
         "Rust": [
             "native/Cargo.toml",
@@ -183,7 +193,7 @@ def _build_inputs() -> dict[str, str]:
             *(str(p.relative_to(_ROOT)) for p in (_ROOT / "native/src").rglob("*.rs")),
         ],
         "dependencies": ["requirements.txt", "requirements.in"],
-        "image": ["Dockerfile", "scripts/fetch_media_fonts.py", "fishctl"],
+        "image": ["Dockerfile", font_installer, "fishctl"],
         "Compose": ["compose.production.yaml"],
     }
     results = {}
@@ -191,6 +201,9 @@ def _build_inputs() -> dict[str, str]:
         digest = hashlib.sha256()
         for name in sorted(files):
             file = _ROOT / name
+            # The live src mount hides the installer used to build the image.
+            if baked and name == font_installer:
+                file = Path("/opt/fishie/fonts/fetch_media_fonts.py")
             digest.update(name.encode() + b"\0")
             digest.update(
                 hashlib.sha256(file.read_bytes()).digest() if file.is_file() else b"-"
@@ -201,7 +214,9 @@ def _build_inputs() -> dict[str, str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        prog="fishctl", description="Manage the running Fishie bot."
+        prog="fishctl",
+        description="Use 'deploy [targets...]' to hot reload compatible changes. "
+        "Restart-only changes stay pending. With no arguments, show status.",
     )
     parser.add_argument(
         "--local", action="store_true", help="Connect as the bot user without Docker."
@@ -242,7 +257,7 @@ def main() -> int:
                 "/app/fishctl",
                 "--local",
             ]
-            if options.action in {"pending", "status", "reload"}:
+            if options.action in {"pending", "status", "deploy", "reload"}:
                 command.extend(["--compare", json.dumps(_build_inputs())])
             return subprocess.run([*command, *args], cwd=_ROOT, check=False).returncode
         if options.compare:
@@ -251,7 +266,7 @@ def main() -> int:
                 raise ValueError("Invalid host build fingerprint.")
             changed = [
                 key
-                for key, digest in _build_inputs().items()
+                for key, digest in _build_inputs(baked=True).items()
                 if host.get(key) != digest
             ]
             if changed:

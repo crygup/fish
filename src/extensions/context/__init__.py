@@ -1,55 +1,21 @@
 from __future__ import annotations
 
-import inspect
-from copy import deepcopy
+import asyncio
+import time
+from contextlib import ExitStack
 from io import StringIO
 from typing import TYPE_CHECKING, Any, Callable, Dict, Generic, Optional, TypeVar
 
 import aiohttp
 import discord
-from discord.context_managers import Typing
 from discord.ext import commands
-from discord.ext.commands.context import DeferTyping
+
+from core.responses import Reply, Responses
 
 if TYPE_CHECKING:
     from core import Fishie
 
 T = TypeVar("T")
-
-VALID_EDIT_KWARGS: Dict[str, Any] = {
-    "content": None,
-    "embeds": [],
-    "attachments": [],
-    "suppress": False,
-    "delete_after": None,
-    "allowed_mentions": None,
-    "view": None,
-}
-
-
-def _color_value(value: object) -> int | None:
-    """Return a Discord colour as an integer without coercing ``None``."""
-
-    if isinstance(value, discord.Colour):
-        return value.value
-    if isinstance(value, int):
-        return value
-    if isinstance(value, dict):
-        return _color_value(value.get("hex_value") or value.get("value"))
-    if isinstance(value, str):
-        text = value.strip().casefold()
-        if text.startswith("#"):
-            text = text[1:]
-        elif text.startswith("0x"):
-            text = text[2:]
-        if len(text) != 6:
-            return None
-        try:
-            parsed = int(text, 16)
-        except ValueError:
-            return None
-        return parsed if 0 <= parsed <= 0xFFFFFF else None
-    return None
 
 
 def _replace_default_container_colors(
@@ -68,7 +34,7 @@ def _replace_default_container_colors(
     sentinel = object()
     current = getattr(item, "accent_color", sentinel)
     if current is not sentinel and (
-        current is None or _color_value(current) == default_color
+        current is None or getattr(current, "value", current) == default_color
     ):
         try:
             setattr(item, "accent_color", user_color)
@@ -115,29 +81,18 @@ class ConfirmationView(discord.ui.View):
         )
         return False
 
-    async def on_timeout(self) -> None:
-        if self.delete_after and self.message:
-            try:
-                await self.message.delete()
-            except discord.HTTPException:
-                pass
-
     @discord.ui.button(label="Confirm", style=discord.ButtonStyle.green)
     async def confirm(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
         self.value = True
         await interaction.response.defer()
-        if self.delete_after:
-            await interaction.delete_original_response()
         self.stop()
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.red)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.value = False
         await interaction.response.defer()
-        if self.delete_after:
-            await interaction.delete_original_response()
         self.stop()
 
 
@@ -175,28 +130,16 @@ class DisambiguatorView(discord.ui.View, Generic[T]):
         )
         return False
 
-    async def on_timeout(self) -> None:
-        if not self.message:
-            return
-
-        try:
-            if self.message.flags.ephemeral:
-                await self.message.edit(view=None)
-            else:
-                await self.message.delete()
-                self.ctx._previous_message = None
-        except discord.HTTPException:
-            pass
+    async def wait(self) -> bool:
+        timed_out = await super().wait()
+        if self.message is not None:
+            await self.ctx._finish_prompt(self, delete=not self.message.flags.ephemeral)
+        return timed_out
 
     async def on_select_submit(self, interaction: discord.Interaction):
         index = int(self.select.values[0])
         self.selected = self.data[index]
         await interaction.response.defer()
-        message = self.message
-        if message is not None and not message.flags.ephemeral:
-            await message.delete()
-            self.ctx._previous_message = None
-
         self.stop()
 
 
@@ -206,43 +149,25 @@ class Context(commands.Context["Fishie"]):
 
     def __init__(self, *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)
+        self.invoked_at = time.monotonic()
         self.session = self.bot.session
+        self._responses: Responses | None = None
+        self._response_version = 0
+        self._private_response = False
         self._message_count: int = 0
         self.pool = self.bot.pool
 
     @property
     def embed_color(self) -> discord.Colour:
-        """Return this author's equipped profile colour when available.
-
-        The colour cache is deliberately optional so command contexts created
-        by tests, migrations, or an older process continue to use Fishie's
-        standard accent colour until the bot's colour cache is ready.
-        """
-
-        fallback = _color_value(getattr(self.bot, "embedcolor", None))
+        fallback = getattr(self.bot, "embedcolor", None)
         if fallback is None:
             fallback = discord.Colour.blurple().value
-
         user_id = getattr(getattr(self, "author", None), "id", None)
         getter = getattr(self.bot, "get_user_color", None)
-        if user_id is None or not callable(getter):
-            return discord.Colour(fallback)
-        try:
-            value = getter(int(user_id))
-        except Exception:
-            return discord.Colour(fallback)
-        # The cache API is synchronous by design.  Avoid leaking an un-awaited
-        # coroutine if an older deployment still exposes an async method.
-        if inspect.isawaitable(value):
-            close = getattr(value, "close", None)
-            if callable(close):
-                close()
-            return discord.Colour(fallback)
-        resolved = _color_value(value)
-        try:
-            return discord.Colour(fallback if resolved is None else resolved)
-        except (TypeError, ValueError):
-            return discord.Colour(fallback)
+        value = getter(user_id) if user_id is not None and callable(getter) else None
+        if isinstance(value, discord.Colour):
+            return value
+        return discord.Colour(value if isinstance(value, int) else fallback)
 
     @property
     def embedcolor(self) -> int:
@@ -264,23 +189,16 @@ class Context(commands.Context["Fishie"]):
         ):
             services.bind_view(view, self.command)
 
-        default = _color_value(getattr(self.bot, "embedcolor", None))
-        if default is None:
-            return
+        default = self.bot.embedcolor
         user_color = self.embed_color
 
-        embeds: list[object] = []
-        embed = kwargs.get("embed")
-        if embed is not None:
-            embeds.append(embed)
-        many_embeds = kwargs.get("embeds")
-        if isinstance(many_embeds, (list, tuple)):
-            embeds.extend(many_embeds)
-        for embed in embeds:
-            if not isinstance(embed, discord.Embed):
-                continue
-            if embed.colour is None or _color_value(embed.colour) == default:
-                embed.colour = user_color
+        embeds = kwargs.get("embeds")
+        if isinstance(embeds, (list, tuple)):
+            for embed in embeds:
+                if isinstance(embed, discord.Embed) and (
+                    embed.colour is None or embed.colour.value == default
+                ):
+                    embed.colour = user_color
 
         if view is not None:
             _replace_default_container_colors(
@@ -311,18 +229,8 @@ class Context(commands.Context["Fishie"]):
         )
         view.message = await self.send(message, view=view, **kwargs)
         await view.wait()
-        if view.value:
-            if delete_after:
-                self._previous_message = None
-            return view.message
-        else:
-            try:
-                await view.message.delete()
-            except discord.HTTPException:
-                pass
-            self._previous_message = None
-
-            return None
+        await self._finish_prompt(view, delete=delete_after or not view.value)
+        return view.message if view.value else None
 
     async def disambiguate(
         self, matches: list[T], entry: Callable[[T], Any], *, ephemeral: bool = False
@@ -338,7 +246,7 @@ class Context(commands.Context["Fishie"]):
 
         view = DisambiguatorView(self, matches, entry)
         view.message = await self.send(
-            "There are too many matches... Which one did you mean?",
+            "Which one did you mean?",
             view=view,
             ephemeral=ephemeral,
         )
@@ -347,13 +255,24 @@ class Context(commands.Context["Fishie"]):
             raise commands.BadArgument("Selection timed out.")
         return view.selected
 
-    async def trigger_typing(
-        self, *, ephemeral: bool = False
-    ) -> Typing | DeferTyping | None:
-        try:
-            return super().typing(ephemeral=ephemeral)
-        except (AttributeError, RuntimeError, TypeError):
-            return
+    async def _finish_prompt(self, view: discord.ui.View, *, delete: bool) -> None:
+        state = self.bot.responses.bind(self)
+        async with state.lock:
+            state.ensure_current(self._response_version)
+            reply = state.primary
+            if not reply or reply.view is not view:
+                raise asyncio.CancelledError("Prompt replaced")
+            if delete and not self.is_command_edit:
+                state.primary = None
+                reply.retire()
+                await reply.delete()
+            else:
+                try:
+                    reply.message = await reply.message.edit(view=None)
+                    reply.view = None
+                except discord.HTTPException:
+                    pass
+            state.ensure_current(self._response_version)
 
     @property
     def get_prefix(self):
@@ -386,81 +305,276 @@ class Context(commands.Context["Fishie"]):
 
         return ref.resolved
 
-    # thanks leo
-    async def send(
-        self, content: str | None = None, *args: Any, **kwargs: Any
-    ) -> discord.Message:
-        if kwargs.get("embed") and kwargs.get("embeds"):
-            raise TypeError("Cannot mix embed and embeds keyword arguments.")
+    @property
+    def is_command_edit(self) -> bool:
+        return self._response_version > 0
 
-        embeds = kwargs.pop("embeds", []) or (
-            [kwargs.pop("embed")] if kwargs.get("embed", None) else []
-        )
+    @property
+    def edit_target(self) -> int | None:
+        return self._responses.edit_target if self._responses else None
 
-        kwargs["embeds"] = embeds
-        self._prepare_response(kwargs)
+    def allow_command_edits(
+        self, enabled: bool = True, *, target: int | None = None
+    ) -> None:
+        """Opt into a cog's edit parser, optionally bound to one saved record."""
+        state = self.bot.responses.bind(self)
+        state.ensure_current(self._response_version)
+        state.edit_handler = self.command.qualified_name if enabled else None
+        state.edit_target = target if enabled else None
+        state.editable = enabled
 
-        if self._previous_message:
-            new_kwargs = deepcopy(VALID_EDIT_KWARGS)
-            new_kwargs["content"] = content
-            new_kwargs.update(kwargs)
-            edit_kw = {k: v for k, v in new_kwargs.items() if k in VALID_EDIT_KWARGS}
-            attachments = new_kwargs.pop("files", []) or (
-                [new_kwargs.pop("file")] if new_kwargs.get("file", None) else []
-            )
-
-            if attachments:
-                edit_kw["attachments"] = attachments
-                new_kwargs["files"] = attachments
-
-            try:
-                m = await self._previous_message.edit(**edit_kw)
-                self._previous_message = m
-                self._message_count += 1
-                return m
-            except discord.HTTPException:
-                self._previous_message = None
-                self._previous_message = m = await super().send(content, **kwargs)
-                self._message_count += 1
-                return m
-
-        self._previous_message = m = await super().send(content, **kwargs)
-        self._message_count += 1
-        return m
+    async def send(self, content: str | None = None, **kwargs: Any) -> discord.Message:
+        return await self._deliver(content, kwargs, separate=False)
 
     async def send_new(
         self, content: str | None = None, **kwargs: Any
     ) -> discord.Message:
-        """Send a separate response without replacing the cached response."""
-        self._prepare_response(kwargs)
-        return await super().send(content, **kwargs)
+        """Send an additional response owned by the same source message."""
+        return await self._deliver(content, kwargs, separate=True)
 
-    @property
-    def _previous_message(self) -> Optional[discord.Message]:
-        if self.message or self.interaction:
+    async def _send_fresh(self, content: str | None, kwargs: dict) -> discord.Message:
+        interaction = self.interaction
+        if interaction is None:
+            return await super().send(content, **kwargs)
+
+        # Context.send falls back to the public channel for an expired token,
+        # even for ephemeral responses. Never change transports mid-request.
+        if interaction.is_expired():
+            raise discord.ClientException("Interaction expired")
+        options = {
+            k: v
+            for k, v in kwargs.items()
+            if v is not None
+            and k
+            in {
+                "tts",
+                "embed",
+                "embeds",
+                "file",
+                "files",
+                "allowed_mentions",
+                "view",
+                "suppress_embeds",
+                "ephemeral",
+                "silent",
+                "poll",
+            }
+        }
+        if not interaction.response.is_done():
+            result = await interaction.response.send_message(content, **options)
+            if isinstance(result.resource, discord.InteractionMessage):
+                return result.resource
+            return await interaction.original_response()
+        if (
+            options.get("ephemeral")
+            and interaction.response.type
+            is discord.InteractionResponseType.deferred_channel_message
+            and not self._message_count
+        ):
+            # Discord inherits the public defer's visibility for the first
+            # followup. Resolve that placeholder before sending private data.
+            original = await interaction.original_response()
+            if original.flags.loading and not original.flags.ephemeral:
+                await interaction.delete_original_response()
+        return await interaction.followup.send(content, wait=True, **options)
+
+    @staticmethod
+    async def _edit_reply(
+        message: discord.PartialMessage,
+        content: str | None,
+        kwargs: dict,
+        files: list[discord.File],
+    ) -> discord.Message | None:
+        options = {
+            "content": content,
+            "embeds": kwargs.get("embeds") or [],
+            "allowed_mentions": kwargs.get("allowed_mentions"),
+            "view": kwargs.get("view"),
+        }
+        if isinstance(message, discord.Message) and not isinstance(
+            message, (discord.InteractionMessage, discord.WebhookMessage)
+        ):
+            options["suppress"] = kwargs.get("suppress_embeds", False)
+        # discord.py closes even failed uploads. Borrow each stream for the
+        # edit so a path-backed file can still be sent on Unknown Message.
+        with ExitStack() as stack:
+            borrowed = []
+            for file in files:
+                upload = discord.File(
+                    file.fp,
+                    file.filename,
+                    description=file.description,
+                    spoiler=file.spoiler,
+                )
+                stack.callback(upload.close)
+                borrowed.append(upload)
             try:
-                return self.bot.messages[self._message_cache_key]
-            except KeyError:
-                return None
+                return await message.edit(attachments=borrowed, **options)
+            except discord.NotFound as exc:
+                if exc.code != 10008:
+                    raise
+        for file in files:
+            file.reset()
+        return None
 
-    @_previous_message.setter
-    def _previous_message(self, message: Optional[discord.Message]) -> None:
-        if isinstance(message, discord.Message):
-            self.bot.messages[self._message_cache_key] = message
-        else:
-            self.bot.messages.pop(self._message_cache_key, None)
-
-    @property
-    def _message_cache_key(self) -> str:
-        """Return a stable key for responses belonging to this context."""
-        if self.message:
-            return (
-                "<extensions.context bound to message "
-                f"({self.channel.id}-{self.message.id}-0)>"
+    @staticmethod
+    def _layout_edit(
+        content: str | None, kwargs: dict, files: list[discord.File]
+    ) -> None:
+        """Discord can't turn a Components V2 message back into a classic one."""
+        ui = discord.ui
+        layout = ui.LayoutView(timeout=None)
+        if content:
+            layout.add_item(ui.TextDisplay(str(content)))
+        images = []
+        for embed in kwargs.pop("embeds", ()):
+            lines = []
+            if embed.author.name:
+                lines.append(f"**{embed.author.name}**")
+            if embed.title:
+                lines.append(f"## {embed.title}")
+            if embed.description:
+                lines.append(embed.description)
+            lines.extend(f"**{f.name}** {f.value}" for f in embed.fields)
+            if embed.footer.text:
+                lines.append(f"-# {embed.footer.text}")
+            if lines:
+                layout.add_item(ui.TextDisplay("\n".join(lines)))
+            if embed.image.url or embed.thumbnail.url:
+                images.append(embed.image.url or embed.thumbnail.url)
+        for file in files:
+            url = f"attachment://{file.filename}"
+            if url in images:
+                continue
+            if file.filename.lower().endswith(
+                (".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".webm")
+            ):
+                images.append(url)
+            else:
+                layout.add_item(ui.File(url))
+        for start in range(0, len(images), 10):
+            layout.add_item(
+                ui.MediaGallery(
+                    *(
+                        discord.MediaGalleryItem(url)
+                        for url in images[start : start + 10]
+                    )
+                )
             )
-        if self.interaction:
-            return f"<extensions.context bound to interaction {self.interaction.id}>"
-        return repr(self)
+        # Classic callbacks can only edit classic embeds. Keep link buttons,
+        # but don't attach controls that would issue invalid follow-up edits.
+        if view := kwargs.get("view"):
+            links = [
+                item
+                for item in view.children
+                if isinstance(item, ui.Button) and item.url
+            ]
+            for start in range(0, len(links), 5):
+                layout.add_item(ui.ActionRow(*links[start : start + 5]))
+        kwargs["view"] = layout
+        kwargs.setdefault("allowed_mentions", discord.AllowedMentions.none())
+
+    def _must_replace(self, old: Reply, kwargs: dict) -> bool:
+        view = kwargs.get("view")
+        return bool(
+            (
+                isinstance(old.message, discord.Message)
+                and old.message.flags.components_v2
+                and not (view and view.has_components_v2())
+            )
+            or (
+                self.interaction is not None
+                and kwargs.get("ephemeral")
+                and not old.message.flags.ephemeral
+            )
+            or kwargs.get("poll")
+            # Already-dispatched callbacks may edit their message directly.
+            # Give a different set of interactive controls a different ID.
+            or (
+                old.view is not None
+                and old.view is not view
+                and old.view.is_dispatchable()
+            )
+        )
+
+    async def _deliver(
+        self, content: str | None, kwargs: dict, *, separate: bool
+    ) -> discord.Message:
+        if kwargs.get("embed") is not None and kwargs.get("embeds") is not None:
+            raise TypeError("Cannot mix embed and embeds keyword arguments.")
+        if kwargs.get("file") is not None and kwargs.get("files") is not None:
+            raise TypeError("Cannot mix file and files keyword arguments.")
+        if (embed := kwargs.pop("embed", None)) is not None:
+            kwargs["embeds"] = [embed]
+        files = kwargs.get("files") or ([kwargs["file"]] if kwargs.get("file") else [])
+        delay = kwargs.pop("delete_after", None)
+        state = self.bot.responses.bind(self)
+        with ExitStack() as stack:
+            for file in files:
+                stack.callback(file.close)
+            async with state.lock:
+                version = self._response_version
+                state.ensure_current(version)
+                if self.interaction is not None and self.interaction.is_expired():
+                    raise discord.ClientException("Interaction expired")
+                if self.interaction is not None and self._private_response:
+                    kwargs["ephemeral"] = True
+                if self.is_command_edit:
+                    # A command edit never creates a message, even if the
+                    # original expired, was deleted, or the handler uses send_new.
+                    separate = False
+                    if not state.primary or kwargs.get("poll"):
+                        raise asyncio.CancelledError("No editable response")
+                    previous = state.primary.message
+                    view = kwargs.get("view")
+                    if (
+                        isinstance(previous, discord.Message)
+                        and previous.flags.components_v2
+                        and not (view and view.has_components_v2())
+                    ):
+                        self._layout_edit(content, kwargs, files)
+                        content = None
+                self._prepare_response(kwargs)
+                old = None if separate else state.primary
+                message = None
+                if old and (
+                    self.is_command_edit or not self._must_replace(old, kwargs)
+                ):
+                    # Stop before discord.py registers the replacement under
+                    # the same message ID, especially for reused custom IDs.
+                    if old.view is not None and old.view is not kwargs.get("view"):
+                        old.view.stop()
+                        old.view = None
+                    message = await self._edit_reply(
+                        old.message, content, kwargs, files
+                    )
+                if message is None:
+                    if self.is_command_edit:
+                        raise asyncio.CancelledError("Original response was deleted")
+                    state.ensure_current(version)
+                    message = await self._send_fresh(content, kwargs)
+                reply = Reply(message, kwargs.get("view"), version)
+                if self.interaction is not None and message.flags.ephemeral:
+                    self._private_response = True
+                self._message_count += 1
+                if separate:
+                    state.extras.append(reply)
+                else:
+                    state.primary = reply
+                    state.delivered.set()
+                if delay is not None:
+                    reply.timer = asyncio.create_task(state.expire(reply, delay))
+                if old:
+                    old.retire(reply)
+                    if old.message.id != message.id:
+                        await old.delete()
+                for extra in state.extras.copy():
+                    if extra.version != version:
+                        state.extras.remove(extra)
+                        extra.retire()
+                        await extra.delete()
+                state.ensure_current(version)
+                return message
 
     def __repr__(self) -> str:
         if self.message:

@@ -15,7 +15,6 @@ from discord import gateway
 from api import app as api_app
 from api import init as api_init
 from core import BotInstance, Fishie, normalize_bot_instance
-from core.bot import _redact_error_text
 from utils import (
     Config,
     base_header,
@@ -24,6 +23,7 @@ from utils import (
     validate_credential_key,
 )
 from utils.credentials import configured_secrets
+from utils.error_reports import redact_error_text
 from utils.network import PublicTCPConnector
 from utils.paths import REPOSITORY_ROOT
 
@@ -36,7 +36,7 @@ class RedactingFormatter(logging.Formatter):
         self.redact: Callable[[str], str] = lambda text: text
 
     def format(self, record: logging.LogRecord) -> str:
-        return _redact_error_text(super().format(record), self.redact)
+        return redact_error_text(super().format(record), self.redact)
 
 
 def _env_bool(name: str, default: bool = True) -> bool:
@@ -51,12 +51,6 @@ def _env_bool(name: str, default: bool = True) -> bool:
     if value in {"0", "false", "no", "off", "disable", "disabled"}:
         return False
     raise RuntimeError(f"{name} must be true or false")
-
-
-def _resolve_instance(testing: bool, instance: str | None = None) -> BotInstance:
-    """Resolve the process role while retaining ``--testing`` compatibility."""
-
-    return normalize_bot_instance(instance, testing=testing)
 
 
 def _token_for_instance(config: Config, instance: BotInstance) -> str:
@@ -109,7 +103,7 @@ async def start(
     *,
     instance: str | None = None,
 ):
-    selected_instance = _resolve_instance(testing, instance)
+    selected_instance = normalize_bot_instance(instance, testing=testing)
     logger = logging.getLogger("fishie")
     logger.setLevel(logging.INFO)
     logging.getLogger("discord.http").setLevel(logging.INFO)

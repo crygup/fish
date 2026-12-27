@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager
 from functools import wraps
 from types import MethodType
 from typing import TYPE_CHECKING, Any
@@ -27,7 +27,6 @@ class ServiceState:
         self._idle.set()
         self._resume = asyncio.Event()
         self._resume.set()
-        self.draining = False
 
     def _handler(
         self,
@@ -49,8 +48,7 @@ class ServiceState:
                 self._active[task] = kind
                 self._idle.clear()
             try:
-                manager = getattr(self.bot, "reload_manager", None)
-                with (pin or getattr(manager, "pin", nullcontext))():
+                with (pin or self.bot.reload_manager.pin)():
                     return await callback(*args, **kwargs)
             finally:
                 if kind:
@@ -71,15 +69,11 @@ class ServiceState:
             or getattr(view, "_fishie_controls", False)
         ):
             return
-        from .bot import command_requires_tracking_consent
-
-        # Authorization always runs against live state. For history, consent
-        # and privacy controls keep the entire callback on current code too.
+        # Keep privacy-sensitive controls on the live implementation.
         root = getattr(command, "root_parent", None) or command
         live = (
             getattr(view, "privacy_subjects", ())
-            or command_requires_tracking_consent(command)
-            or getattr(root, "name", "") in {"settings", "tracking", "reactions"}
+            or getattr(root, "name", "") in {"settings", "tracking", "reactions", "user", "stats", "joins"}
         )
         manager = self.bot.reload_manager
         captured = None if live else manager.router.capture()
@@ -204,7 +198,6 @@ class ServiceState:
     def set_draining(self, enabled: bool) -> None:
         # A song or game might last hours. Keep schedulers, tracking and
         # reminders running until the actual shutdown hand-off.
-        self.draining = enabled
         if not enabled:
             self._resume.set()
 

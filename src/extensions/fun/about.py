@@ -24,9 +24,32 @@ class TableCounts(NamedTuple):
 
 class About(Cog):
     process: psutil.Process
-    invite_url: str
 
-    @commands.command(name="about")
+    async def _table_counts(
+        self, table: str, start: datetime, created_at: str = "created_at"
+    ) -> TableCounts:
+        counts = await self.bot.pool.fetchrow(
+            "SELECT COUNT(*) AS total, "
+            f"COUNT(*) FILTER (WHERE {created_at} >= $1) AS last_24_hours FROM {table}",
+            start,
+        )
+        assert counts is not None  # Ungrouped COUNT always returns a row.
+        return TableCounts(
+            total=int(counts["total"]),
+            last_24_hours=int(counts["last_24_hours"]),
+        )
+
+    def invite_url_for(self, user_id: int) -> str:
+        permissions = self.bot.bot_permissions
+        # A VIP's link requests the permission needed to verify the installer.
+        # Sharing the link alone never grants an exemption.
+        if user_id in self.bot.command_vips:
+            permissions = permissions | discord.Permissions(view_audit_log=True)
+        return discord.utils.oauth_url(
+            self.bot.active_application_id, permissions=permissions
+        )
+
+    @commands.command(name="about", extras={"disable_exempt": "server", "help_category": "Tools"})
     async def about(self, ctx: Context):
         """Tells you information about the bot itself."""
 
@@ -34,20 +57,7 @@ class About(Cog):
             return
 
         start = discord.utils.utcnow() - timedelta(hours=24)
-        counts = await self.bot.pool.fetchrow(
-            "SELECT COUNT(*) AS total, "
-            "COUNT(*) FILTER (WHERE created_at >= $1) AS last_24_hours "
-            "FROM command_logs",
-            start,
-        )
-        command_counts = (
-            TableCounts(total=0, last_24_hours=0)
-            if counts is None
-            else TableCounts(
-                total=int(counts["total"]),
-                last_24_hours=int(counts["last_24_hours"]),
-            )
-        )
+        command_counts = await self._table_counts("command_logs", start)
         liz = await get_or_fetch_user(
             bot=self.bot, user_id=self.bot.config["ids"]["owner_id"]
         )
@@ -61,7 +71,7 @@ class About(Cog):
             f"Commands ran: {command_counts.total:,} "
             f"({command_counts.last_24_hours:,} past 24h)\n"
             "Invite: [Server](https://discord.gg/rM9u4MRFBE) · "
-            f"[Bot]({self.invite_url})\n"
+            f"[Bot]({self.invite_url_for(ctx.author.id)})\n"
             "Donate: [ko-fi](https://ko-fi.com/crygup)"
         )
         view = discord.ui.LayoutView(timeout=None)
@@ -109,27 +119,14 @@ class About(Cog):
             members_count: int = sum(g.member_count for g in bot.guilds)  # type: ignore
             start = discord.utils.utcnow() - timedelta(hours=24)
 
-            async def table_counts(table: str, created_at: str = "created_at") -> TableCounts:
-                counts = await bot.pool.fetchrow(
-                    f"SELECT COUNT(*) AS total, "
-                    f"COUNT(*) FILTER (WHERE {created_at} >= $1) AS last_24_hours FROM {table}",
-                    start,
-                )
-                if counts is None:
-                    return TableCounts(total=0, last_24_hours=0)
-                return TableCounts(
-                    total=int(counts["total"]),
-                    last_24_hours=int(counts["last_24_hours"]),
-                )
-
             avatars, commands, usernames, nicknames, discrims, server_tags, member_joins = await asyncio.gather(
-                table_counts("avatars"),
-                table_counts("command_logs"),
-                table_counts("username_logs"),
-                table_counts("nickname_logs"),
-                table_counts("discrim_logs"),
-                table_counts("stag_logs"),
-                table_counts("member_join_logs", "time"),
+                self._table_counts("avatars", start),
+                self._table_counts("command_logs", start),
+                self._table_counts("username_logs", start),
+                self._table_counts("nickname_logs", start),
+                self._table_counts("discrim_logs", start),
+                self._table_counts("stag_logs", start),
+                self._table_counts("member_join_logs", start, "time"),
             )
             # fmt: on
             psql_start = perf_counter()

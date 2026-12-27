@@ -15,8 +15,9 @@ from typing import TYPE_CHECKING, Any
 
 from discord import app_commands
 
-from .app_sync import _digest, sync_replacement
-from .command_reload import Registry, declarations
+from core.app_sync import _digest, sync_replacement
+
+from .commands import Registry, declarations
 from .live_code import (
     InvalidChange,
     Router,
@@ -27,10 +28,11 @@ from .live_code import (
     prepare,
     sources,
 )
-from .module_reload import dependencies, stage_module
+from .modules import dependencies, stage_module
+from .structural import check_consumers
 
 if TYPE_CHECKING:
-    from .bot import Fishie
+    from core.bot import Fishie
 
 
 _GROUPS = {
@@ -46,7 +48,9 @@ _GROUPS = {
     ),
     "upload": (
         "extensions.fun.upload",
+        "extensions.fun.library_uploads",
         "extensions.fun.upload_progress",
+        "extensions.fun.upload_review",
         "extensions.fun.post",
         "extensions.fun.video",
         "extensions.events.auto_upload",
@@ -56,8 +60,13 @@ _GROUPS = {
         "extensions.events.statuses",
         "extensions.events.__init__",
         "extensions.events.reactions",
-        "core.message_tracking",
+        "services.history",
+        "services.privacy",
     ),
+    "currency": ("extensions.currency", "services.economy"),
+    "click": ("extensions.fun.click_reef", "services.click_reef"),
+    "lastfm": ("extensions.lastfm", "services.lastfm"),
+    "honeypots": ("extensions.moderation.honeypot", "services.honeypots"),
     "music": ("extensions.voicemaster",),
     "notifications": (
         "extensions.events.tasks",
@@ -69,6 +78,7 @@ _GROUPS = {
 _GROUPS["downloads"] = _GROUPS["download"]
 _GROUPS["uploads"] = _GROUPS["upload"]
 _GROUPS["effects"] = _GROUPS["media"]
+_GROUPS["clickreef"] = _GROUPS["click"]
 
 
 def _matches(name: str, prefix: str) -> bool:
@@ -185,35 +195,54 @@ def _plan(
     ready = {}
     blocked = {}
     staged: dict[str, ModuleType] = {}
+    exports = {}
+    # Stage providers first so a new from-import can use a helper added to
+    # another existing module in this same deployment.
+    graph = {n: edges[n] - {n.rpartition(".")[0]} for n in sorted(selected)}
     try:
-        helpers = list(
-            TopologicalSorter(
-                {
-                    n: (edges[n] & added) - {n.rpartition(".")[0]}
-                    for n in sorted(selected & added)
-                }
-            ).static_order()
-        )
-    except CycleError as error:
-        raise InvalidChange("Circular dependency between new modules.") from error
-    for name in [*helpers, *sorted(selected - added)]:
+        order = list(TopologicalSorter(graph).static_order())
+    except CycleError:
+        # Existing modules can mutually import live functions. Preserve that
+        # case without ever executing a cycle of new initializers.
+        try:
+            order = list(
+                TopologicalSorter(
+                    {n: deps & added for n, deps in graph.items() if n in added}
+                ).static_order()
+            )
+        except CycleError as error:
+            raise InvalidChange("Circular dependency between new modules.") from error
+        order.extend(sorted(selected - added))
+    for name in order:
         if name not in disk:
             blocked[name] = "restart: module deleted"
             continue
         try:
             if name in added:
                 staged[name] = stage_module(
-                    name, disk[name], staged, name.rpartition(".")[0] in packages
+                    name,
+                    disk[name],
+                    staged,
+                    name.rpartition(".")[0] in packages,
+                    exports,
                 )
                 ready[name] = Update({}, module=staged[name])
                 continue
             update = prepare(
-                name, baseline[name], disk[name], commands.get(name), staged
+                name, baseline[name], disk[name], commands.get(name), staged, exports
             )
+            if update.bindings:
+                exports[name] = update.bindings
+            if update.replaced:
+                check_consumers(name, update.replaced, baseline)
+                check_consumers(
+                    name, update.replaced, {k: disk[k] for k in changed & disk.keys()}
+                )
             if (
                 update.changes
                 or update.families
                 or update.bindings
+                or update.methods
                 or update.partial is None
             ):
                 ready[name] = update
@@ -225,6 +254,11 @@ def _plan(
             blocked[name] = f"restart: {error}"
         except InvalidChange as error:
             raise InvalidChange(f"{name}: {error}") from None
+    # A new helper must not be published if its caller needs startup (or
+    # vice versa). Only connect modules in the selected deployment.
+    for name in selected:
+        for dependency in edges[name] & selected:
+            edges[dependency].add(name)
     return disk, ready, blocked, edges
 
 
@@ -316,7 +350,7 @@ class ReloadManager:
                 continue
             found = False
             for command in (
-                self.bot.resolve_command_name(key),
+                self.bot.resolve_command_name(key) or self.bot.get_command(key),
                 self.bot.tree.get_command(key),
             ):
                 if isinstance(command, app_commands.Group):
@@ -331,6 +365,12 @@ class ReloadManager:
                 if callback is None:
                     continue
                 target = inspect.unwrap(callback)
+                # The entry point delegates to sibling modules and dynamically
+                # registered commands. Select the package for its aliases too.
+                if target.__module__ == "extensions.private":
+                    result.append(target.__module__)
+                    found = True
+                    continue
                 commands.setdefault(target.__module__, set()).add(target.__qualname__)
                 found = True
             if not found:
@@ -344,10 +384,12 @@ class ReloadManager:
         counts = self.counts()
         waiting: dict[str, str] = {}
         for name, update in updates.items():
+            if update.replaced and self.router.active:
+                waiting[name] = "active callbacks"
             if update.music_engine and counts.get("music"):
                 waiting[name] = "music playback"
             if name.startswith(
-                ("extensions.fun", "extensions.currency")
+                ("extensions.fun", "extensions.currency", "services.economy", "services.click_reef")
             ) and not name.startswith(
                 ("extensions.fun.upload", "extensions.fun.video", "extensions.fun.post")
             ):
@@ -359,7 +401,10 @@ class ReloadManager:
 
     def _registry(self, updates: dict[str, Update]) -> Registry | None:
         families = [f for update in updates.values() for f in update.families]
-        if families or any(u.module or u.bindings for u in updates.values()):
+        if families or any(
+            u.module or u.bindings or u.methods or u.signatures
+            for u in updates.values()
+        ):
             return Registry(self.bot, families, updates)
         return None
 
@@ -385,7 +430,11 @@ class ReloadManager:
         previous = self.router.current
         applying = False
         try:
-            if self._waiting(updates) or self._closing:
+            if (
+                self._waiting(updates)
+                or self._closing
+                or (undo and registry and self.router.active)
+            ):
                 raise InvalidChange("work resumed during registration; retry when idle")
             if registry:
                 registry.validate_modules(reverse=undo is not None)
@@ -477,7 +526,7 @@ class ReloadManager:
                     for n in updates.keys() - blockers.keys() - blocked.keys()
                 }
                 extra = {
-                    n: f"{label}: depends on {min(deps)}"
+                    n: f"{label}: linked to {min(deps)}"
                     for n, deps in dependent.items()
                     if deps
                 }
@@ -505,8 +554,10 @@ class ReloadManager:
                     details.append(
                         "rebuild slash groups"
                         if "MENUS" in update.bindings
-                        else "add imports"
+                        else f"{len(update.bindings)} module bindings"
                     )
+                if update.methods:
+                    details.append(f"{len(update.methods)} new methods")
                 if count:
                     details.append(f"{count} function{'s' if count != 1 else ''}")
                 lines.append(f"{name} · ready ({', '.join(details) or 'source only'})")
@@ -642,10 +693,10 @@ class ReloadManager:
                     return await self._schedule(rest)
                 if self.draining and action != "pending":
                     return "Cancel the scheduled restart before reloading."
-                if action in {"reload", "pending"}:
+                if action in {"deploy", "reload", "pending"}:
                     return await self._reload(rest, action == "pending")
                 if action == "catalog":
-                    from .catalog_reload import refresh_shop
+                    from services.economy.catalogs import refresh_shop
 
                     result = await refresh_shop(self.bot)
                     self._record(result)
@@ -654,13 +705,15 @@ class ReloadManager:
                     batch = self._rollback
                     if batch is None:
                         return "No previous code revision to restore."
-                    if self._waiting(batch.updates):
+                    if self._waiting(batch.updates) or (
+                        batch.registry and self.router.active
+                    ):
                         return "Rollback must wait for active sessions to finish."
                     self._cancel_deferred()
                     return await self._publish(
                         batch.previous, batch.updates, undo=batch
                     )
-                return "Use status, pending, reload, history, rollback, catalog or restart."
+                return "Use status, pending, deploy, reload, history, rollback, catalog or restart."
             except (InvalidChange, UnsafeChange) as error:
                 message = f"Not applied: {error}"
             except Exception:

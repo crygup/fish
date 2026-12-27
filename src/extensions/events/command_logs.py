@@ -5,9 +5,8 @@ from typing import TYPE_CHECKING
 import discord
 from discord.ext import commands
 
-from core import SILENT_COMMAND_USERS, Cog, is_operational_guild
-from core.badges import schedule_stat_badge_refresh
-from core.handoff import is_legacy_instance
+from core import Cog, is_operational_guild
+from services.economy.badges import schedule_stat_badge_refresh
 
 if TYPE_CHECKING:
     from context import Context
@@ -15,10 +14,12 @@ if TYPE_CHECKING:
 
 class CommandLogs(Cog):
     def _can_log(self, user_id: int, guild_id: int | None, command: str) -> bool:
+        target = self.bot.get_command(command)
+        if target and user_id in target.extras.get("silent_users", ()):
+            return False
         cache = self.bot.db_cache
         return (
-            user_id not in SILENT_COMMAND_USERS.get(command, frozenset())
-            and cache.guild_tracking_enabled(guild_id, "commands")
+            cache.guild_tracking_enabled(guild_id, "commands")
             and not cache.user_tracking_opted_out(user_id, "commands")
         )
 
@@ -55,7 +56,7 @@ class CommandLogs(Cog):
         # The legacy application only presents the replacement notice during
         # the migration window.  Do not count those attempts as real command
         # usage or let them influence command badges/statuses.
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(ctx.guild):
             return
@@ -77,7 +78,7 @@ class CommandLogs(Cog):
         # Hybrid slash invocations also emit app_command_completion.
         if ctx.command is None or ctx.interaction is not None:
             return
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(ctx.guild):
             return
@@ -98,7 +99,7 @@ class CommandLogs(Cog):
         """Record successful application commands under their text command names."""
 
         # Context menus also dispatch completion after handled rejections.
-        if interaction.command_failed or is_legacy_instance(self.bot):
+        if interaction.command_failed or self.bot.is_legacy_bot:
             return
         if is_operational_guild(interaction.guild_id):
             return

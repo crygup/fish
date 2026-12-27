@@ -40,11 +40,10 @@ RUN python -m playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 
-COPY scripts/fetch_media_fonts.py /tmp/fetch_media_fonts.py
-RUN python /tmp/fetch_media_fonts.py \
+COPY src/files/fonts/fetch_media_fonts.py /opt/fishie/fonts/fetch_media_fonts.py
+RUN python /opt/fishie/fonts/fetch_media_fonts.py \
         --destination "${FISHIE_EFFECT_FONT_ROOT}" \
-    && chmod -R a=rX /opt/fishie/fonts \
-    && rm /tmp/fetch_media_fonts.py
+    && chmod -R a=rX /opt/fishie/fonts
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends tesseract-ocr libgomp1 \

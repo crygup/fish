@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Mapping
 from io import BytesIO
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeGuard
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import aiohttp
@@ -514,7 +514,7 @@ class MediaConverter(commands.Converter[str]):
         self.gif_limit = gif_limit
 
     @staticmethod
-    def _is_media_url(url: object) -> bool:
+    def _is_media_url(url: object) -> TypeGuard[str]:
         return isinstance(url, str) and url.startswith(("http://", "https://"))
 
     @staticmethod
@@ -557,14 +557,9 @@ class MediaConverter(commands.Converter[str]):
 
     @classmethod
     def _attachment_url(cls, attachment: object) -> str | None:
-        if isinstance(attachment, Mapping):
-            url = attachment.get("url")
-            content_type = attachment.get("content_type")
-            filename = attachment.get("filename", "")
-        else:
-            url = getattr(attachment, "url", None)
-            content_type = getattr(attachment, "content_type", None)
-            filename = getattr(attachment, "filename", "")
+        url = cls._message_value(attachment, "url")
+        content_type = cls._message_value(attachment, "content_type")
+        filename = cls._message_value(attachment, "filename", "")
         if (
             cls._is_media_url(url)
             and isinstance(content_type, str)
@@ -588,12 +583,9 @@ class MediaConverter(commands.Converter[str]):
             if not isinstance(values, (list, tuple)):
                 return
             for attachment in values:
-                if isinstance(attachment, Mapping):
-                    key = attachment.get("id") or attachment.get("url")
-                else:
-                    key = getattr(attachment, "id", None) or getattr(
-                        attachment, "url", None
-                    )
+                key = cls._message_value(attachment, "id") or cls._message_value(
+                    attachment, "url"
+                )
                 if key is None:
                     key = id(attachment)
                 if key in seen:
@@ -688,12 +680,7 @@ class MediaConverter(commands.Converter[str]):
         for sticker in cls._message_sequence(
             cls._message_value(message, "stickers", ())
         ):
-            url = (
-                sticker.get("url")
-                if isinstance(sticker, Mapping)
-                else getattr(sticker, "url", None)
-            )
-            add(url)
+            add(cls._message_value(sticker, "url"))
 
         if include_snapshots:
             for snapshot in cls._message_snapshots(message):
@@ -748,15 +735,33 @@ class MediaConverter(commands.Converter[str]):
                     return url
         return None
 
+    @staticmethod
+    async def reply_message(ctx: commands.Context) -> discord.Message | None:
+        """Resolve only this reply, never a nearby message in the channel."""
+        ref = ctx.message.reference
+        if not ref or not ref.message_id or ref.channel_id != ctx.channel.id:
+            return None
+        source = ref.resolved
+        if source is None:
+            try:
+                source = await ctx.fetch_message(ref.message_id)
+            except discord.HTTPException:
+                return None
+        if (
+            not isinstance(source, discord.Message)
+            or source.channel.id != ctx.channel.id
+            or source.id != ref.message_id
+        ):
+            return None
+        ref.resolved = source
+        return source
+
     async def message_media(self, ctx: Context, message: object) -> str | None:
         if not self._message_attachments(message):
             # A Discord embed is often just the video's cover, not the post.
             source = await self._message_content_media_url(ctx, message)
             if source:
                 return source
-            page = self.message_gif_page(message)
-            if page:
-                return await resolve_gif_page(ctx, page, gif_limit=self.gif_limit)
         return self._message_media_url(message)
 
     async def _message_content_media_url(
@@ -907,6 +912,7 @@ class LastfmConverter(_AccountConverter):
 
 _LETTERBOXD_HOSTS = {"letterboxd.com", "www.letterboxd.com"}
 _BOXD_HOSTS = {"boxd.it", "www.boxd.it"}
+_LETTERBOXD_LINK_ERROR = "Use the full Letterboxd profile link."
 _LETTERBOXD_REDIRECTS = {301, 302, 303, 307, 308}
 _LETTERBOXD_USERNAME_RE = re.compile(r"^[a-zA-Z0-9_\-]{2,30}$")
 
@@ -944,14 +950,10 @@ async def normalize_letterboxd(ctx: Context, argument: str) -> str:
         parsed = urlsplit(value)
         port = parsed.port
     except ValueError as error:
-        raise commands.BadArgument(
-            "Invalid Letterboxd profile. Use a username, profile URL, or boxd.it link."
-        ) from error
+        raise commands.BadArgument(LetterboxdConverter.regex_error) from error
     if parsed.scheme or parsed.netloc:
         if parsed.scheme not in {"http", "https"}:
-            raise commands.BadArgument(
-                "Invalid Letterboxd profile. Use a username, profile URL, or boxd.it link."
-            )
+            raise commands.BadArgument(LetterboxdConverter.regex_error)
         if profile := _letterboxd_profile_from_url(value):
             return profile
 
@@ -962,9 +964,7 @@ async def normalize_letterboxd(ctx: Context, argument: str) -> str:
             or parsed.password
             or port is not None
         ):
-            raise commands.BadArgument(
-                "Invalid Letterboxd profile. Use a username, profile URL, or boxd.it link."
-            )
+            raise commands.BadArgument(LetterboxdConverter.regex_error)
 
         current = value
         for _ in range(5):
@@ -972,16 +972,12 @@ async def normalize_letterboxd(ctx: Context, argument: str) -> str:
                 parsed = urlsplit(current)
                 port = parsed.port
             except ValueError as error:
-                raise commands.BadArgument(
-                    "The short link must redirect to a Letterboxd user profile."
-                ) from error
+                raise commands.BadArgument(_LETTERBOXD_LINK_ERROR) from error
             host = (parsed.hostname or "").lower().rstrip(".")
             if host in _LETTERBOXD_HOSTS and port is None:
                 if profile := _letterboxd_profile_from_url(current):
                     return profile
-                raise commands.BadArgument(
-                    "The link must point to a Letterboxd user profile."
-                )
+                raise commands.BadArgument(_LETTERBOXD_LINK_ERROR)
             if (
                 host not in _BOXD_HOSTS
                 or parsed.scheme not in {"http", "https"}
@@ -989,9 +985,7 @@ async def normalize_letterboxd(ctx: Context, argument: str) -> str:
                 or parsed.password
                 or port is not None
             ):
-                raise commands.BadArgument(
-                    "The short link must redirect to a Letterboxd user profile."
-                )
+                raise commands.BadArgument(_LETTERBOXD_LINK_ERROR)
             try:
                 async with ctx.bot.session.get(
                     current,
@@ -999,24 +993,14 @@ async def normalize_letterboxd(ctx: Context, argument: str) -> str:
                     timeout=aiohttp.ClientTimeout(total=10),
                 ) as response:
                     if response.status not in _LETTERBOXD_REDIRECTS:
-                        raise commands.BadArgument(
-                            "The short link must redirect to a Letterboxd user profile."
-                        )
+                        raise commands.BadArgument(_LETTERBOXD_LINK_ERROR)
                     location = response.headers.get("Location")
-            except commands.BadArgument:
-                raise
             except (aiohttp.ClientError, asyncio.TimeoutError) as error:
-                raise commands.BadArgument(
-                    "Could not resolve the Letterboxd short link. Try the full profile URL."
-                ) from error
+                raise commands.BadArgument(_LETTERBOXD_LINK_ERROR) from error
             if not location:
-                raise commands.BadArgument(
-                    "The short link did not point to a Letterboxd user profile."
-                )
+                raise commands.BadArgument(_LETTERBOXD_LINK_ERROR)
             current = urljoin(current, location)
-        raise commands.BadArgument(
-            "The Letterboxd short link redirected too many times."
-        )
+        raise commands.BadArgument(_LETTERBOXD_LINK_ERROR)
 
     return _letterboxd_username(value)
 
@@ -1025,33 +1009,26 @@ class LetterboxdConverter(_AccountConverter):
     column = "letterboxd"
     site_name = "Letterboxd"
     regex = _LETTERBOXD_USERNAME_RE
-    regex_error = "Invalid Letterboxd username. Must be 2-30 characters (letters, numbers, underscores, hyphens)."
+    regex_error = "Use a Letterboxd username or profile link."
 
     async def convert(self, ctx: Context, argument: str) -> str:
         if isinstance(argument, (discord.User, discord.Member)):
-            row = await ctx.bot.pool.fetchrow(
-                'SELECT "letterboxd" FROM accounts WHERE user_id = $1',
-                argument.id,
-            )
-            if row and row["letterboxd"]:
-                return row["letterboxd"]
-            raise commands.BadArgument(
-                f"**{argument.display_name}** has no linked Letterboxd account. "
-                "Use `fish accounts` to connect it."
-            )
-        try:
-            user = await commands.UserConverter().convert(ctx, argument)
-        except commands.UserNotFound:
-            return await normalize_letterboxd(ctx, argument)
+            user = argument
+        else:
+            try:
+                user = await commands.UserConverter().convert(ctx, argument)
+            except commands.UserNotFound:
+                return await normalize_letterboxd(ctx, argument)
+
         row = await ctx.bot.pool.fetchrow(
             'SELECT "letterboxd" FROM accounts WHERE user_id = $1', user.id
         )
         if row and row["letterboxd"]:
             return row["letterboxd"]
-        raise commands.BadArgument(
-            f"**{user.display_name}** has no linked Letterboxd account. "
-            "Use `fish accounts` to connect it."
-        )
+        if user.id == ctx.author.id:
+            raise commands.BadArgument("Link your Letterboxd with `fish accounts`.")
+        name = discord.utils.escape_markdown(discord.utils.escape_mentions(user.display_name))
+        raise commands.BadArgument(f"**{name}** hasn’t linked Letterboxd.")
 
 
 class SteamConverter(_AccountConverter):
@@ -1063,21 +1040,15 @@ class SteamConverter(_AccountConverter):
     )
 
     async def convert(self, ctx: Context, argument: str) -> str:
-        # If argument is already a User/Member (slash command pre-conversion).
         if isinstance(argument, (discord.User, discord.Member)):
-            row = await ctx.bot.pool.fetchrow(
-                "SELECT steam FROM accounts WHERE user_id = $1", argument.id
-            )
-            if row and row["steam"]:
-                return row["steam"]
-            raise commands.BadArgument(
-                f"**{argument.display_name}** has no linked Steam account. "
-                "Use `fish accounts` to connect it."
-            )
+            user = argument
+        else:
+            try:
+                user = await commands.UserConverter().convert(ctx, argument)
+            except commands.UserNotFound:
+                user = None
 
-        # Try to parse as Discord user mention/ID.
-        try:
-            user = await commands.UserConverter().convert(ctx, argument)
+        if user is not None:
             row = await ctx.bot.pool.fetchrow(
                 "SELECT steam FROM accounts WHERE user_id = $1", user.id
             )
@@ -1087,8 +1058,6 @@ class SteamConverter(_AccountConverter):
                 f"**{user.display_name}** has no linked Steam account. "
                 "Use `fish accounts` to connect it."
             )
-        except commands.UserNotFound:
-            pass
 
         from .regexes import STEAM_ID64_RE, STEAM_URL_RE
 
@@ -1118,8 +1087,6 @@ class SteamConverter(_AccountConverter):
 
 
 class SteamGroupConverter(commands.Converter[str]):
-    """Resolves a Discord user (for linked account) or raw Steam group input."""
-
     async def convert(self, ctx: Context, argument: str) -> str:
         from .regexes import STEAM_GROUP_URL_RE
 
