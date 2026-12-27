@@ -4,15 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import random
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import discord
 from discord.ext import commands
 
-from core.currency import EVERYTHING_AMOUNT, CoinAmountError, parse_coin_amount
 from extensions.fun.bot_participants import bot_names, bot_wagers
+from services.economy.games import LOBBY_SEATS
+from services.economy.wallet import (
+    EVERYTHING_AMOUNT,
+    CoinAmountError,
+    InsufficientFunds,
+    InvalidAmount,
+    parse_coin_amount,
+)
+from services.rows import row_value as _row_value
 from utils import get_or_fetch_user
 from utils.emojis import race_animals, race_blue_square
 
@@ -20,10 +29,12 @@ if TYPE_CHECKING:
     from core import Fishie
     from extensions.context import Context
 
+    from .luckyroll import LuckyRollGame, LuckyRollParticipant
+
 
 RACE_ROWS = 5
 RACE_COLUMNS = 6
-RACE_MAX_PLAYERS = 5
+RACE_MAX_PLAYERS = LOBBY_SEATS["sea_animal_race"]
 RACE_LOBBY_TIMEOUT = 60.0
 RACE_TICK_SECONDS = 1.5
 RACE_MIN_BID = 10
@@ -44,7 +55,6 @@ class RaceParticipant:
     bot_wager: int = 0
     position: int = 0
     alive: bool = True
-    winner: bool = False
     fainted: bool = False
     # Racing emoji ownership is resolved when a participant joins and again
     # when bots are filled into the lobby.  Keep the resolved value on the
@@ -59,6 +69,8 @@ class RaceParticipant:
     # lane or to a Fishie bot either.
     reserved_sea_animal_keys: set[tuple[str, int | str]] = field(default_factory=set)
     racing_emoji_loaded: bool = False
+    wager_id: int | None = None
+    pending_bid: int | None = None
 
     @property
     def display_animal(self) -> str:
@@ -81,25 +93,164 @@ class RaceGame:
     cancelled: bool = False
     winner: RaceParticipant | None = None
     pool: int = 0
-    tick_count: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    settled: bool = False
+    payout_pending: Callable[[], Awaitable[None]] | None = None
 
 
-def _safe_name(user: object) -> str:
+async def reserve_bid(
+    bot: Fishie,
+    game: RaceGame | LuckyRollGame,
+    player: RaceParticipant | LuckyRollParticipant,
+    source: str,
+) -> str | None:
+    peer = game.players[0].wager_id if game.players else None
+    try:
+        wager = await bot.currency.open_wager(
+            player.user_id, player.wager, source, parent_id=peer
+        )
+    except InsufficientFunds:
+        return "Not enough Coins for that bid."
+    except InvalidAmount as error:
+        return str(error)
+    except (Exception, asyncio.CancelledError) as error:
+        # A dropped commit acknowledgement can leave an extra seat. Never
+        # draw a winner against a pot we could not verify.
+        bot.logger.exception("Unconfirmed %s bid for %s", source, player.user_id)
+        await _cancel_lobby(bot, game)
+        if isinstance(error, asyncio.CancelledError):
+            raise
+        return "I couldn't confirm that bid. The lobby closed."
+    player.wager_id = wager.id
+    return None
+
+
+async def change_bid(
+    bot: Fishie, player: RaceParticipant | LuckyRollParticipant, amount: int
+) -> str | None:
+    if player.wager_id is None:
+        return "That bid isn't active."
+    try:
+        await bot.currency.change_lobby_bid(player.wager_id, player.user_id, amount)
+    except InsufficientFunds:
+        return "Not enough Coins for that bid."
+    except InvalidAmount as error:
+        return str(error)
+    except (Exception, asyncio.CancelledError) as error:
+        player.pending_bid = amount
+        bot.logger.exception("Unconfirmed bid change for wager %s", player.wager_id)
+        if isinstance(error, asyncio.CancelledError):
+            raise
+        return "I couldn't confirm that change. Please retry."
+    player.pending_bid = None
+    player.wager = amount
+    return None
+
+
+async def resolve_lobby_bid(
+    cog: object, ctx: Context, amount: object, *, default: int, minimum: int
+) -> int | None:
+    resolver = getattr(cog, "_resolve_coin_amount", None)
+    if callable(resolver):
+        bid, stop = await cast(Any, resolver)(
+            ctx, amount, default=default, minimum=minimum
+        )
+        return None if stop else bid
+
+    # A standalone lobby host has no wallet prompt for "everything".
+    try:
+        parsed = parse_coin_amount(default if amount is None else amount)
+        if isinstance(parsed, str):
+            raise CoinAmountError("A wallet is required for everything.")
+        return parsed
+    except (TypeError, ValueError):
+        await ctx.send(
+            "Enter a valid Coin wager.",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return None
+
+
+async def credit_lobby(bot: Fishie, game: RaceGame | LuckyRollGame) -> bool:
+    outcomes = {
+        player.wager_id: game.pool if player is game.winner else 0
+        for player in game.players
+        if not player.is_bot and player.wager_id is not None
+    }
+    try:
+        return await bot.currency.settle_lobby(outcomes)
+    except Exception:
+        bot.logger.exception("Could not confirm lobby result: %s", list(outcomes))
+        return False
+
+
+async def _cancel_lobby(bot: Fishie, game: RaceGame | LuckyRollGame) -> bool:
+    game.cancelled = True
+    if game.view is not None:
+        game.view.stop()
+    refunded = True
+    for player in game.players:
+        if not player.is_bot and player.wager and await change_bid(bot, player, 0):
+            refunded = False
+    return refunded
+
+
+async def bids_ready(bot: Fishie, game: RaceGame | LuckyRollGame) -> bool:
+    """Resolve ambiguous bid edits before calculating the pot."""
+    for index in reversed(range(len(game.players))):
+        player = game.players[index]
+        if player.pending_bid is None:
+            continue
+        if await change_bid(bot, player, player.pending_bid):
+            await _cancel_lobby(bot, game)
+            if game.view is not None and game.message is not None:
+                game.view.refresh()
+                await game.message.edit(
+                    view=game.view, allowed_mentions=discord.AllowedMentions.none()
+                )
+            return False
+        if not player.wager:
+            game.players.pop(index)
+    return not game.cancelled
+
+
+async def refund_lobby(bot: Fishie, game: RaceGame | LuckyRollGame) -> bool:
+    """Finish the chosen payout or return outstanding bids, never both."""
+    async with game.lock:
+        if game.finished:
+            if game.payout_pending is not None:
+                await game.payout_pending()
+                if game.settled and game.view is not None and game.message is not None:
+                    game.view.refresh()
+                    try:
+                        await game.message.edit(
+                            view=game.view,
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                    except discord.HTTPException:
+                        pass
+            return game.payout_pending is None
+        return await _cancel_lobby(bot, game)
+
+
+def participant_name(user: object) -> str:
     return str(
         getattr(user, "name", None) or getattr(user, "display_name", None) or "User"
     )
 
 
-def _row_value(row: object, key: str, default: Any = None) -> Any:
-    """Read a value from an asyncpg record or a normal mapping safely."""
-
-    if isinstance(row, Mapping):
-        return row.get(key, default)
-    try:
-        return row[key]  # type: ignore[index]
-    except (KeyError, IndexError, TypeError):
-        return getattr(row, key, default)
+async def lobby_rankings(bot: Fishie, rows: list[Any]) -> list[str]:
+    lines = []
+    for index, row in enumerate(rows, 1):
+        try:
+            user = await get_or_fetch_user(bot, int(row["user_id"]))
+        except discord.HTTPException:
+            user = None
+        name = participant_name(user) if user else str(row["user_id"])
+        lines.append(
+            f"**#{index} {discord.utils.escape_markdown(name)}** · {int(row['wins']):,} wins"
+        )
+    return lines
 
 
 def _racing_emoji_from_row(
@@ -226,6 +377,8 @@ class SeaAnimalRaceView(discord.ui.LayoutView):
         if self.game.cancelled:
             return "## Sea Animal Race\nThe race was cancelled."
         if self.game.finished:
+            if self.game.payout_pending is not None:
+                return "## Sea Animal Race\nWinner payout not confirmed. Retry the game command to check it."
             winner = self.game.winner
             result = (
                 f"{winner.display_animal} **{winner.name}** wins!"
@@ -323,6 +476,27 @@ class SeaAnimalRaceView(discord.ui.LayoutView):
             await self.cog._begin_race(self.game)
 
 
+async def parse_bid_edit(
+    interaction: discord.Interaction, value: str, minimum: int
+) -> int | None:
+    try:
+        parsed = parse_coin_amount(value)
+        if parsed == EVERYTHING_AMOUNT:
+            raise CoinAmountError(
+                "Use a numeric bid here; use the command with `everything` "
+                "to confirm bidding your full wallet."
+            )
+        amount = int(parsed)
+        if amount < minimum:
+            raise CoinAmountError(f"Bids must be at least {minimum:,} Coins.")
+        return amount
+    except CoinAmountError as error:
+        await interaction.response.send_message(
+            str(error), ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+        return None
+
+
 class RaceBidModal(discord.ui.Modal, title="Edit race bid"):
     bid = discord.ui.TextInput(
         label="Bid amount",
@@ -344,29 +518,9 @@ class RaceBidModal(discord.ui.Modal, title="Edit race bid"):
         self.bid.default = str(current_bid)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        try:
-            parsed = parse_coin_amount(str(self.bid.value))
-            if parsed == EVERYTHING_AMOUNT:
-                raise CoinAmountError(
-                    "Use a numeric bid here; use the command with `everything` "
-                    "to confirm bidding your full wallet."
-                )
-            amount = int(parsed)
-        except CoinAmountError as error:
-            await interaction.response.send_message(
-                str(error),
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        if amount < RACE_MIN_BID:
-            await interaction.response.send_message(
-                "Bids must be at least 10 Coins.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        await self.cog._edit_bid(interaction, self.game, amount)
+        amount = await parse_bid_edit(interaction, str(self.bid.value), RACE_MIN_BID)
+        if amount is not None:
+            await self.cog._edit_bid(interaction, self.game, amount)
 
 
 class SeaAnimalRaceCommands:
@@ -390,21 +544,6 @@ class SeaAnimalRaceCommands:
         """Show Sea Animal Race wins, losses, earnings, and faints."""
 
         await self._send_race_stats(ctx, user)
-
-    async def _reserve_race_wager(self, user_id: int, amount: int) -> bool:
-        try:
-            await self.bot.currency.debit(user_id, amount, "sea_animal_race_wager")
-        except Exception:
-            return False
-        return True
-
-    async def _refund_race_wager(self, user_id: int, amount: int) -> bool:
-        try:
-            await self.bot.currency.credit(user_id, amount, "sea_animal_race_refund")
-            return True
-        except Exception:
-            self.bot.logger.exception("Failed to refund a Sea Animal Race wager")
-            return False
 
     def _participant_for(self, game: RaceGame, user_id: int) -> RaceParticipant | None:
         return next(
@@ -567,78 +706,81 @@ class SeaAnimalRaceCommands:
             return
         channel_id = int(ctx.channel.id)
         current = self._race_games.get(channel_id)
-        if current is not None and not current.finished and not current.cancelled:
+        if current is not None and (
+            (not current.finished and not current.cancelled)
+            or (current.race_task is not None and not current.race_task.done())
+        ):
             await ctx.send(
                 "There is already a Sea Animal Race in this channel.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        resolver = getattr(self, "_resolve_coin_amount", None)
-        if callable(resolver):
-            bid, stop = await cast(Any, resolver)(
-                ctx,
-                amount,
-                default=RACE_DEFAULT_BID,
-                minimum=RACE_MIN_BID,
-            )
-            if stop or bid is None:
-                return
-        else:
-            # Keep this mixin usable in lightweight tests/extensions that do
-            # not include Fun's shared resolver.
-            try:
-                from core.currency import CoinAmountError, parse_coin_amount
-
-                parsed = parse_coin_amount(
-                    RACE_DEFAULT_BID if amount is None else amount
-                )
-                if isinstance(parsed, str):
-                    raise CoinAmountError("A wallet is required for everything.")
-                bid = int(parsed)
-            except (CoinAmountError, TypeError, ValueError):
+        if current is not None and (
+            current.payout_pending
+            or current.cancelled
+            and any(p.wager for p in current.players if not p.is_bot)
+        ):
+            if await refund_lobby(self.bot, current):
                 await ctx.send(
-                    "Enter a valid Coin wager.",
-                    allowed_mentions=discord.AllowedMentions.none(),
+                    "The previous payment is confirmed. Run the command again for a new game."
                 )
-                return
+            else:
+                await ctx.send(
+                    "The previous payment is still pending. Please try again later."
+                )
+            return
+        bid = await resolve_lobby_bid(
+            self, ctx, amount, default=RACE_DEFAULT_BID, minimum=RACE_MIN_BID
+        )
+        if bid is None:
+            return
         if bid < RACE_MIN_BID:
             await ctx.send(
                 f"Bids must be at least {RACE_MIN_BID:,} Coins.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        if not await self._reserve_race_wager(ctx.author.id, bid):
-            await ctx.send(
-                "You do not have enough Coins for that bid.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+        # The amount prompt can yield to another lobby or a cog unload.
+        if getattr(self, "_lobbies_closed", False):
+            return
+        if self._race_games.get(channel_id) is not current:
+            await ctx.send("The lobby changed. Please try again.")
             return
         participant = RaceParticipant(
-            ctx.author.id,
-            _safe_name(ctx.author),
-            race_blue_square,
-            bid,
+            ctx.author.id, participant_name(ctx.author), race_blue_square, bid
         )
         game = RaceGame(
-            ctx,
-            ctx.author.id,
-            channel_id,
-            ctx.guild.id if ctx.guild else None,
-            players=[participant],
+            ctx, ctx.author.id, channel_id, ctx.guild.id if ctx.guild else None
         )
-        await self._assign_racing_emojis(game)
         self._race_games[channel_id] = game
-        view = SeaAnimalRaceView(self, game)
-        game.view = view
         try:
-            game.message = await ctx.send(
-                view=view, allowed_mentions=discord.AllowedMentions.none()
-            )
-        except Exception:
-            self._race_games.pop(channel_id, None)
-            await self._refund_race_wager(ctx.author.id, bid)
+            async with game.lock:
+                error = await reserve_bid(
+                    self.bot, game, participant, "sea_animal_race"
+                )
+                if error:
+                    if self._race_games.get(channel_id) is game:
+                        self._race_games.pop(channel_id)
+                    await ctx.send(
+                        error,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                    return
+                game.players.append(participant)
+                await self._assign_racing_emojis(game)
+                if game.cancelled:
+                    return
+                game.view = SeaAnimalRaceView(self, game)
+                game.message = await ctx.send(
+                    view=game.view, allowed_mentions=discord.AllowedMentions.none()
+                )
+                if not game.cancelled:
+                    game.lobby_task = asyncio.create_task(self._lobby_timer(game))
+        except (Exception, asyncio.CancelledError):
+            refunded = await refund_lobby(self.bot, game)
+            if refunded and self._race_games.get(channel_id) is game:
+                self._race_games.pop(channel_id)
             raise
-        game.lobby_task = asyncio.create_task(self._lobby_timer(game))
 
     async def _lobby_timer(self, game: RaceGame) -> None:
         try:
@@ -648,6 +790,8 @@ class SeaAnimalRaceCommands:
             return
         except Exception:
             self.bot.logger.exception("Failed to start a Sea Animal Race lobby")
+            if not game.started:
+                await refund_lobby(self.bot, game)
 
     async def _join_race(
         self, interaction: discord.Interaction, game: RaceGame
@@ -674,23 +818,21 @@ class SeaAnimalRaceCommands:
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
-            if not await self._reserve_race_wager(
-                interaction.user.id, RACE_DEFAULT_BID
-            ):
+            participant = RaceParticipant(
+                interaction.user.id,
+                participant_name(interaction.user),
+                race_blue_square,
+                RACE_DEFAULT_BID,
+            )
+            error = await reserve_bid(self.bot, game, participant, "sea_animal_race")
+            if error:
                 await interaction.response.send_message(
-                    "You do not have enough Coins to join.",
+                    error,
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
-            game.players.append(
-                RaceParticipant(
-                    interaction.user.id,
-                    _safe_name(interaction.user),
-                    race_blue_square,
-                    RACE_DEFAULT_BID,
-                )
-            )
+            game.players.append(participant)
             await self._assign_racing_emojis(game)
             game.view.refresh() if game.view else None
             await interaction.response.edit_message(
@@ -716,25 +858,10 @@ class SeaAnimalRaceCommands:
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
-            difference = amount - participant.wager
-            if difference > 0 and not await self._reserve_race_wager(
-                participant.user_id, difference
-            ):
-                await interaction.response.send_message(
-                    "You do not have enough Coins for that bid.",
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+            error = await change_bid(self.bot, participant, amount)
+            if error:
+                await interaction.response.send_message(error, ephemeral=True)
                 return
-            if difference < 0:
-                if not await self._refund_race_wager(participant.user_id, -difference):
-                    await interaction.response.send_message(
-                        "I couldn't update your bid right now. Please try again.",
-                        ephemeral=True,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                    return
-            participant.wager = amount
             if game.view is not None:
                 game.view.refresh()
             await interaction.response.edit_message(
@@ -760,10 +887,17 @@ class SeaAnimalRaceCommands:
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
+            if await change_bid(self.bot, participant, 0):
+                await interaction.response.send_message(
+                    "I couldn't refund your bid. You're still in the lobby.",
+                    ephemeral=True,
+                )
+                return
             game.players.remove(participant)
-            await self._refund_race_wager(participant.user_id, participant.wager)
             if not game.players:
                 game.cancelled = True
+                if self._race_games.get(game.channel_id) is game:
+                    self._race_games.pop(game.channel_id)
                 if game.lobby_task is not None:
                     game.lobby_task.cancel()
                 if game.view is not None:
@@ -771,7 +905,6 @@ class SeaAnimalRaceCommands:
                 await interaction.response.edit_message(
                     view=game.view, allowed_mentions=discord.AllowedMentions.none()
                 )
-                self._race_games.pop(game.channel_id, None)
                 return
             if game.view is not None:
                 game.view.refresh()
@@ -789,6 +922,12 @@ class SeaAnimalRaceCommands:
                         "This race has already started.",
                         ephemeral=True,
                         allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                return
+            if not await bids_ready(self.bot, game):
+                if interaction and not interaction.response.is_done():
+                    await interaction.response.send_message(
+                        "The lobby closed because a refund was pending.", ephemeral=True
                     )
                 return
             if not game.players:
@@ -829,10 +968,13 @@ class SeaAnimalRaceCommands:
                     )
                 )
             await self._assign_racing_emojis(game)
+            if game.cancelled:
+                return
             game.pool = sum(p.wager for p in game.players if not p.is_bot) + sum(
                 p.bot_wager for p in game.players if p.is_bot
             )
             game.started = True
+            game.race_task = asyncio.create_task(self._race_loop(game))
             if game.view is not None:
                 game.view.refresh()
             if interaction is not None:
@@ -848,7 +990,6 @@ class SeaAnimalRaceCommands:
                 await game.message.edit(
                     view=game.view, allowed_mentions=discord.AllowedMentions.none()
                 )
-            game.race_task = asyncio.create_task(self._race_loop(game))
 
     async def _race_loop(self, game: RaceGame) -> None:
         try:
@@ -857,11 +998,8 @@ class SeaAnimalRaceCommands:
                 async with game.lock:
                     if game.finished or game.cancelled:
                         return
-                    game.tick_count += 1
                     alive = [p for p in game.players if p.alive]
-                    solo_human = sum(not p.is_bot for p in alive) == 1 and len(
-                        alive
-                    ) == 1 + sum(p.is_bot for p in alive)
+                    solo_human = sum(not p.is_bot for p in alive) == 1
                     reached: list[RaceParticipant] = []
                     for participant in alive:
                         # Injury is checked only after a successful advance;
@@ -891,12 +1029,8 @@ class SeaAnimalRaceCommands:
                         if winner is not None:
                             for participant in reached:
                                 if participant is winner:
-                                    participant.winner = True
                                     participant.alive = False
-                                elif (
-                                    participant is not winner
-                                    and not participant.fainted
-                                ):
+                                elif not participant.fainted:
                                     participant.position = RACE_COLUMNS - 2
                             game.winner = winner
                             game.finished = True
@@ -917,7 +1051,6 @@ class SeaAnimalRaceCommands:
                         fallback = random.choice(game.players)
                         fallback.fainted = False
                         fallback.alive = False
-                        fallback.winner = True
                         fallback.position = RACE_COLUMNS - 1
                         game.winner = fallback
                         game.finished = True
@@ -933,6 +1066,9 @@ class SeaAnimalRaceCommands:
             return
         except Exception:
             self.bot.logger.exception("Sea Animal Race loop failed")
+        finally:
+            if not game.finished:
+                await refund_lobby(self.bot, game)
 
     async def _break_tie(
         self, contenders: list[RaceParticipant], solo_human: bool
@@ -962,35 +1098,23 @@ class SeaAnimalRaceCommands:
 
     async def _settle_race(self, game: RaceGame) -> None:
         winner = game.winner
-        if winner is None:
+        if game.settled or winner is None:
             return
+        game.payout_pending = partial(self._settle_race, game)
+        if not await credit_lobby(self.bot, game) or game.settled:
+            return
+        game.payout_pending = None
+        game.settled = True
         for participant in game.players:
             if participant.is_bot:
                 continue
-            if participant is winner:
-                await self._credit_race(
-                    participant.user_id, game.pool, "sea_animal_race_win"
-                )
-                await self._record_race_stat(
-                    participant, won=True, fainted=False, earnings=game.pool
-                )
-            else:
-                await self._record_race_stat(
-                    participant,
-                    won=False,
-                    fainted=participant.fainted,
-                    earnings=0,
-                )
-        if game.view is not None:
-            game.view.join.disabled = True
-            game.view.leave.disabled = True
-            game.view.start.disabled = True
-
-    async def _credit_race(self, user_id: int, amount: int, source: str) -> None:
-        try:
-            await self.bot.currency.credit(user_id, amount, source)
-        except Exception:
-            self.bot.logger.exception("Failed to award Sea Animal Race payout")
+            won = winner is participant
+            await self._record_race_stat(
+                participant,
+                won=won,
+                fainted=participant.fainted,
+                earnings=game.pool if won else 0,
+            )
 
     async def _record_race_stat(
         self, participant: RaceParticipant, *, won: bool, fainted: bool, earnings: int
@@ -1047,7 +1171,7 @@ class SeaAnimalRaceCommands:
                 int(row["user_id"]), ctx.author.id
             )
         ]
-        safe = discord.utils.escape_markdown(_safe_name(target))
+        safe = discord.utils.escape_markdown(participant_name(target))
         values = selected or {
             "wins": 0,
             "losses": 0,
@@ -1062,19 +1186,7 @@ class SeaAnimalRaceCommands:
             "### Most wins",
         ]
         if rows:
-            for index, row in enumerate(rows, 1):
-                user_obj = self.bot.get_user(int(row["user_id"]))
-                if user_obj is None:
-                    try:
-                        user_obj = await get_or_fetch_user(
-                            self.bot, int(row["user_id"])
-                        )
-                    except (discord.HTTPException, discord.NotFound):
-                        user_obj = None
-                name = _safe_name(user_obj) if user_obj else str(row["user_id"])
-                lines.append(
-                    f"**#{index} {discord.utils.escape_markdown(name)}** · {int(row['wins']):,} wins"
-                )
+            lines.extend(await lobby_rankings(self.bot, rows))
         else:
             lines.append("No Sea Animal Races have been recorded yet.")
         view = discord.ui.LayoutView(timeout=300)

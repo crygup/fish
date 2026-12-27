@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 import discord
 from discord.ext import commands
 
-from utils import get_or_fetch_user
+from services.history.stats import send_word_game_stats
 
 from .lastletter_stats import (
     award_lastletter_winner_coins,
@@ -270,6 +270,10 @@ class LastLetterCommands:
     bot: Fishie
     _lastletter_games: dict[int, LastLetterGame]
 
+    if TYPE_CHECKING:
+
+        def _currency_tracking_enabled(self, user_id: int) -> bool: ...
+
     @cast(Any, commands.group)(
         name="lastletter",
         aliases=("lastl", "last-letter"),
@@ -335,7 +339,6 @@ class LastLetterCommands:
             guild_id=ctx.guild.id if ctx.guild else None,
             host_id=ctx.author.id,
             players=[LastLetterPlayer(ctx.author.id, _username(ctx.author))],
-            participants=(ctx.author.id,),
         )
         view = LastLetterLobbyView(self, game)
         game.lobby_view = view
@@ -366,13 +369,11 @@ class LastLetterCommands:
             except asyncio.TimeoutError:
                 pass
             await self._begin_lastletter(game)
-        except asyncio.CancelledError:
-            raise
         except Exception:
             self.bot.logger.exception(
                 "LastLetter lobby failed in channel %s", game.channel_id
             )
-            await self._finish_lastletter(game, winner=None, record_results=False)
+            await self._finish_lastletter(game, winner=None)
 
     async def _begin_lastletter(self, game: LastLetterGame) -> None:
         async with game.lock:
@@ -384,7 +385,6 @@ class LastLetterCommands:
                 await self._edit_lastletter_lobby(
                     game,
                     "LastLetter needs at least two players to start.",
-                    remove_view=True,
                 )
                 game.finished = True
                 self._lastletter_games.pop(game.channel_id, None)
@@ -396,20 +396,13 @@ class LastLetterCommands:
             await self._edit_lastletter_lobby(
                 game,
                 f"LastLetter started with **{len(game.players)}** players.",
-                remove_view=True,
             )
         game.task = asyncio.create_task(
             self._run_lastletter(game),
             name=f"lastletter-game-{game.channel_id}",
         )
 
-    async def _edit_lastletter_lobby(
-        self,
-        game: LastLetterGame,
-        status: str,
-        *,
-        remove_view: bool = False,
-    ) -> None:
+    async def _edit_lastletter_lobby(self, game: LastLetterGame, status: str) -> None:
         if game.lobby_message is None:
             return
         embed = self._lastletter_lobby_embed(game)
@@ -417,7 +410,7 @@ class LastLetterCommands:
         try:
             await game.lobby_message.edit(
                 embed=embed,
-                view=None if remove_view else game.lobby_view,
+                view=None,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except (discord.NotFound, discord.HTTPException):
@@ -536,16 +529,12 @@ class LastLetterCommands:
         return prompt, answer
 
     async def _lose_lastletter_life(
-        self,
-        game: LastLetterGame,
-        player: LastLetterPlayer,
-        eliminated: set[int],
+        self, game: LastLetterGame, player: LastLetterPlayer
     ) -> None:
         player.lives -= 1
         self._reset_lastletter_interval(game)
         current_index = game.turn_index
         if player.lives <= 0:
-            eliminated.add(player.user_id)
             game.players.pop(current_index)
             await game.channel.send(
                 f"💀 **{discord.utils.escape_markdown(player.name)}** has lost their "
@@ -558,7 +547,6 @@ class LastLetterCommands:
         game.turn_index = self._next_player_index(game, current_index)
 
     async def _run_lastletter(self, game: LastLetterGame) -> None:
-        eliminated: set[int] = set()
         winner: LastLetterPlayer | None = None
         try:
             while len(game.players) > 1 and not game.finished:
@@ -571,7 +559,7 @@ class LastLetterCommands:
                             await prompt.add_reaction("💔")
                         except (discord.HTTPException, discord.NotFound):
                             pass
-                        await self._lose_lastletter_life(game, player, eliminated)
+                        await self._lose_lastletter_life(game, player)
                         continue
                     try:
                         await prompt.add_reaction("✅")
@@ -595,7 +583,7 @@ class LastLetterCommands:
                         await prompt.add_reaction("💔")
                     except (discord.HTTPException, discord.NotFound):
                         pass
-                    await self._lose_lastletter_life(game, player, eliminated)
+                    await self._lose_lastletter_life(game, player)
                     continue
                 normalized_answer = normalize_lastletter_guess(answer.content)
                 game.used_words.add(normalized_answer)
@@ -608,20 +596,17 @@ class LastLetterCommands:
             if len(game.players) == 1:
                 winner = game.players[0]
             await self._finish_lastletter(game, winner=winner)
-        except asyncio.CancelledError:
-            raise
         except Exception:
             self.bot.logger.exception(
                 "LastLetter game failed in channel %s", game.channel_id
             )
-            await self._finish_lastletter(game, winner=None, record_results=False)
+            await self._finish_lastletter(game, winner=None)
 
     async def _finish_lastletter(
         self,
         game: LastLetterGame,
         *,
         winner: LastLetterPlayer | None,
-        record_results: bool = True,
     ) -> None:
         if game.finished:
             return
@@ -650,21 +635,20 @@ class LastLetterCommands:
                 )
             except Exception:
                 self.bot.logger.exception("Failed to award LastLetter winner")
-        if record_results:
-            for user_id in game.participants:
-                try:
-                    await record_lastletter_result(
-                        self.bot.pool,
-                        user_id,
-                        won=user_id == winner.user_id,
-                        tracking_enabled=self.bot.db_cache.user_game_tracking_enabled(
-                            user_id
-                        ),
-                    )
-                except Exception:
-                    self.bot.logger.exception(
-                        "Failed to record LastLetter result for user %s", user_id
-                    )
+        for user_id in game.participants:
+            try:
+                await record_lastletter_result(
+                    self.bot.pool,
+                    user_id,
+                    won=user_id == winner.user_id,
+                    tracking_enabled=self.bot.db_cache.user_game_tracking_enabled(
+                        user_id
+                    ),
+                )
+            except Exception:
+                self.bot.logger.exception(
+                    "Failed to record LastLetter result for user %s", user_id
+                )
         await game.channel.send(
             f"🏆 **{discord.utils.escape_markdown(winner.name)}** won LastLetter!\n"
             f"-# {awarded:,} Coins added to their wallet.",
@@ -676,57 +660,7 @@ class LastLetterCommands:
         ctx: Context,
         user: discord.User,
     ) -> None:
-        visible = ctx.bot.db_cache.game_history_visible_to(user.id, ctx.author.id)
-        selected = None
-        if visible:
-            selected = await ctx.bot.pool.fetchrow(
-                "SELECT wins, losses FROM lastletter_stats WHERE user_id = $1",
-                user.id,
-            )
-        rows = await ctx.bot.pool.fetch(
-            "SELECT user_id, wins, losses FROM lastletter_stats "
-            "ORDER BY wins DESC, losses ASC, updated_at ASC, user_id ASC LIMIT 5"
-        )
-        rows = [
-            row
-            for row in rows
-            if ctx.bot.db_cache.game_history_visible_to(
-                int(row["user_id"]), ctx.author.id
-            )
-        ]
-        name = discord.utils.escape_markdown(
-            discord.utils.escape_mentions(getattr(user, "name", str(user.id)))
-        )
-        wins = int(selected["wins"]) if selected is not None else 0
-        losses = int(selected["losses"]) if selected is not None else 0
-        lines = [
-            f"## LastLetter stats for {name}",
-            f"**Wins:** {wins:,} · **Losses:** {losses:,}",
-            "### Most wins",
-        ]
-        if rows:
-            for index, row in enumerate(rows, start=1):
-                listed_user = await get_or_fetch_user(ctx.bot, int(row["user_id"]))
-                listed_name = getattr(listed_user, "name", None) or str(row["user_id"])
-                safe_name = discord.utils.escape_markdown(
-                    discord.utils.escape_mentions(listed_name)
-                )
-                lines.append(
-                    f"**#{index} {safe_name}** · "
-                    f"{int(row['wins']):,} wins · {int(row['losses']):,} losses"
-                )
-        else:
-            lines.append("No LastLetter games have been recorded yet.")
-        embed = discord.Embed(
-            title="LastLetter stats",
-            description="\n".join(lines),
-            color=ctx.bot.embedcolor,
-        )
-        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-
-    def _currency_tracking_enabled(self, user_id: int) -> bool:
-        checker = getattr(self.bot.db_cache, "user_currency_tracking_enabled", None)
-        return bool(checker(user_id)) if callable(checker) else True
+        await send_word_game_stats(ctx, user, "lastletter")
 
     def _stop_lastletter_games(self) -> None:
         for game in getattr(self, "_lastletter_games", {}).values():

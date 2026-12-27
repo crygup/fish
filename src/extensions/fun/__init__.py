@@ -1,34 +1,31 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import random
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timezone
 from io import BytesIO
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import discord
 import psutil
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core.currency import (
+from services.economy.currency import CurrencyService, award_daily_capped_coins
+from services.economy.wallet import (
     COIN_AMOUNT_DESCRIPTION,
     EVERYTHING_AMOUNT,
-    MAX_WAGER_PAYOUT,
     OPTIONAL_COIN_AMOUNT_DESCRIPTION,
     BalanceOverflow,
     CoinAmountError,
-    CurrencyService,
+    CurrencyError,
     InsufficientFunds,
     InvalidAmount,
-    award_daily_capped_coins,
     parse_coin_amount,
 )
-from core.handoff import is_legacy_instance
 from utils import get_or_fetch_user, to_image
 from utils.paths import FILES_ROOT
 
@@ -36,6 +33,7 @@ from .about import About
 from .birthday import BirthdayCommands
 from .blackjack import BlackjackCommands, BlackjackGame, BlackjackView
 from .burger import BurgerCommands
+from .click_reef import ClickReefCommands
 from .connectfour import (
     ConnectFourChallengeView,
     ConnectFourController,
@@ -46,12 +44,14 @@ from .crash import (
     CRASH_CASHOUT_ALIASES,
     CRASH_GAME_TIMEOUT,
     CRASH_MAX_BID,
+    CRASH_MAX_MULTIPLIER,
     CRASH_MIN_BID,
     CRASH_TICK_SECONDS,
     CrashGame,
     CrashView,
 )
 from .game_2048 import Game2048, Game2048View, highest_tile
+from .howlongtobeat import HowLongToBeat
 from .lastletter import LastLetterCommands, LastLetterGame
 from .library_uploads import (
     LibraryUploadsPageSource,
@@ -69,7 +69,7 @@ from .lightsout import (
 )
 from .luckyroll import LuckyRollCommands
 from .memory import MemoryGame, MemoryView
-from .mines import MAX_BOMBS, MIN_BOMBS, MinesGame, MinesView
+from .mines import CELL_COUNT, MAX_BOMBS, MIN_BOMBS, MinesGame, MinesView, mines_payout
 from .minigames import (
     COLOR_MEMORIZE_DIFFICULTIES,
     COLOR_MEMORIZE_EMOJIS,
@@ -90,12 +90,20 @@ from .pvp import (
     DuelChoiceView,
     account_age_message,
     account_is_old_enough,
+    guard_game_start,
     parse_duel_arguments,
 )
 from .race import SeaAnimalRaceCommands
 from .reactions import ReactionStats
 from .slots import SlotsCommands
 from .social import SocialCommands
+from .solo_wagers import (
+    cash_out_streak,
+    finish_streak,
+    refund_start,
+    reserve_streak,
+    settle_solo,
+)
 from .streak_games import (
     GAME_MAX_BID,
     GAME_MIN_BID,
@@ -182,13 +190,29 @@ class PhoneLogEntry:
     content: str
 
 
-class PhoneConsentView(discord.ui.View):
+class _PhonePrompt(discord.ui.View):
+    message: discord.Message | None = None
+
+    def disable_all(self) -> None:
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
+
+    async def on_timeout(self) -> None:
+        self.disable_all()
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+
+class PhoneConsentView(_PhonePrompt):
     def __init__(self, cog: Fun, user_id: int):
         super().__init__(timeout=60)
         self.cog = cog
         self.user_id = user_id
         self.result: bool | None = None
-        self.message: discord.Message | None = None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.user_id:
@@ -197,11 +221,6 @@ class PhoneConsentView(discord.ui.View):
             "This consent prompt belongs to another user.", ephemeral=True
         )
         return False
-
-    def disable_all(self) -> None:
-        for item in self.children:
-            if isinstance(item, discord.ui.Button):
-                item.disabled = True
 
     async def _submit(
         self,
@@ -239,21 +258,12 @@ class PhoneConsentView(discord.ui.View):
     ) -> None:
         await self._submit(interaction, False)
 
-    async def on_timeout(self) -> None:
-        self.disable_all()
-        if self.message is not None:
-            try:
-                await self.message.edit(view=self)
-            except discord.HTTPException:
-                pass
 
-
-class PhoneReportView(discord.ui.View):
+class PhoneReportView(_PhonePrompt):
     def __init__(self, cog: Fun, connection: PhoneConnection):
         super().__init__(timeout=300)
         self.cog = cog
         self.connection = connection
-        self.message: discord.Message | None = None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id in self.connection.user_ids:
@@ -262,11 +272,6 @@ class PhoneReportView(discord.ui.View):
             "Only someone who was in this call can report it.", ephemeral=True
         )
         return False
-
-    def disable_all(self) -> None:
-        for item in self.children:
-            if isinstance(item, discord.ui.Button):
-                item.disabled = True
 
     @discord.ui.button(label="Report conversation", style=discord.ButtonStyle.red)
     async def report(
@@ -287,14 +292,6 @@ class PhoneReportView(discord.ui.View):
         else:
             content = "This phone call has already been reported."
         await interaction.response.edit_message(content=content, view=self)
-
-    async def on_timeout(self) -> None:
-        self.disable_all()
-        if self.message is not None:
-            try:
-                await self.message.edit(view=self)
-            except discord.HTTPException:
-                pass
 
 
 class ClickView(discord.ui.LayoutView):
@@ -350,7 +347,10 @@ PHONE_LOG_MAX_BYTES = 200_000
 GAMES_HELP_COMMANDS = frozenset(
     {
         "game",
+        "hltb",
+        "bid",
         "click",
+        "old-click",
         "dice",
         "8ball",
         "2048",
@@ -383,7 +383,74 @@ GAMES_HELP_COMMANDS = frozenset(
 )
 
 
+def _duel_arguments(
+    user: discord.User | None, amount: str | None
+) -> tuple[object, ...]:
+    return tuple(value for value in (user, amount) if value is not None)
+
+
+async def _can_challenge(
+    ctx: Context, user: discord.abc.User, amount: int | None, game_name: str
+) -> bool:
+    if user.id == ctx.author.id:
+        await ctx.send(f"You cannot play {game_name} against yourself.")
+    elif user.bot:
+        await ctx.send(f"You cannot challenge another bot to {game_name}.")
+    elif not account_is_old_enough(ctx.author):
+        await ctx.send(account_age_message(ctx.author))
+    elif not account_is_old_enough(user):
+        await ctx.send(account_age_message(user))
+    elif amount is not None and amount < DUEL_MIN_BID:
+        await ctx.send(
+            f"Player bids must be at least **{DUEL_MIN_BID:,} Coins**.",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    else:
+        return True
+    return False
+
+
+async def _duel_stakes(
+    cog: Fun,
+    player_ids: tuple[int, int],
+    stakes: tuple[int, int] | None,
+    interaction: discord.Interaction,
+    *,
+    suppress_mentions: bool = False,
+) -> dict[int, int] | None:
+    """Return an empty mapping for free play or None if either bid is rejected."""
+    if stakes is None:
+        return {}
+    if len(stakes) != 2 or any(int(stake) < DUEL_MIN_BID for stake in stakes):
+        message = f"Each player bid must be at least {DUEL_MIN_BID:,} Coins."
+    elif not all(cog._currency_tracking_enabled(user_id) for user_id in player_ids):
+        message = "Both players must have currency tracking enabled to place a bid."
+    else:
+        return {
+            int(player_ids[0]): int(stakes[0]),
+            int(player_ids[1]): int(stakes[1]),
+        }
+    if suppress_mentions:
+        await interaction.followup.send(
+            message, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+    else:
+        await interaction.followup.send(message, ephemeral=True)
+    return None
+
+
+def _duel_edit_options(
+    interaction: discord.Interaction, attachments: list[discord.File] | None = None
+) -> dict[str, Any]:
+    # Only classic challenge messages need clearing when switching to Components V2.
+    flags = getattr(interaction.message, "flags", None)
+    if getattr(flags, "components_v2", False):
+        return {"attachments": attachments} if attachments is not None else {}
+    return {"content": None, "embed": None, "attachments": attachments or []}
+
+
 class Fun(
+    ClickReefCommands,
     UploadCommands,
     PostCommands,
     VideoCommands,
@@ -408,6 +475,7 @@ class Fun(
     def __init__(self, bot: Fishie):
         super().__init__()
         self.bot = bot
+        self._hltb = HowLongToBeat()
         for command in self.__cog_commands__:
             if command.name in GAMES_HELP_COMMANDS:
                 command.extras["help_category"] = "Games"
@@ -438,13 +506,14 @@ class Fun(
         # IDs.  They are kept separate from the solo house games so either
         # mode may evolve without changing the legacy model/API.
         self._blackjack_duels: dict[frozenset[int], BlackjackGame] = {}
-        self._blackjack_duel_wagers: dict[frozenset[int], dict[int, list[int]]] = {}
+        self._blackjack_duel_wagers: dict[frozenset[int], dict[int, int]] = {}
         self._crash_games: dict[int, CrashGame] = {}
         self._pvp_duels: dict[frozenset[int], DuelChoiceView] = {}
         # Clicks are intentionally batched.  The click board is a high-volume
         # interaction and writing four counter tables (plus a currency reward)
         # for every button press needlessly contends with normal commands.
         self._click_cache_lock = asyncio.Lock()
+        self._click_flush_lock = asyncio.Lock()
         self._click_cache_ready = False
         self._click_cached_total = 0
         self._click_pending_total = 0
@@ -460,16 +529,39 @@ class Fun(
             self.bot.config["webhooks"]["phone_logs"], session=self.bot.session
         )
         self.process = psutil.Process()
-        application_id = getattr(self.bot, "active_application_id", None)
-        if callable(application_id):
-            application_id = application_id()
-        if application_id is None:
-            application_id = self.bot.config["ids"]["bot_id"]
-        self.invite_url = discord.utils.oauth_url(
-            int(cast(Any, application_id)), permissions=self.bot.bot_permissions
-        )
         self._tictactoe_controller = TicTacToeController(self)
         self._connectfour_controller = ConnectFourController(self)
+
+    def active_wager_ids(self) -> set[int]:
+        """Only wager IDs, not the user IDs that index multiplayer boards."""
+        active: set[int] = set()
+        for games in (
+            self._higher_or_lower_games,
+            self._heads_or_tails_games,
+            self._rock_paper_scissors_games,
+            self._mines_games,
+            self._crash_games,
+        ):
+            active.update(game.wager_id for game in games.values() if game.wager_id)
+        for game in self._blackjack_games.values():
+            active.update(game.wager_ids)
+        for session in self._slots_games.values():
+            active.update(spin.wager_id for spin in session.games)
+        for controller in (self._connectfour_controller, self._tictactoe_controller):
+            for board in controller.games.values():
+                active.update(board.wager_ids.values())
+        for wagers in self._blackjack_duel_wagers.values():
+            active.update(wagers.values())
+        for view in self._pvp_duels.values():
+            active.update(view.wager_ids.values())
+        for lobby in (*self._race_games.values(), *self._luckyroll_games.values()):
+            if not lobby.cancelled and not lobby.finished:
+                active.update(
+                    player.wager_id
+                    for player in lobby.players
+                    if player.wager_id is not None
+                )
+        return active
 
     def active_game_count(self) -> int:
         """Count each live round once, even when registered under both players."""
@@ -501,12 +593,10 @@ class Fun(
 
     async def _require_currency_tracking(self, ctx: Context) -> bool:
         """Return whether a currency-using game may be started for *ctx*."""
-        checker = getattr(self.bot.db_cache, "user_currency_tracking_enabled", None)
-        if not callable(checker) or checker(ctx.author.id):
+        if self._currency_tracking_enabled(ctx.author.id):
             return True
         await ctx.send(
-            "Currency tracking is disabled. Enable it from `settings tracking` "
-            "before using Coin-based games.",
+            "Enable currency in `fish settings` to use Coins.",
             ephemeral=ctx.interaction is not None,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -515,8 +605,7 @@ class Fun(
     def _currency_tracking_enabled(self, user_id: int) -> bool:
         """Return whether a participant permits Coin ledger activity."""
 
-        checker = getattr(self.bot.db_cache, "user_currency_tracking_enabled", None)
-        return bool(checker(user_id)) if callable(checker) else True
+        return self.bot.db_cache.user_currency_tracking_enabled(user_id)
 
     async def _resolve_coin_amount(
         self,
@@ -634,6 +723,14 @@ class Fun(
         async with ctx.typing():
             await self._send_uploads(ctx, filters)
 
+    async def _load_click_total_locked(self) -> None:
+        if not self._click_cache_ready:
+            value = await self.bot.pool.fetchval(
+                "SELECT clicks FROM click_totals WHERE id = TRUE"
+            )
+            self._click_cached_total = int(value or 0)
+            self._click_cache_ready = True
+
     async def _click_total(self) -> int:
         """Return the global click total, including unflushed clicks.
 
@@ -643,15 +740,12 @@ class Fun(
         """
 
         async with self._click_cache_lock:
-            if not self._click_cache_ready:
-                value = await self.bot.pool.fetchval(
-                    "SELECT clicks FROM click_totals WHERE id = TRUE"
-                )
-                self._click_cached_total = int(value or 0)
-                self._click_cache_ready = True
+            await self._load_click_total_locked()
             return self._click_cached_total
 
-    async def _record_click(self, user_id: int, guild_id: int | None) -> int:
+    async def _record_click(
+        self, user_id: int, guild_id: int | None, *, reward: bool = True
+    ) -> int:
         """Record a click in memory and return the current global total.
 
         ``flush_click_cache`` persists the deltas in one transaction roughly
@@ -665,12 +759,7 @@ class Fun(
             return await self._click_total()
 
         async with self._click_cache_lock:
-            if not self._click_cache_ready:
-                value = await self.bot.pool.fetchval(
-                    "SELECT clicks FROM click_totals WHERE id = TRUE"
-                )
-                self._click_cached_total = int(value or 0)
-                self._click_cache_ready = True
+            await self._load_click_total_locked()
             self._click_cached_total += 1
             self._click_pending_total += 1
             self._click_pending_users[int(user_id)] += 1
@@ -681,10 +770,7 @@ class Fun(
             # Currency is independently opt-out-able.  Keep recording the
             # click itself when game tracking is enabled, but do not create a
             # wallet/reward ledger entry for users who disabled Coins.
-            currency_tracking = getattr(
-                self.bot.db_cache, "user_currency_tracking_enabled", None
-            )
-            if not callable(currency_tracking) or currency_tracking(user_id):
+            if reward and self._currency_tracking_enabled(user_id):
                 # Keep the in-memory reward bounded.  The durable daily-reward
                 # row is the final authority when this is flushed.
                 reward_key = (int(user_id), datetime.now(timezone.utc).date())
@@ -746,26 +832,34 @@ class Fun(
                 for key, amount in failed.items():
                     self._click_pending_rewards[key] += amount
 
-    async def flush_click_cache(self) -> None:
-        """Persist counter deltas and silent click rewards as one batch."""
+    async def flush_click_cache(self, user_id: int | None = None) -> None:
+        """Drain in-flight writes before reading or erasing a player's history."""
+        async with self._click_flush_lock:
+            await self._flush_click_cache(user_id)
 
+    async def _flush_click_cache(self, user_id: int | None) -> None:
         async with self._click_cache_lock:
-            if not self._click_cache_ready:
-                # There cannot be deltas before the first click, but loading
-                # the baseline here makes shutdown/reload safe and cheap.
-                value = await self.bot.pool.fetchval(
-                    "SELECT clicks FROM click_totals WHERE id = TRUE"
-                )
-                self._click_cached_total = int(value or 0)
-                self._click_cache_ready = True
-            pending_total = self._click_pending_total
-            pending_users = dict(self._click_pending_users)
-            pending_guilds = dict(self._click_pending_guilds)
-            pending_user_guilds = dict(self._click_pending_user_guilds)
-            self._click_pending_total = 0
-            self._click_pending_users.clear()
-            self._click_pending_guilds.clear()
-            self._click_pending_user_guilds.clear()
+            if user_id is None:
+                pending_total = self._click_pending_total
+                pending_users = dict(self._click_pending_users)
+                pending_guilds = dict(self._click_pending_guilds)
+                pending_user_guilds = dict(self._click_pending_user_guilds)
+                self._click_pending_total = 0
+                self._click_pending_users.clear()
+                self._click_pending_guilds.clear()
+                self._click_pending_user_guilds.clear()
+            else:
+                # Privacy requests need only the rows tied to this user.
+                # Anonymous global and server counts stay in the normal batch.
+                pending_total = 0
+                pending_guilds = {}
+                clicks = self._click_pending_users.pop(user_id, 0)
+                pending_users = {user_id: clicks} if clicks else {}
+                pending_user_guilds = {
+                    key: self._click_pending_user_guilds.pop(key)
+                    for key in tuple(self._click_pending_user_guilds)
+                    if key[0] == user_id
+                }
         try:
             if pending_total or pending_users or pending_guilds or pending_user_guilds:
                 async with self.bot.pool.acquire() as connection:
@@ -806,7 +900,7 @@ class Fun(
                                     ), amount in pending_user_guilds.items()
                                 ),
                             )
-        except asyncio.CancelledError:
+        except (Exception, asyncio.CancelledError) as exc:
             async with self._click_cache_lock:
                 self._click_pending_total += pending_total
                 for uid, amount in pending_users.items():
@@ -815,18 +909,10 @@ class Fun(
                     self._click_pending_guilds[gid] += amount
                 for key, amount in pending_user_guilds.items():
                     self._click_pending_user_guilds[key] += amount
-            raise
-        except Exception:
-            async with self._click_cache_lock:
-                self._click_pending_total += pending_total
-                for uid, amount in pending_users.items():
-                    self._click_pending_users[uid] += amount
-                for gid, amount in pending_guilds.items():
-                    self._click_pending_guilds[gid] += amount
-                for key, amount in pending_user_guilds.items():
-                    self._click_pending_user_guilds[key] += amount
+            if isinstance(exc, asyncio.CancelledError) or user_id is not None:
+                raise
             self.bot.logger.exception("Failed to flush click counters")
-        await self.flush_click_rewards()
+        await self.flush_click_rewards(user_id)
 
     @tasks.loop(minutes=1)
     async def flush_click_cache_loop(self) -> None:
@@ -836,18 +922,40 @@ class Fun(
     async def before_flush_click_cache_loop(self) -> None:
         await self.bot.wait_until_ready()
 
-    async def _send_click_stats(self, ctx: Context, user: discord.User) -> None:
-        # Include interactions that arrived since the last periodic flush in
-        # leaderboard reads.
-        await self.flush_click_cache()
+    def _leaderboard_view(self, lines: list[str]) -> discord.ui.LayoutView:
+        view = discord.ui.LayoutView(timeout=300)
+        view.add_item(
+            discord.ui.Container(
+                discord.ui.TextDisplay("\n".join(lines)),
+                accent_color=self.bot.embedcolor,
+            )
+        )
+        return view
+
+    async def _send_click_stats(
+        self, ctx: Context, user: discord.User | discord.Member
+    ) -> None:
         viewer_id = ctx.author.id
-        user_visible = self.bot.db_cache.game_history_visible_to(user.id, viewer_id)
-        if not user_visible:
+        cache = self.bot.db_cache
+        if not cache.game_history_visible_to(user.id, viewer_id):
             await ctx.send(
                 "That user's click history is private.",
+                ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
+        private = not cache.user_game_history_is_public(viewer_id)
+        if (
+            private
+            and not ctx.interaction
+            and not isinstance(ctx.channel, discord.DMChannel)
+        ):
+            await ctx.send("Use `/game old-click mode:stats` for private stats.")
+            return
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer(ephemeral=private)
+        # Include clicks made since the last periodic flush.
+        await self.flush_click_cache()
         user_row = await self.bot.pool.fetchrow(
             "SELECT clicks FROM click_user_totals WHERE user_id = $1", user.id
         )
@@ -883,9 +991,9 @@ class Fun(
                     f"**#{index} {discord.utils.escape_markdown(listed_name)}** \u00b7 {int(row['clicks']):,}"
                 )
         else:
-            lines.append("No user clicks have been recorded yet.")
+            lines.append("No clicks yet.")
 
-        lines.append("### Top guilds")
+        lines.append("### Top servers")
         if guild_rows:
             for index, row in enumerate(guild_rows, start=1):
                 guild_id = int(row["guild_id"])
@@ -895,31 +1003,36 @@ class Fun(
                     f"**#{index} {discord.utils.escape_markdown(guild_name)}** \u00b7 {int(row['clicks']):,}"
                 )
         else:
-            lines.append("No guild clicks have been recorded yet.")
+            lines.append("No server clicks yet.")
 
-        view = discord.ui.LayoutView(timeout=300)
-        view.add_item(
-            discord.ui.Container(
-                discord.ui.TextDisplay("\n".join(lines)),
-                accent_color=self.bot.embedcolor,
-            )
+        await ctx.send(
+            view=self._leaderboard_view(lines),
+            ephemeral=private,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
-        await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
 
     @commands.group(
-        name="click",
-        aliases=("clicks",),
+        name="old-click",
+        aliases=("oldclick", "old-clicks"),
         invoke_without_command=True,
+        extras={"slash_path": "game old-click", "slash_usage": "/game old-click"},
     )
-    async def click(self, ctx: Context) -> None:
-        """Show a button that increments the global click counter."""
+    async def old_click(self, ctx: Context) -> None:
+        """Open the original shared click counter."""
         await self._start_click(ctx)
 
-    @click.command(name="stats", aliases=("leaderboard", "top", "lb"))
-    async def click_stats(
+    @old_click.command(
+        name="stats",
+        aliases=("leaderboard", "top", "lb"),
+        extras={
+            "slash_path": "game old-click",
+            "slash_usage": "/game old-click mode:stats",
+        },
+    )
+    async def old_click_stats(
         self, ctx: Context, user: discord.User = commands.Author
     ) -> None:
-        """Show a user's clicks and the global user and guild leaderboards."""
+        """Show manual clicks and the original leaderboards."""
         await self._send_click_stats(ctx, user)
 
     async def _start_click(self, ctx: Context) -> None:
@@ -957,22 +1070,37 @@ class Fun(
         steam = self.bot.get_cog("Search")
         if steam is None:
             raise commands.BadArgument("Steam game search is unavailable right now.")
-        async with ctx.typing():
-            game_data, reviews = await steam._get_game(query)  # type: ignore[attr-defined]
-            if game_data is None:
-                raise commands.BadArgument(
-                    f"No Steam game found for **{query.strip()}**."
-                )
-            app_id = int(game_data.get("steam_appid") or game_data.get("appid") or 0)
-            playtime = (
-                await steam._get_linked_game_playtime(ctx.author.id, app_id)  # type: ignore[attr-defined]
-                if app_id
-                else None
-            )
-            view = steam._game_view(  # type: ignore[attr-defined]
-                game_data, reviews or {}, playtime
-            )
-            await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+        await steam._send_steam_game(ctx, query)  # type: ignore[attr-defined]
+
+    @commands.command(
+        name="hltb",
+        aliases=("howlongtobeat", "timetobeat"),
+        extras={"slash_path": "game hltb", "slash_usage": "/game hltb"},
+    )
+    async def hltb(
+        self,
+        ctx: Context,
+        *,
+        game: str = commands.param(
+            description="Game name, HowLongToBeat or Steam link."
+        ),
+    ) -> None:
+        """See how long it takes to beat a game."""
+        await self._hltb.send(ctx, game)
+
+    @game.command(name="hltb", aliases=("howlongtobeat",), extras={"control": "hltb"})
+    @app_commands.describe(game="Game name, HowLongToBeat or Steam link.")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    async def game_hltb(self, ctx: Context, *, game: str) -> None:
+        """See how long it takes to beat a game."""
+        await self._hltb.send(ctx, game)
+
+    @game_hltb.autocomplete("game")
+    async def game_hltb_autocomplete(
+        self, _interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return await self._hltb.suggest(current)
 
     @game.command(name="tic-tac-toe")
     @app_commands.describe(user="The user to challenge. Omit this to play Fishie.")
@@ -989,12 +1117,7 @@ class Fun(
         ),
     ) -> None:
         """Play Tic-Tac-Toe against another user or Fishie."""
-        arguments: list[object] = []
-        if user is not None:
-            arguments.append(user)
-        if amount is not None:
-            arguments.append(amount)
-        await cast(Any, self.tictactoe)(ctx, *arguments)
+        await cast(Any, self.tictactoe)(ctx, *_duel_arguments(user, amount))
 
     @game.command(name="connect-four", aliases=("connect4", "c4", "connect"))
     @app_commands.describe(user="The user to challenge. Omit this to play Fishie.")
@@ -1011,12 +1134,7 @@ class Fun(
         ),
     ) -> None:
         """Play Connect Four against another user or Fishie."""
-        arguments: list[object] = []
-        if user is not None:
-            arguments.append(user)
-        if amount is not None:
-            arguments.append(amount)
-        await cast(Any, self.connectfour)(ctx, *arguments)
+        await cast(Any, self.connectfour)(ctx, *_duel_arguments(user, amount))
 
     @game.command(name="race", aliases=("sea-race", "seaanimalrace"))
     @app_commands.describe(amount=COIN_AMOUNT_DESCRIPTION)
@@ -1124,11 +1242,27 @@ class Fun(
             if not needle or needle in value
         ]
 
-    @game.command(name="click", aliases=("clicks",))
+    @game.command(
+        name="old-click",
+        aliases=("oldclick", "click", "clicks"),
+        extras={"control": "old-click"},
+    )
+    @app_commands.describe(
+        mode="Open the original counter or its stats.",
+        user="Show this user's manual clicks.",
+    )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    async def game_click(self, ctx: Context) -> None:
-        """Show a button that increments the global click counter."""
+    async def game_old_click(
+        self,
+        ctx: Context,
+        mode: Literal["counter", "stats"] = "counter",
+        user: discord.User | None = None,
+    ) -> None:
+        """Open the original shared click counter or its stats."""
+        if mode == "stats" or user:
+            await self._send_click_stats(ctx, user or ctx.author)
+            return
         await self._start_click(ctx)
 
     @game.command(name="dice", aliases=("roll",))
@@ -1204,7 +1338,9 @@ class Fun(
                     candidate = int(tokens[-1].replace(",", ""))
                 except (TypeError, ValueError):
                     candidate = None
-                if candidate is not None and 1 <= candidate <= MAX_BOMBS:
+                if candidate is not None and (
+                    1 <= candidate <= MAX_BOMBS or tokens[-2].replace(",", "").isdigit()
+                ):
                     bombs = candidate
                     tokens.pop()
             amount = " ".join(tokens) or amount
@@ -1252,12 +1388,7 @@ class Fun(
         ),
     ) -> None:
         """Play free Blackjack against Fishie or challenge another player."""
-        arguments: list[object] = []
-        if user is not None:
-            arguments.append(user)
-        if amount is not None:
-            arguments.append(amount)
-        await self._blackjack_entry(ctx, *arguments)
+        await self._blackjack_entry(ctx, *_duel_arguments(user, amount))
 
     async def _blackjack_entry(self, ctx: Context, *arguments: object) -> None:
         """Dispatch a Blackjack command to a free/coin or player game.
@@ -1291,23 +1422,7 @@ class Fun(
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        if user.id == ctx.author.id:
-            await ctx.send("You cannot play Blackjack against yourself.")
-            return
-        if user.bot:
-            await ctx.send("You cannot challenge another bot to Blackjack.")
-            return
-        if not account_is_old_enough(ctx.author):
-            await ctx.send(account_age_message(ctx.author))
-            return
-        if not account_is_old_enough(user):
-            await ctx.send(account_age_message(user))
-            return
-        if amount is not None and amount < DUEL_MIN_BID:
-            await ctx.send(
-                f"Player bids must be at least **{DUEL_MIN_BID:,} Coins**.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+        if not await _can_challenge(ctx, user, amount, "Blackjack"):
             return
         await self._challenge_blackjack(ctx, user, amount)
 
@@ -1343,30 +1458,17 @@ class Fun(
                 f"**{discord.utils.escape_markdown(ctx.author.name)}**. Do you want to play?"
             )
         else:
-
-            async def ready(
-                interaction: discord.Interaction, stakes: tuple[int, int]
-            ) -> None:
-                await start(interaction, stakes)
-
             view = DuelBidView(
                 ctx,
                 ctx.author,
                 opponent,
                 game_name="Blackjack",
                 challenger_bid=amount,
-                on_ready=ready,
+                on_ready=start,
             )
             content = None
-        if isinstance(view, discord.ui.LayoutView):
-            setattr(
-                view,
-                "message",
-                await ctx.send(
-                    view=view,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                ),
-            )
+        if isinstance(view, DuelBidView):
+            await view.open()
         else:
             setattr(
                 view,
@@ -1418,74 +1520,26 @@ class Fun(
     ) -> None:
         """Reserve optional wagers and replace the challenge with the game UI."""
 
-        key = frozenset((int(ctx.author.id), int(opponent.id)))
-        if key in self._blackjack_duels and not self._blackjack_duels[key].finished:
-            await interaction.followup.send(
-                "One of those users already has a Blackjack duel in progress.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
         if not interaction.response.is_done():
             await interaction.response.defer()
-
-        wager_ids: dict[int, list[int]] = {
-            int(ctx.author.id): [],
-            int(opponent.id): [],
-        }
-        stake_by_player: dict[int, int] = {}
-        if stakes is not None:
-            if len(stakes) != 2 or any(int(stake) < DUEL_MIN_BID for stake in stakes):
-                await interaction.followup.send(
-                    f"Each player bid must be at least {DUEL_MIN_BID:,} Coins.",
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            stake_by_player = {
-                int(ctx.author.id): int(stakes[0]),
-                int(opponent.id): int(stakes[1]),
-            }
-            if not all(
-                self._currency_tracking_enabled(user_id)
-                for user_id in (ctx.author.id, opponent.id)
-            ):
-                await interaction.followup.send(
-                    "Both players must have currency tracking enabled to place a bid.",
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            try:
-                for user_id, player_stake in stake_by_player.items():
-                    wager = await self.bot.currency.open_wager(
-                        user_id, player_stake, source="pvp_blackjack"
-                    )
-                    wager_ids[user_id].append(wager.id)
-            except Exception as error:
-                for user_id, ids in wager_ids.items():
-                    for wager_id in ids:
-                        try:
-                            await self.bot.currency.settle_wager(
-                                wager_id,
-                                stake_by_player[user_id],
-                                track_stats=False,
-                            )
-                        except Exception:
-                            self.bot.logger.exception(
-                                "Failed to refund Blackjack duel wager"
-                            )
-                await interaction.followup.send(
-                    f"I couldn't reserve both bids: {error}",
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-
-        avatar_data = await self._load_blackjack_avatars(
-            ctx,
-            (ctx.author, opponent),
+        key = frozenset((ctx.author.id, opponent.id))
+        stake_by_player = await _duel_stakes(
+            self,
+            (ctx.author.id, opponent.id),
+            stakes,
+            interaction,
+            suppress_mentions=True,
         )
+        if stake_by_player is None:
+            return
+
+        avatar_data = await self._load_blackjack_avatars(ctx, (ctx.author, opponent))
+        # Reserve the pair synchronously after the last preflight await.
+        if key in self._blackjack_duels:
+            await interaction.followup.send(
+                "This duel is already in progress.", ephemeral=True
+            )
+            return
         game = BlackjackGame.new(
             int(ctx.author.id),
             int(stake_by_player.get(int(ctx.author.id), 0)),
@@ -1500,9 +1554,6 @@ class Fun(
             },
             player_avatars=avatar_data,
         )
-        # The shared Blackjack model computes each player's payout.  Wager
-        # reservations are kept by the controller because its compatibility
-        # model intentionally stores a single legacy wager ID.
         game.stake_by_player = stake_by_player
         view = BlackjackView(
             game,
@@ -1510,124 +1561,64 @@ class Fun(
             on_finish=self._finish_blackjack_duel,
         )
         self._blackjack_duels[key] = game
-        self._blackjack_duel_wagers[key] = wager_ids
+        wager_ids: dict[int, int] = {}
         try:
-            # Wagered DuelBidView already uses Components V2, while the
-            # no-bid acceptance view uses classic components.  Discord
-            # rejects legacy fields on a V2 update, so tailor the payload to
-            # the source message just like the other duel controllers do.
-            components_v2 = bool(
-                interaction.message is not None
-                and getattr(
-                    getattr(interaction.message, "flags", None),
-                    "components_v2",
-                    False,
+            if stake_by_player:
+                wager_ids = await self.bot.currency.open_duel(
+                    stake_by_player, "pvp_blackjack"
                 )
+                self._blackjack_duel_wagers[key] = wager_ids
+            view.message = await interaction.edit_original_response(
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+                **_duel_edit_options(interaction, await view.card_files()),
             )
-            if components_v2:
-                view.message = await interaction.edit_original_response(
-                    view=view,
-                    attachments=await view.card_files(),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            else:
-                view.message = await interaction.edit_original_response(
-                    content=None,
-                    embed=None,
-                    attachments=await view.card_files(),
-                    view=view,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            # The accepting player can receive their initial hand privately;
-            # everyone can request their own hand later through View cards.
-            if interaction.user.id in game.participant_ids:
-                await view.send_private_cards(interaction)
-            # Cards are kept private in Discord through the ephemeral panel;
-            # no card information is sent by DM.  The challenger can open
-            # their own panel with the public View cards button.
-        except Exception:
-            self._blackjack_duels.pop(key, None)
-            self._blackjack_duel_wagers.pop(key, None)
+        except (Exception, asyncio.CancelledError) as error:
+            if self._blackjack_duels.get(key) is game:
+                self._blackjack_duels.pop(key)
+                self._blackjack_duel_wagers.pop(key, None)
             view.stop()
-            for user_id, ids in wager_ids.items():
-                for wager_id in ids:
-                    try:
-                        await self.bot.currency.settle_wager(
-                            wager_id,
-                            stake_by_player.get(user_id, 0),
-                            track_stats=False,
-                        )
-                    except Exception:
-                        self.bot.logger.exception(
-                            "Failed to refund Blackjack duel after message setup failed"
-                        )
+            if wager_ids:
+                await self.bot.currency.settle_duel(wager_ids, stake_by_player, None)
+            if isinstance(error, CurrencyError):
+                await interaction.followup.send(
+                    "I couldn't reserve both bids.", ephemeral=True
+                )
+                return
             raise
-
-    async def _double_blackjack_duel(self, game: BlackjackGame, user_id: int) -> bool:
-        # Player-versus-player Blackjack is winner-takes-all and never
-        # permits the house-style Double action.  Keep this guard in the
-        # controller as well as the model/view so a stale component or direct
-        # callback cannot create an extra wager.
-        if game.house_player_id is not None:
-            return False
-        key = frozenset(game.participant_ids)
-        player_stake = game.stake_by_player.get(int(user_id), game.stake)
-        if not player_stake:
-            return True
-        if not self._currency_tracking_enabled(int(user_id)):
-            return False
-        try:
-            wager = await self.bot.currency.open_wager(
-                int(user_id), player_stake, source="pvp_blackjack"
-            )
-        except (InvalidAmount, InsufficientFunds):
-            return False
-        self._blackjack_duel_wagers.setdefault(key, {}).setdefault(
-            int(user_id), []
-        ).append(wager.id)
-        return True
+        # The public board is already live. A failed private preview must not refund it.
+        if interaction.user.id in game.participant_ids:
+            try:
+                await view.send_private_cards(interaction)
+            except discord.HTTPException:
+                self.bot.logger.warning(
+                    "Could not display private Blackjack cards", exc_info=True
+                )
 
     async def _finish_blackjack_duel(self, game: BlackjackGame) -> None:
         key = frozenset(game.participant_ids)
-        if self._blackjack_duels.get(key) is not game:
+        if self._blackjack_duels.get(key) is not game or game.settled:
             return
-        self._blackjack_duels.pop(key, None)
-        wagers = self._blackjack_duel_wagers.pop(key, {})
-        for user_id in game.participant_ids:
-            payout = game.player_payouts.get(user_id, 0)
-            ids = wagers.get(user_id, [])
-            if not ids:
-                continue
-            base, remainder = divmod(payout, len(ids))
-            try:
-                for index, wager_id in enumerate(ids):
-                    await self.bot.currency.settle_wager(
-                        wager_id,
-                        base + (remainder if index == 0 else 0),
-                    )
-                game.player_payouts[user_id] = payout
-            except Exception:
-                self.bot.logger.exception("Failed to settle Blackjack duel wager")
+        wagers = self._blackjack_duel_wagers.get(key, {})
+        try:
+            payouts = {
+                wid: game.player_payouts[player] for player, wid in wagers.items()
+            }
+            game.settled = not wagers or await self.bot.currency.settle_wagers(
+                payouts, track_stats=game.result != "push"
+            )
+        except Exception:
+            self.bot.logger.exception("Failed to settle Blackjack duel")
+        finally:
+            if self._blackjack_duels.get(key) is game:
+                self._blackjack_duels.pop(key)
+                self._blackjack_duel_wagers.pop(key, None)
+        game.settlement_error = not game.settled
+        if game.settlement_error:
+            game.payout = 0
+            game.player_payouts.clear()
         if game.view is not None:
-            game.view.refresh()
-            game.view.stop()
-            # Keep any already-open private card panels in sync with the
-            # settled public round and disable their gameplay controls.
-            try:
-                await game.view._update_private_views()
-            except (discord.HTTPException, discord.NotFound):
-                pass
-            for private_view in game.view.private_views.values():
-                private_view.stop()
-            if game.view.message is not None:
-                try:
-                    await game.view.message.edit(
-                        view=game.view,
-                        attachments=await game.view.card_files(),
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                except discord.HTTPException:
-                    pass
+            await game.view._publish_result()
 
     @commands.command(name="crash")
     async def crash(
@@ -1731,23 +1722,7 @@ class Fun(
                 )
             await self._start_heads_or_tails(ctx, None)
             return
-        if user.id == ctx.author.id:
-            await ctx.send("You cannot play Heads or Tails against yourself.")
-            return
-        if user.bot:
-            await ctx.send("You cannot challenge another bot to Heads or Tails.")
-            return
-        if not account_is_old_enough(ctx.author):
-            await ctx.send(account_age_message(ctx.author))
-            return
-        if not account_is_old_enough(user):
-            await ctx.send(account_age_message(user))
-            return
-        if amount is not None and amount < DUEL_MIN_BID:
-            await ctx.send(
-                f"Player bids must be at least **{DUEL_MIN_BID:,} Coins**.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+        if not await _can_challenge(ctx, user, amount, "Heads or Tails"):
             return
         await self._challenge_pvp_choice(
             ctx,
@@ -1787,12 +1762,7 @@ class Fun(
         ),
     ) -> None:
         """Guess an endless series of coin flips, optionally wagering Coins."""
-        arguments: list[object] = []
-        if user is not None:
-            arguments.append(user)
-        if amount is not None:
-            arguments.append(amount)
-        await cast(Any, self.heads_or_tails)(ctx, *arguments)
+        await cast(Any, self.heads_or_tails)(ctx, *_duel_arguments(user, amount))
 
     @commands.group(name="wordle", aliases=("wdl",), invoke_without_command=True)
     async def wordle(self, ctx: Context) -> None:
@@ -1872,12 +1842,7 @@ class Fun(
         ),
     ) -> None:
         """Play rock paper scissors, optionally wagering Coins on a win streak."""
-        arguments: list[object] = []
-        if user is not None:
-            arguments.append(user)
-        if amount is not None:
-            arguments.append(amount)
-        await cast(Any, self.RPSCommand)(ctx, *arguments)
+        await cast(Any, self.RPSCommand)(ctx, *_duel_arguments(user, amount))
 
     @commands.group(
         name="rock-paper-scissors",
@@ -1904,23 +1869,7 @@ class Fun(
                 )
             await self._start_rock_paper_scissors(ctx, None)
             return
-        if user.id == ctx.author.id:
-            await ctx.send("You cannot play Rock Paper Scissors against yourself.")
-            return
-        if user.bot:
-            await ctx.send("You cannot challenge another bot to Rock Paper Scissors.")
-            return
-        if not account_is_old_enough(ctx.author):
-            await ctx.send(account_age_message(ctx.author))
-            return
-        if not account_is_old_enough(user):
-            await ctx.send(account_age_message(user))
-            return
-        if amount is not None and amount < DUEL_MIN_BID:
-            await ctx.send(
-                f"Player bids must be at least **{DUEL_MIN_BID:,} Coins**.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+        if not await _can_challenge(ctx, user, amount, "Rock Paper Scissors"):
             return
         await self._challenge_pvp_choice(
             ctx,
@@ -1985,15 +1934,16 @@ class Fun(
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    @commands.command(name="invite", aliases=("join",))
+    @commands.command(name="invite", aliases=("join",), extras={"disable_exempt": "server", "help_category": "Tools"})
     async def invite(self, ctx: Context):
         """Sends a link to add me to a server."""
 
-        await ctx.send(self.invite_url)
+        await ctx.send(self.invite_url_for(ctx.author.id))
 
     @commands.command(
         name="firstmessage",
         aliases=("firstmsg", "fmsg"),
+        extras={"help_category": "Discord"},
     )
     async def firstmessage(self, ctx: Context) -> None:
         """Link to the first message sent in this channel and reply to it."""
@@ -2016,7 +1966,7 @@ class Fun(
             await ctx.send("I could not find a message in this channel.")
             return
 
-        await ctx.send_new(
+        await ctx.send(
             f"[Jump to the first message]({first_message.jump_url})",
             reference=first_message,
             mention_author=False,
@@ -2032,16 +1982,10 @@ class Fun(
     async def tictactoe(self, ctx: Context, *arguments: str) -> None:
         """Play Tic-Tac-Toe against another user or Fishie."""
 
-        checker = getattr(self, "_require_currency_tracking", None)
-        if callable(checker) and not await cast(Any, checker)(ctx):
+        if not await self._require_currency_tracking(ctx):
             return
 
-        if len(arguments) == 1 and isinstance(arguments[0], discord.abc.User):
-            # The slash-only ``/game tic-tac-toe`` child delegates here with
-            # an already-converted User object.
-            user, amount = arguments[0], None  # type: ignore[assignment]
-        else:
-            user, amount = await parse_duel_arguments(ctx, arguments)
+        user, amount = await parse_duel_arguments(ctx, arguments)
         bot_id = (
             ctx.bot.user.id
             if ctx.bot.user is not None
@@ -2068,23 +2012,7 @@ class Fun(
             )
             return
 
-        if user.id == ctx.author.id:
-            await ctx.send("You cannot play Tic-Tac-Toe against yourself.")
-            return
-        if user.bot:
-            await ctx.send("You cannot challenge another bot to Tic-Tac-Toe.")
-            return
-        if not account_is_old_enough(ctx.author):
-            await ctx.send(account_age_message(ctx.author))
-            return
-        if not account_is_old_enough(user):
-            await ctx.send(account_age_message(user))
-            return
-        if amount is not None and amount < DUEL_MIN_BID:
-            await ctx.send(
-                f"Player bids must be at least **{DUEL_MIN_BID:,} Coins**.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+        if not await _can_challenge(ctx, user, amount, "Tic-Tac-Toe"):
             return
 
         view = self.tictactoe_challenge_view(ctx, user, challenger_bid=amount)
@@ -2099,7 +2027,7 @@ class Fun(
 
         await self._tictactoe_controller.send_stats(ctx)
 
-    @commands.command(name="bid")
+    @commands.command(name="bid", extras={"during_drain": True})
     async def bid(self, ctx: Context, *, amount: str) -> None:
         """Change your bid in a pending player-vs-player game."""
 
@@ -2171,61 +2099,33 @@ class Fun(
         """Escrow each player's optional wager and start a choice game."""
 
         key = frozenset((int(ctx.author.id), int(opponent.id)))
-        if key in self._pvp_duels:
-            message = "One of those users already has a player game in progress."
-            if interaction.response.is_done():
-                await interaction.followup.send(message, ephemeral=True)
-            else:
-                await interaction.response.send_message(message, ephemeral=True)
-            return
-
-        # Escrow and board construction can involve several database calls.
-        # Acknowledge the button interaction first so a slow wallet cannot
-        # make Discord report an interaction timeout.
         if not interaction.response.is_done():
             await interaction.response.defer()
+        if key in self._pvp_duels:
+            await interaction.followup.send(
+                "This duel is already in progress.", ephemeral=True
+            )
+            return
         wager_ids: dict[int, int] = {}
-        stake_by_player: dict[int, int] = {}
-        if stakes is not None:
-            if len(stakes) != 2 or any(int(stake) < DUEL_MIN_BID for stake in stakes):
-                await interaction.followup.send(
-                    f"Each player bid must be at least {DUEL_MIN_BID:,} Coins.",
-                    ephemeral=True,
-                )
-                return
-            stake_by_player = {
-                int(ctx.author.id): int(stakes[0]),
-                int(opponent.id): int(stakes[1]),
-            }
-            if not all(
-                self._currency_tracking_enabled(user_id)
-                for user_id in (ctx.author.id, opponent.id)
-            ):
-                await interaction.followup.send(
-                    "Both players must have currency tracking enabled to place a bid.",
-                    ephemeral=True,
-                )
-                return
+        stake_by_player = await _duel_stakes(
+            self, (ctx.author.id, opponent.id), stakes, interaction
+        )
+        if stake_by_player is None:
+            return
+
+        async def settle(winner_id: int | None) -> bool:
+            if self._pvp_duels.get(key) is not choice_view:
+                return False
             try:
-                for user_id, player_stake in stake_by_player.items():
-                    wager = await self.bot.currency.open_wager(
-                        user_id, player_stake, source=f"pvp_{game_key}"
-                    )
-                    wager_ids[user_id] = wager.id
-            except Exception as error:
-                for user_id, wager_id in wager_ids.items():
-                    try:
-                        await self.bot.currency.settle_wager(
-                            wager_id,
-                            stake_by_player[user_id],
-                            track_stats=False,
-                        )
-                    except Exception:
-                        self.bot.logger.exception("Failed to refund player duel wager")
-                await interaction.followup.send(
-                    f"I couldn't reserve both bids: {error}", ephemeral=True
+                return not wager_ids or await self.bot.currency.settle_duel(
+                    wager_ids, stake_by_player, winner_id
                 )
-                return
+            except Exception:
+                self.bot.logger.exception("Failed to settle player duel")
+                return False
+            finally:
+                if self._pvp_duels.get(key) is choice_view:
+                    self._pvp_duels.pop(key)
 
         async def resolve(
             resolve_interaction: discord.Interaction, selections: dict[int, str]
@@ -2246,33 +2146,22 @@ class Fun(
                         if beats.get(first or "") == second
                         else opponent.id
                     )
-            if wager_ids:
-                pool = sum(stake_by_player.values())
-                try:
-                    if winner_id is None:
-                        for user_id, wager_id in wager_ids.items():
-                            await self.bot.currency.settle_wager(
-                                wager_id,
-                                stake_by_player[user_id],
-                                track_stats=False,
-                            )
-                    else:
-                        for user_id, wager_id in wager_ids.items():
-                            await self.bot.currency.settle_wager(
-                                wager_id, pool if user_id == winner_id else 0
-                            )
-                except Exception:
-                    self.bot.logger.exception("Failed to settle player duel wager")
-            self._pvp_duels.pop(key, None)
+            paid = await settle(winner_id)
             if winner_id is None:
                 result = (
-                    "Draw · both bids were returned." if stake_by_player else "Draw."
+                    "Draw. Both bids were returned."
+                    if stake_by_player and paid
+                    else "Draw."
                 )
             else:
                 winner = ctx.author if winner_id == ctx.author.id else opponent
                 result = f"**{discord.utils.escape_markdown(winner.name)}** wins!"
-                if stake_by_player:
-                    result += f" They receive **{pool:,} Coins**."
+                if stake_by_player and paid:
+                    result += (
+                        f" They receive **{sum(stake_by_player.values()):,} Coins**."
+                    )
+            if not paid:
+                result += " Wager settlement unconfirmed."
             # Keep each selection private until both players have locked in;
             # once the round resolves, reveal both choices alongside the
             # outcome for a clear audit of the result.
@@ -2293,18 +2182,7 @@ class Fun(
         async def expire() -> None:
             """Return reserved bids when a choice duel times out."""
 
-            for user_id, wager_id in wager_ids.items():
-                try:
-                    await self.bot.currency.settle_wager(
-                        wager_id,
-                        stake_by_player[user_id],
-                        track_stats=False,
-                    )
-                except Exception:
-                    self.bot.logger.exception(
-                        "Failed to refund timed-out player duel wager"
-                    )
-            self._pvp_duels.pop(key, None)
+            await settle(None)
 
         choice_view = DuelChoiceView(
             ctx.author,
@@ -2317,48 +2195,24 @@ class Fun(
         )
         self._pvp_duels[key] = choice_view
         try:
-            # A player-choice duel may start from either the legacy
-            # ``DuelChallengeView`` or the Components V2 bid view.  Discord
-            # requires clearing content/embed/attachments when introducing a
-            # LayoutView to a legacy message, but rejects those fields once a
-            # message already has IS_COMPONENTS_V2.  Build the edit payload
-            # according to the source message so both paths are valid.
-            components_v2 = bool(
-                interaction.message is not None
-                and getattr(
-                    getattr(interaction.message, "flags", None),
-                    "components_v2",
-                    False,
+            if stake_by_player:
+                wager_ids = await self.bot.currency.open_duel(
+                    stake_by_player, f"pvp_{game_key}"
                 )
+                choice_view.wager_ids = wager_ids
+            choice_view.message = await interaction.edit_original_response(
+                view=choice_view,
+                allowed_mentions=discord.AllowedMentions.none(),
+                **_duel_edit_options(interaction),
             )
-            if components_v2:
-                # Do not include content/embeds/attachments in a V2 update.
-                choice_view.message = await interaction.edit_original_response(
-                    view=choice_view,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            else:
-                choice_view.message = await interaction.edit_original_response(
-                    content=None,
-                    embed=None,
-                    attachments=[],
-                    view=choice_view,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-        except Exception:
-            self._pvp_duels.pop(key, None)
+        except (Exception, asyncio.CancelledError) as error:
             choice_view.stop()
-            for user_id, wager_id in wager_ids.items():
-                try:
-                    await self.bot.currency.settle_wager(
-                        wager_id,
-                        stake_by_player.get(user_id, 0),
-                        track_stats=False,
-                    )
-                except Exception:
-                    self.bot.logger.exception(
-                        "Failed to refund player duel after message setup failed"
-                    )
+            await settle(None)
+            if isinstance(error, CurrencyError):
+                await interaction.followup.send(
+                    "I couldn't reserve both bids.", ephemeral=True
+                )
+                return
             raise
 
     async def _challenge_pvp_choice(
@@ -2397,27 +2251,16 @@ class Fun(
                 on_accept=accept,
             )
         else:
-
-            async def ready(
-                interaction: discord.Interaction, stakes: tuple[int, int]
-            ) -> None:
-                await start(interaction, stakes)
-
             view = DuelBidView(
                 ctx,
                 ctx.author,
                 opponent,
                 game_name=game_name,
                 challenger_bid=amount,
-                on_ready=ready,
+                on_ready=start,
             )
         if isinstance(view, DuelBidView):
-            # LayoutView uses Components V2; its TextDisplay already contains
-            # the prompt, so Discord rejects a separate message ``content``.
-            view.message = await ctx.send(
-                view=view,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            await view.open()
         else:
             view.message = await ctx.send(
                 (
@@ -2438,14 +2281,10 @@ class Fun(
     async def connectfour(self, ctx: Context, *arguments: str) -> None:
         """Play Connect Four against another user or Fishie."""
 
-        checker = getattr(self, "_require_currency_tracking", None)
-        if callable(checker) and not await cast(Any, checker)(ctx):
+        if not await self._require_currency_tracking(ctx):
             return
 
-        if len(arguments) == 1 and isinstance(arguments[0], discord.abc.User):
-            user, amount = arguments[0], None  # type: ignore[assignment]
-        else:
-            user, amount = await parse_duel_arguments(ctx, arguments)
+        user, amount = await parse_duel_arguments(ctx, arguments)
         bot_id = (
             ctx.bot.user.id
             if ctx.bot.user is not None
@@ -2470,20 +2309,7 @@ class Fun(
                 view=view, allowed_mentions=discord.AllowedMentions.none()
             )
             return
-        if user.id == ctx.author.id:
-            await ctx.send("You cannot play Connect Four against yourself.")
-            return
-        if not account_is_old_enough(ctx.author):
-            await ctx.send(account_age_message(ctx.author))
-            return
-        if not account_is_old_enough(user):
-            await ctx.send(account_age_message(user))
-            return
-        if amount is not None and amount < DUEL_MIN_BID:
-            await ctx.send(
-                f"Player bids must be at least **{DUEL_MIN_BID:,} Coins**.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+        if not await _can_challenge(ctx, user, amount, "Connect Four"):
             return
         view = ConnectFourChallengeView(
             self._connectfour_controller,
@@ -2635,7 +2461,7 @@ class Fun(
             game.score,
             highest_tile(game.board),
             game.move_count,
-            json.dumps(game.move_history, separators=(",", ":")),
+            game.move_history,
             game.timed_out,
             game.gave_up,
             round(game.duration_seconds, 3),
@@ -2661,8 +2487,7 @@ class Fun(
         )
 
     async def _start_lightsout(self, ctx: Context) -> None:
-        checker = getattr(self, "_require_currency_tracking", None)
-        if callable(checker) and not await cast(Any, checker)(ctx):
+        if not await self._require_currency_tracking(ctx):
             return
         if ctx.author.id in self._lightsout_games:
             await ctx.send(
@@ -2686,7 +2511,7 @@ class Fun(
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             self._lightsout_games.pop(ctx.author.id, None)
             view.stop()
             raise
@@ -2714,19 +2539,6 @@ class Fun(
         except Exception:
             self.bot.logger.exception("Failed to award Lights Out Coins")
             game.reward_coins = 0
-        if game.view is not None:
-            # The interaction initially edits the board before this callback
-            # runs.  Refresh once more so the completed view includes the
-            # actual (daily-cap-adjusted) reward.
-            game.view.refresh()
-            if game.view.message is not None:
-                try:
-                    await game.view.message.edit(
-                        view=game.view,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                except discord.HTTPException:
-                    pass
         if not self.bot.db_cache.user_game_tracking_enabled(game.user_id):
             return
         await self.bot.pool.execute(
@@ -2744,6 +2556,7 @@ class Fun(
             game.started_at,
         )
 
+    @guard_game_start
     async def _start_mines(self, ctx: Context, amount: object, bombs: int) -> None:
         """Reserve a wager and start an author-only Mines board."""
 
@@ -2756,11 +2569,10 @@ class Fun(
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        amount_value, stop = await self._resolve_coin_amount(ctx, amount)
-        if stop or amount_value is None:
+        amount, stop = await self._resolve_coin_amount(ctx, amount)
+        if stop or amount is None:
             return
         try:
-            amount = int(amount_value)
             bombs = int(bombs)
         except (TypeError, ValueError):
             await ctx.send(
@@ -2770,7 +2582,7 @@ class Fun(
             return
         if amount < GAME_MIN_BID:
             await ctx.send(
-                f"Coin wagers must be at least **{GAME_MIN_BID:,} Coins**.",
+                f"Minimum wager: **{GAME_MIN_BID:,} Coins**.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -2785,17 +2597,11 @@ class Fun(
                 user_id,
                 amount,
                 source="mines",
+                max_payout=mines_payout(amount, bombs, CELL_COUNT - bombs),
             )
-        except InvalidAmount:
+        except (InvalidAmount, BalanceOverflow, InsufficientFunds) as error:
             await ctx.send(
-                f"Coin wagers must be at least **{GAME_MIN_BID:,} Coins**.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        except InsufficientFunds as error:
-            await ctx.send(
-                f"You only have **{error.balance:,} Coins**, so you can't wager "
-                f"**{error.required:,} Coins**.",
+                str(error),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -2812,11 +2618,14 @@ class Fun(
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        except Exception:
-            self._mines_games.pop(user_id, None)
+        except (Exception, asyncio.CancelledError):
+            if self._mines_games.get(user_id) is game:
+                self._mines_games.pop(user_id, None)
             view.stop()
             try:
-                await self.bot.currency.settle_wager(wager.id, wager.stake)
+                await self.bot.currency.settle_wager(
+                    wager.id, wager.stake, track_stats=False
+                )
             except Exception:
                 self.bot.logger.exception(
                     "Failed to refund a Mines wager after startup failed"
@@ -2829,19 +2638,8 @@ class Fun(
         if self._mines_games.get(game.user_id) is not game or game.settled:
             return
         self._mines_games.pop(game.user_id, None)
-        try:
-            payout = game.payout if outcome in {"cashout", "cleared"} else 0
-            settlement = await self.bot.currency.settle_wager(game.wager_id, payout)
-            if settlement.wager.status == "cashed_out":
-                game.payout = settlement.wager.payout
-            elif payout:
-                game.settlement_error = True
-                game.payout = 0
-            game.settled = True
-        except Exception:
-            game.settlement_error = True
-            game.payout = 0
-            self.bot.logger.exception("Failed to settle Mines wager")
+        payout = game.payout if outcome in {"cashout", "cleared"} else 0
+        await settle_solo(self.bot, game, payout, "Mines")
         if game.view is not None:
             game.view.refresh()
             if game.view.message is not None:
@@ -2853,6 +2651,7 @@ class Fun(
                 except discord.HTTPException:
                     pass
 
+    @guard_game_start
     async def _start_crash(self, ctx: Context, amount: object) -> None:
         """Reserve a wager and start an author-only Crash game."""
 
@@ -2860,26 +2659,18 @@ class Fun(
             return
         user_id = int(ctx.author.id)
         active = self._crash_games.get(user_id)
-        if active is not None and not active.finished:
+        if active is not None:
             await ctx.send(
                 "You already have an active Crash game.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        amount_value, stop = await self._resolve_coin_amount(ctx, amount)
-        if stop or amount_value is None:
-            return
-        try:
-            amount = int(amount_value)
-        except (TypeError, ValueError):
-            await ctx.send(
-                "Crash requires a valid Coin wager.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+        amount, stop = await self._resolve_coin_amount(ctx, amount)
+        if stop or amount is None:
             return
         if amount < CRASH_MIN_BID:
             await ctx.send(
-                f"Coin wagers must be at least **{CRASH_MIN_BID:,} Coins**.",
+                f"Minimum wager: **{CRASH_MIN_BID:,} Coins**.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -2888,17 +2679,11 @@ class Fun(
                 user_id,
                 amount,
                 source="crash",
+                max_payout=amount * round(CRASH_MAX_MULTIPLIER),
             )
-        except InvalidAmount:
+        except (InvalidAmount, BalanceOverflow, InsufficientFunds) as error:
             await ctx.send(
-                f"Coin wagers must be at least **{CRASH_MIN_BID:,} Coins**.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        except InsufficientFunds as error:
-            await ctx.send(
-                f"You only have **{error.balance:,} Coins**, so you can't wager "
-                f"**{error.required:,} Coins**.",
+                str(error),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -2917,8 +2702,9 @@ class Fun(
             )
             view.message = game.message
             game.task = asyncio.create_task(self._run_crash(game, view))
-        except Exception:
-            self._crash_games.pop(user_id, None)
+        except (Exception, asyncio.CancelledError):
+            if self._crash_games.get(user_id) is game:
+                self._crash_games.pop(user_id, None)
             view.stop()
             try:
                 await self.bot.currency.settle_wager(
@@ -2940,8 +2726,8 @@ class Fun(
                     if game.finished:
                         return
                     can_continue = game.advance()
-                    view.refresh()
-                    if game.message is not None:
+                    if can_continue and game.message is not None:
+                        view.refresh()
                         await game.message.edit(
                             view=view,
                             allowed_mentions=discord.AllowedMentions.none(),
@@ -2954,7 +2740,10 @@ class Fun(
             # Cog reload/shutdown must not strand the reserved stake.  A game
             # already settled by Cash out is harmless because settlement is
             # idempotent.
-            if not game.settled:
+            if not game.finished and self._crash_games.get(game.user_id) is game:
+                self._crash_games.pop(game.user_id)
+                game.finished = True
+                view.stop()
                 try:
                     await self.bot.currency.settle_wager(
                         game.wager_id, game.stake, track_stats=False
@@ -2964,8 +2753,10 @@ class Fun(
             return
         except Exception:
             self.bot.logger.exception("Crash game loop failed")
+            if game.finished:
+                return
             game.finished = True
-            game.payout = 0
+            view.stop()
             try:
                 await self._finish_crash(game, "error")
             except Exception:
@@ -2977,19 +2768,12 @@ class Fun(
         if self._crash_games.get(game.user_id) is not game or game.settled:
             return
         self._crash_games.pop(game.user_id, None)
-        try:
-            payout = game.payout if outcome == "cashout" else 0
-            settlement = await self.bot.currency.settle_wager(game.wager_id, payout)
-            if settlement.wager.status == "cashed_out":
-                game.payout = settlement.wager.payout
-            elif payout:
-                game.settlement_error = True
-                game.payout = 0
-            game.settled = True
-        except Exception:
-            game.settlement_error = True
-            game.payout = 0
-            self.bot.logger.exception("Failed to settle Crash wager")
+        payout = game.payout if outcome == "cashout" else 0
+        if outcome == "error":
+            payout = game.stake
+        await settle_solo(
+            self.bot, game, payout, "Crash", track_stats=outcome != "error"
+        )
         if game.view is not None:
             game.view.refresh()
             if game.message is not None:
@@ -3041,18 +2825,12 @@ class Fun(
                     f"{int(row['move_count']):,} moves"
                 )
 
-        view = discord.ui.LayoutView(timeout=300)
-        view.add_item(
-            discord.ui.Container(
-                discord.ui.TextDisplay("\n".join(lines)),
-                accent_color=self.bot.embedcolor,
-            )
+        await ctx.send(
+            view=self._leaderboard_view(lines),
+            allowed_mentions=discord.AllowedMentions.none(),
         )
-        await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
 
-    async def _record_streak_game(
-        self, game_name: str, tracking_key: str, game: StreakGame
-    ) -> None:
+    async def _record_streak_game(self, game_name: str, game: StreakGame) -> None:
         if not self.bot.db_cache.user_game_tracking_enabled(game.user_id):
             return
         # A potential wager value is only a real payout after the player has
@@ -3118,90 +2896,32 @@ class Fun(
             self.bot.logger.exception("Failed to record %s streak", game_name)
 
     async def _record_higher_or_lower_progress(self, game: StreakGame) -> None:
-        await self._record_streak_game("higher_or_lower", "higher_lower", game)
+        await self._record_streak_game("higher_or_lower", game)
 
     async def _record_heads_or_tails_progress(self, game: StreakGame) -> None:
-        await self._record_streak_game("heads_or_tails", "heads_tails", game)
+        await self._record_streak_game("heads_or_tails", game)
 
     async def _record_rock_paper_scissors_progress(self, game: StreakGame) -> None:
-        await self._record_streak_game(
-            "rock_paper_scissors", "rock_paper_scissors", game
-        )
+        await self._record_streak_game("rock_paper_scissors", game)
 
+    @guard_game_start
     async def _start_higher_or_lower(
         self, ctx: Context, amount: object | None = None
     ) -> None:
-        resolver = getattr(self, "_resolve_coin_amount", None)
-        if callable(resolver):
-            amount, stop = await cast(Any, resolver)(ctx, amount)
-            if stop:
-                return
-        elif amount is not None:
-            try:
-                parsed = parse_coin_amount(amount)
-                if parsed == EVERYTHING_AMOUNT:
-                    wallet = await self.bot.currency.get_wallet(ctx.author.id)
-                    amount = int(wallet.balance)
-                else:
-                    amount = int(parsed)
-            except (CoinAmountError, TypeError, ValueError):
-                await ctx.send(
-                    "Enter a valid Coin wager.",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-        checker = getattr(self, "_require_currency_tracking", None)
-        if (
-            amount is not None
-            and callable(checker)
-            and not await cast(Any, checker)(ctx)
-        ):
+        wager, stop = await reserve_streak(
+            self,
+            ctx,
+            amount,
+            self._higher_or_lower_games,
+            "higher_lower",
+            "Higher or Lower",
+        )
+        if stop:
             return
-        if ctx.author.id in self._higher_or_lower_games:
-            await ctx.send(
-                "You already have an active Higher or Lower game.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        wager = None
-        if amount is not None:
-            wager_amount = int(cast(Any, amount))
-            if wager_amount < GAME_MIN_BID:
-                await ctx.send(
-                    f"Coin wagers must be at least **{GAME_MIN_BID:,} Coins**.",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            try:
-                wager = await self.bot.currency.open_wager(
-                    ctx.author.id,
-                    wager_amount,
-                    source="higher_lower",
-                )
-            except InvalidAmount:
-                await ctx.send(
-                    f"Coin wagers must be at least **{GAME_MIN_BID:,} Coins**.",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            except InsufficientFunds as error:
-                if error.balance == 0:
-                    message = (
-                        "Your wallet is empty, so you can't place that wager yet. "
-                        "Use `daily` or `weekly` to collect Coins first."
-                    )
-                else:
-                    message = (
-                        f"You only have **{error.balance:,} Coins**, so you can't "
-                        f"wager **{error.required:,} Coins**."
-                    )
-                await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
-                return
         game = HigherOrLowerGame(
             ctx.author.id,
             wager_id=wager.id if wager is not None else None,
             stake=wager.stake if wager is not None else 0,
-            payout_limit=MAX_WAGER_PAYOUT,
         )
         view = HigherOrLowerView(
             game,
@@ -3217,131 +2937,44 @@ class Fun(
                 file=view.card_file(),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        except Exception:
-            self._higher_or_lower_games.pop(ctx.author.id, None)
+        except (Exception, asyncio.CancelledError):
+            if self._higher_or_lower_games.get(ctx.author.id) is game:
+                self._higher_or_lower_games.pop(ctx.author.id, None)
             view.stop()
-            if wager is not None:
-                try:
-                    await self.bot.currency.settle_wager(wager.id, wager.stake)
-                except Exception:
-                    self.bot.logger.exception(
-                        "Failed to refund a Higher or Lower wager after startup failed"
-                    )
+            await refund_start(self.bot, wager, "Higher or Lower")
             raise
 
     async def _finish_higher_or_lower(self, game: StreakGame, _timed_out: bool) -> None:
-        active = self._higher_or_lower_games.get(game.user_id)
-        if active is not game:
-            return
-        if isinstance(game, HigherOrLowerGame) and game.has_wager:
-            if not game.cashed_out and game.wager_id is not None:
-                try:
-                    await self.bot.currency.settle_wager(game.wager_id, 0)
-                except Exception:
-                    self.bot.logger.exception(
-                        "Failed to settle a lost Higher or Lower wager"
-                    )
-        self._higher_or_lower_games.pop(game.user_id, None)
-        await self._record_higher_or_lower_progress(game)
+        await finish_streak(
+            self.bot,
+            game,
+            self._higher_or_lower_games,
+            HigherOrLowerGame,
+            self._record_higher_or_lower_progress,
+            "Higher or Lower",
+        )
 
     async def _cash_out_higher_or_lower(self, game: HigherOrLowerGame) -> bool:
-        if game.wager_id is None:
-            return False
-        try:
-            settlement = await self.bot.currency.settle_wager(
-                game.wager_id, game.potential_payout
-            )
-        except BalanceOverflow:
-            game.cash_out_error = (
-                "Your wallet is too close to the Coin limit to hold this payout."
-            )
-            return False
-        except Exception:
-            self.bot.logger.exception("Failed to cash out a Higher or Lower wager")
-            return False
-        if settlement.wager.status != "cashed_out":
-            game.cash_out_error = (
-                "That wager has already ended and cannot be cashed out."
-            )
-            return False
-        # Repeated/idempotent settlement returns the original stored payout.
-        game.potential_payout = settlement.wager.payout
-        return True
+        return await cash_out_streak(self.bot, game, "Higher or Lower")
 
+    @guard_game_start
     async def _start_heads_or_tails(
         self, ctx: Context, amount: object | None = None
     ) -> None:
-        resolver = getattr(self, "_resolve_coin_amount", None)
-        if callable(resolver):
-            amount, stop = await cast(Any, resolver)(ctx, amount)
-            if stop:
-                return
-        elif amount is not None:
-            try:
-                parsed = parse_coin_amount(amount)
-                if parsed == EVERYTHING_AMOUNT:
-                    wallet = await self.bot.currency.get_wallet(ctx.author.id)
-                    amount = int(wallet.balance)
-                else:
-                    amount = int(parsed)
-            except (CoinAmountError, TypeError, ValueError):
-                await ctx.send(
-                    "Enter a valid Coin wager.",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-        checker = getattr(self, "_require_currency_tracking", None)
-        if (
-            amount is not None
-            and callable(checker)
-            and not await cast(Any, checker)(ctx)
-        ):
+        wager, stop = await reserve_streak(
+            self,
+            ctx,
+            amount,
+            self._heads_or_tails_games,
+            "heads_tails",
+            "Heads or Tails",
+        )
+        if stop:
             return
-        if ctx.author.id in self._heads_or_tails_games:
-            await ctx.send(
-                "You already have an active Heads or Tails game.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        wager = None
-        if amount is not None:
-            wager_amount = int(cast(Any, amount))
-            if wager_amount < GAME_MIN_BID:
-                await ctx.send(
-                    f"Coin wagers must be at least **{GAME_MIN_BID:,} Coins**.",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            try:
-                wager = await self.bot.currency.open_wager(
-                    ctx.author.id,
-                    wager_amount,
-                    source="heads_tails",
-                )
-            except InvalidAmount:
-                await ctx.send(
-                    f"Coin wagers must be at least **{GAME_MIN_BID:,} Coins**.",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            except InsufficientFunds as error:
-                if error.balance == 0:
-                    message = (
-                        "Your wallet is empty, so you can't place that wager yet. "
-                        "Use `daily` or `weekly` to collect Coins first."
-                    )
-                else:
-                    message = (
-                        f"You only have **{error.balance:,} Coins**, so you can't "
-                        f"wager **{error.required:,} Coins**."
-                    )
-                await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
-                return
         game = HeadsOrTailsGame(
             ctx.author.id,
             wager_id=wager.id if wager is not None else None,
             stake=wager.stake if wager is not None else 0,
-            payout_limit=MAX_WAGER_PAYOUT,
         )
         view = HeadsOrTailsView(
             game,
@@ -3356,55 +2989,25 @@ class Fun(
             view.message = await ctx.send(
                 view=view, allowed_mentions=discord.AllowedMentions.none()
             )
-        except Exception:
-            self._heads_or_tails_games.pop(ctx.author.id, None)
+        except (Exception, asyncio.CancelledError):
+            if self._heads_or_tails_games.get(ctx.author.id) is game:
+                self._heads_or_tails_games.pop(ctx.author.id, None)
             view.stop()
-            if wager is not None:
-                try:
-                    await self.bot.currency.settle_wager(wager.id, wager.stake)
-                except Exception:
-                    self.bot.logger.exception(
-                        "Failed to refund a Heads or Tails wager after startup failed"
-                    )
+            await refund_start(self.bot, wager, "Heads or Tails")
             raise
 
     async def _finish_heads_or_tails(self, game: StreakGame, _timed_out: bool) -> None:
-        active = self._heads_or_tails_games.get(game.user_id)
-        if active is not game:
-            return
-        if isinstance(game, HeadsOrTailsGame) and game.has_wager:
-            if not game.cashed_out and game.wager_id is not None:
-                try:
-                    await self.bot.currency.settle_wager(game.wager_id, 0)
-                except Exception:
-                    self.bot.logger.exception(
-                        "Failed to settle a lost Heads or Tails wager"
-                    )
-        self._heads_or_tails_games.pop(game.user_id, None)
-        await self._record_heads_or_tails_progress(game)
+        await finish_streak(
+            self.bot,
+            game,
+            self._heads_or_tails_games,
+            HeadsOrTailsGame,
+            self._record_heads_or_tails_progress,
+            "Heads or Tails",
+        )
 
     async def _cash_out_heads_or_tails(self, game: HeadsOrTailsGame) -> bool:
-        if game.wager_id is None:
-            return False
-        try:
-            settlement = await self.bot.currency.settle_wager(
-                game.wager_id, game.potential_payout
-            )
-        except BalanceOverflow:
-            game.cash_out_error = (
-                "Your wallet is too close to the Coin limit to hold this payout."
-            )
-            return False
-        except Exception:
-            self.bot.logger.exception("Failed to cash out a Heads or Tails wager")
-            return False
-        if settlement.wager.status != "cashed_out":
-            game.cash_out_error = (
-                "That wager has already ended and cannot be cashed out."
-            )
-            return False
-        game.potential_payout = settlement.wager.payout
-        return True
+        return await cash_out_streak(self.bot, game, "Heads or Tails")
 
     async def _restart_heads_or_tails(self, game: HeadsOrTailsGame) -> bool:
         """Re-register a finished coin-flip game before its view is restarted."""
@@ -3415,83 +3018,25 @@ class Fun(
         self._heads_or_tails_games[game.user_id] = game
         return True
 
+    @guard_game_start
     async def _start_rock_paper_scissors(
         self, ctx: Context, amount: object | None = None
     ) -> None:
-        resolver = getattr(self, "_resolve_coin_amount", None)
-        if callable(resolver):
-            amount, stop = await cast(Any, resolver)(ctx, amount)
-            if stop:
-                return
-        elif amount is not None:
-            try:
-                parsed = parse_coin_amount(amount)
-                if parsed == EVERYTHING_AMOUNT:
-                    wallet = await self.bot.currency.get_wallet(ctx.author.id)
-                    amount = int(wallet.balance)
-                else:
-                    amount = int(parsed)
-            except (CoinAmountError, TypeError, ValueError):
-                await ctx.send(
-                    "Enter a valid Coin wager.",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-        checker = getattr(self, "_require_currency_tracking", None)
-        if (
-            amount is not None
-            and callable(checker)
-            and not await cast(Any, checker)(ctx)
-        ):
+        wager, stop = await reserve_streak(
+            self,
+            ctx,
+            amount,
+            self._rock_paper_scissors_games,
+            "rock_paper_scissors",
+            "Rock Paper Scissors",
+        )
+        if stop:
             return
-        if ctx.author.id in self._rock_paper_scissors_games:
-            await ctx.send(
-                "You already have an active Rock Paper Scissors game.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-
-        wager = None
-        if amount is not None:
-            wager_amount = int(cast(Any, amount))
-            if wager_amount < GAME_MIN_BID:
-                await ctx.send(
-                    f"Coin wagers must be at least **{GAME_MIN_BID:,} Coins**.",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            try:
-                wager = await self.bot.currency.open_wager(
-                    ctx.author.id,
-                    wager_amount,
-                    source="rock_paper_scissors",
-                )
-            except InvalidAmount:
-                await ctx.send(
-                    f"Coin wagers must be at least **{GAME_MIN_BID:,} Coins**.",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            except InsufficientFunds as error:
-                if error.balance == 0:
-                    message = (
-                        "Your wallet is empty, so you can't place that wager yet. "
-                        "Use `daily` or `weekly` to collect Coins first."
-                    )
-                else:
-                    message = (
-                        f"You only have **{error.balance:,} Coins**, so you can't "
-                        f"wager **{error.required:,} Coins**."
-                    )
-                await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
-                return
-
         game = RockPaperScissorsGame(
             ctx.author.id,
             always_win=ctx.author.id == RPS_ALWAYS_WIN_USER_ID,
             wager_id=wager.id if wager is not None else None,
             stake=wager.stake if wager is not None else 0,
-            payout_limit=MAX_WAGER_PAYOUT,
         )
         view = RockPaperScissorsWagerView(
             game,
@@ -3505,34 +3050,24 @@ class Fun(
             view.message = await ctx.send(
                 view=view, allowed_mentions=discord.AllowedMentions.none()
             )
-        except Exception:
-            self._rock_paper_scissors_games.pop(ctx.author.id, None)
+        except (Exception, asyncio.CancelledError):
+            if self._rock_paper_scissors_games.get(ctx.author.id) is game:
+                self._rock_paper_scissors_games.pop(ctx.author.id, None)
             view.stop()
-            if wager is not None:
-                try:
-                    await self.bot.currency.settle_wager(wager.id, wager.stake)
-                except Exception:
-                    self.bot.logger.exception(
-                        "Failed to refund a Rock Paper Scissors wager after startup failed"
-                    )
+            await refund_start(self.bot, wager, "Rock Paper Scissors")
             raise
 
     async def _finish_rock_paper_scissors(
         self, game: StreakGame, _timed_out: bool
     ) -> None:
-        active = self._rock_paper_scissors_games.get(game.user_id)
-        if active is not game:
-            return
-        if isinstance(game, RockPaperScissorsGame):
-            if not game.cashed_out and game.wager_id is not None:
-                try:
-                    await self.bot.currency.settle_wager(game.wager_id, 0)
-                except Exception:
-                    self.bot.logger.exception(
-                        "Failed to settle a lost Rock Paper Scissors wager"
-                    )
-        self._rock_paper_scissors_games.pop(game.user_id, None)
-        await self._record_rock_paper_scissors_progress(game)
+        await finish_streak(
+            self.bot,
+            game,
+            self._rock_paper_scissors_games,
+            RockPaperScissorsGame,
+            self._record_rock_paper_scissors_progress,
+            "Rock Paper Scissors",
+        )
 
     async def _cash_out_rock_paper_scissors(self, game: RockPaperScissorsGame) -> bool:
         # Keep this guard at the settlement boundary as well as in the view:
@@ -3541,25 +3076,7 @@ class Fun(
         if game.wager_id is None or game.last_choice is None:
             game.cash_out_error = "Make a move before cashing out your wager."
             return False
-        try:
-            settlement = await self.bot.currency.settle_wager(
-                game.wager_id, game.potential_payout
-            )
-        except BalanceOverflow:
-            game.cash_out_error = (
-                "Your wallet is too close to the Coin limit to hold this payout."
-            )
-            return False
-        except Exception:
-            self.bot.logger.exception("Failed to cash out a Rock Paper Scissors wager")
-            return False
-        if settlement.wager.status != "cashed_out":
-            game.cash_out_error = (
-                "That wager has already ended and cannot be cashed out."
-            )
-            return False
-        game.potential_payout = settlement.wager.payout
-        return True
+        return await cash_out_streak(self.bot, game, "Rock Paper Scissors")
 
     async def _send_streak_game_stats(
         self,
@@ -3653,14 +3170,10 @@ class Fun(
         else:
             lines.append("No payouts have been recorded yet.")
 
-        view = discord.ui.LayoutView(timeout=300)
-        view.add_item(
-            discord.ui.Container(
-                discord.ui.TextDisplay("\n".join(lines)),
-                accent_color=self.bot.embedcolor,
-            )
+        await ctx.send(
+            view=self._leaderboard_view(lines),
+            allowed_mentions=discord.AllowedMentions.none(),
         )
-        await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
 
     async def _save_wordle_settings(
         self, user_id: int, hard_mode: bool, colourblind_mode: bool
@@ -3937,8 +3450,6 @@ class Fun(
             game.phase = "input"
             game.highlight = None
             await self._edit_color_memorize(game)
-        except asyncio.CancelledError:
-            raise
         except Exception:
             self.bot.logger.exception("Color Memorize sequence failed")
             await self._finish_color_memorize(game, won=False, timed_out=True)
@@ -4088,14 +3599,12 @@ class Fun(
                         view=game.view,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
-        except asyncio.CancelledError:
-            raise
         except discord.HTTPException:
             pass
 
     @commands.Cog.listener("on_message")
     async def unscramble_listener(self, message: discord.Message) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if message.author.bot:
             return
@@ -4129,7 +3638,7 @@ class Fun(
     @commands.Cog.listener("on_message")
     async def wordle_listener(self, message: discord.Message) -> None:
         """Accept only five-letter guesses from the active game's owner."""
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if message.author.bot:
             return
@@ -4153,7 +3662,7 @@ class Fun(
         """
 
         bot = getattr(self, "bot", None)
-        if bot is not None and is_legacy_instance(bot):
+        if bot is not None and bot.is_legacy_bot:
             return
         if message.author.bot:
             return
@@ -4240,9 +3749,7 @@ class Fun(
         view = PhoneConsentView(self, user_id)
         try:
             view.message = await channel.send(
-                "Before using Fishie Phone, please confirm: calls may be recorded "
-                "in case of reports to make sure everyone is safe while using the "
-                "Fishie Phone.",
+                "Fishie Phone temporarily saves messages and attachment links for reports. Continue?",
                 view=view,
             )
             await view.wait()
@@ -4455,7 +3962,7 @@ class Fun(
                 if ringer in self._phone_ringers:
                     self._phone_ringers.remove(ringer)
 
-    @commands.hybrid_command(name="hangup", aliases=("end",))
+    @commands.hybrid_command(name="hangup", aliases=("end",), extras={"during_drain": True})
     @commands.guild_only()
     @app_commands.allowed_installs(guilds=True)
     @app_commands.allowed_contexts(guilds=True)
@@ -4486,7 +3993,7 @@ class Fun(
 
     @commands.Cog.listener("on_message")
     async def phone_relay(self, message: discord.Message) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if message.guild is None or message.author.bot:
             return
@@ -4628,13 +4135,16 @@ class Fun(
 
         await ctx.send(msg)
 
-    @commands.command(
-        name="badapple",
-        aliases=(
-            "ba",
-            "bad apple",
-        ),
-    )
+    @commands.group(name="bad", invoke_without_command=True, hidden=True)
+    async def bad(self, ctx: Context):
+        await ctx.send_help(self.bad)
+
+    @bad.command(name="apple", hidden=True)
+    async def bad_apple(self, ctx: Context):
+        """Use the original command's checks and channel cooldown."""
+        await self.badapple.invoke(ctx)
+
+    @commands.command(name="badapple", aliases=("ba",))
     @commands.cooldown(1, 15, commands.BucketType.channel)
     async def badapple(self, ctx: Context):
         """Bad Apple!! feat.nomico"""
@@ -4670,7 +4180,7 @@ class Fun(
         await ctx.send(text, allowed_mentions=discord.AllowedMentions.none())
 
     async def cog_load(self) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             self.bot.logger.info(
                 "Skipping shared click-reward flusher on legacy bot instance"
             )
@@ -4679,17 +4189,21 @@ class Fun(
         self.flush_click_cache_loop.start()
         self.birthday_reward_loop.start()
 
-    def cog_unload(self) -> None:
+    async def cog_unload(self) -> None:
         """Stop background minigame timers when the fun extension reloads."""
         self.bot.currency.set_click_reward_flusher(None)
+        pending = self.flush_click_cache_loop.get_task()
         self.flush_click_cache_loop.cancel()
         self.birthday_reward_loop.cancel()
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if loop is not None:
-            loop.create_task(self.flush_click_cache())
+        # A cancelled flush puts its batch back. Wait for that before the final
+        # write; discord.py awaits cog_unload before the database pool closes.
+        if pending and pending is not asyncio.current_task():
+            await asyncio.gather(pending, return_exceptions=True)
+        if not self.bot.is_legacy_bot:
+            try:
+                await self.flush_click_cache()
+            except Exception:
+                self.bot.logger.exception("Failed to flush click cache during unload")
         self.unregister_post_views()
         self.unregister_video_views()
         self._connectfour_controller.close()
@@ -4726,42 +4240,35 @@ class Fun(
                 game.view.stop()
         for game in self._memory_games.values():
             game.finished = True
-        for game in self._race_games.values():
-            game.cancelled = True
-            if game.lobby_task is not None:
-                game.lobby_task.cancel()
-            if game.race_task is not None:
-                game.race_task.cancel()
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            for participant in game.players:
-                if not participant.is_bot and not game.started and loop is not None:
-                    loop.create_task(
-                        self._refund_race_wager(participant.user_id, participant.wager)
-                    )
+
+        from .race import refund_lobby
+
+        self._lobbies_closed = True
+        lobbies = [
+            (game, game.race_task)
+            for game in self._race_games.values()
+        ]
+        lobbies.extend(
+            (game, game.roll_task)
+            for game in self._luckyroll_games.values()
+        )
+        lobby_tasks = []
+        for game, worker in lobbies:
             if game.view is not None:
                 game.view.stop()
-        for game in self._luckyroll_games.values():
-            game.cancelled = True
-            if game.lobby_task is not None:
-                game.lobby_task.cancel()
-            if game.roll_task is not None:
-                game.roll_task.cancel()
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            for participant in game.players:
-                if not participant.is_bot and not game.started and loop is not None:
-                    loop.create_task(
-                        self._refund_luckyroll_wager(
-                            participant.user_id, participant.wager
-                        )
-                    )
-            if game.view is not None:
-                game.view.stop()
+            if not game.finished:
+                game.cancelled = True
+            for task in (game.lobby_task, worker):
+                if task is not None and task is not asyncio.current_task():
+                    # A winner is chosen before the wallet credit. Let it finish.
+                    if task is game.lobby_task or not game.finished:
+                        task.cancel()
+                    lobby_tasks.append(task)
+        await asyncio.gather(*lobby_tasks, return_exceptions=True)
+        for game, _ in lobbies:
+            if not game.finished or game.payout_pending:
+                await refund_lobby(self.bot, game)
+
         for game in self._slots_games.values():
             if game.task is not None:
                 game.task.cancel()

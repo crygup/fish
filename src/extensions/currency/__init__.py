@@ -4,7 +4,7 @@ import asyncio
 import random
 import re
 import unicodedata
-from collections.abc import Coroutine, Mapping
+from collections.abc import Coroutine
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -19,38 +19,46 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import Cog
-from core.badges import BadgeAlreadyOwned, BadgeNotFound, refresh_stat_badges
-from core.catalogs import sync_shop_catalog
-from core.currency import (
-    COIN_AMOUNT_DESCRIPTION,
-    EVERYTHING_AMOUNT,
+from extensions.fun.minigames import scramble_word
+from extensions.fun.wordle import get_wordle_settings, new_wordle_game
+from services.click_reef import profile as reef
+from services.economy.badges import (
+    BadgeAlreadyOwned,
+    BadgeNotFound,
+    BadgePurchase,
+    refresh_stat_badges,
+)
+from services.economy.catalogs import sync_shop_catalog
+from services.economy.games import (
     LOTTERY_TICKET_PRICE,
-    BalanceOverflow,
-    ClaimType,
-    CoinAmountError,
-    ColorAlreadyOwned,
-    ColorNotOwned,
-    CurrencyEarnings,
-    CurrencyEarningSource,
-    InsufficientFunds,
-    InvalidAmount,
     LotteryDraw,
     LotteryStatus,
+    lottery_period_start,
+)
+from services.economy.inventory import (
+    ColorAlreadyOwned,
+    ColorNotOwned,
     RacingEmojiAlreadyOwned,
     RacingEmojiNotOwned,
     RingEquipped,
     RingNotOwned,
     TitleAlreadyOwned,
     TitleNotOwned,
-    claim_period_start,
-    lottery_period_start,
-    next_claim_reset,
+)
+from services.economy.rewards import ClaimType, claim_period_start, next_claim_reset
+from services.economy.wallet import (
+    COIN_AMOUNT_DESCRIPTION,
+    EVERYTHING_AMOUNT,
+    BalanceOverflow,
+    CoinAmountError,
+    CurrencyEarnings,
+    CurrencyEarningSource,
+    InsufficientFunds,
+    InvalidAmount,
     parse_coin_amount,
 )
-from core.handoff import is_legacy_instance
-from extensions.fun.wordle import get_wordle_settings, new_wordle_game
+from services.rows import row_value as _catalog_row_value
 from utils.formats import plural
-from utils.paths import FILES_ROOT
 from utils.racing_emoji import classify_racing_emoji
 from utils.shop_catalog import SHOP_CATALOG
 
@@ -60,11 +68,12 @@ from .profile_card import (
     render_profile_card,
     resolve_badge_images,
 )
-from .work import WorkClickView, WorkMathView, WorkWordleView
+from .work import WorkClickView, WorkMathView, WorkWordleView, work_easy_words
 
 if TYPE_CHECKING:
     from core import Fishie
     from extensions.context import Context
+    from extensions.fun import Fun
 
 
 DAILY_COINS = 100
@@ -295,9 +304,7 @@ def _earnings_source_detail_label(source: str) -> str:
         action = action.removeprefix("wager_").replace("_", " ").title()
         return action or _currency_source_label(game)
     if raw.startswith("pvp_") or raw.startswith("pvp:"):
-        action, separator, game = raw.partition(":")
-        if separator:
-            return action.removeprefix("pvp_").replace("_", " ").title()
+        action = raw.partition(":")[0]
         return action.removeprefix("pvp_").replace("_", " ").title()
     if raw.startswith("claim_"):
         return raw.removeprefix("claim_").replace("_", " ").title()
@@ -509,121 +516,42 @@ class EarningsView(discord.ui.LayoutView):
         self.add_item(discord.ui.ActionRow(EarningsCategorySelect(self)))
 
 
+@dataclass(frozen=True, slots=True)
+class _ShopSnapshot:
+    """One read-only ownership snapshot for the lifetime of a shop message."""
+
+    accent_color: discord.Colour | int | None = None
+    command_prefix: str = "fish "
+    badges: frozenset[str] = frozenset()
+    titles: frozenset[str] = frozenset()
+    colors: frozenset[str] = frozenset()
+    racing: frozenset[str] = frozenset()
+
+    def menu(self, selected: str | None = None) -> discord.ui.ActionRow:
+        return discord.ui.ActionRow(ShopCategorySelect(self, selected))
+
+
 class ShopCategorySelect(discord.ui.Select):
     """Switch between the available Coins shop categories."""
 
-    def __init__(
-        self,
-        *,
-        accent_color: discord.Colour | int | None = None,
-        selected: str | None = None,
-        command_prefix: str = "fish ",
-        owned_badges: frozenset[str] = frozenset(),
-        owned_titles: frozenset[str] = frozenset(),
-        owned_colors: frozenset[str] = frozenset(),
-        owned_racing: frozenset[str] = frozenset(),
-    ) -> None:
-        self.accent_color = accent_color
-        self.command_prefix = command_prefix
-        self.owned_badges = owned_badges
-        self.owned_titles = owned_titles
-        self.owned_colors = owned_colors
-        self.owned_racing = owned_racing
-        options = [
-            discord.SelectOption(
-                label="Badges",
-                value="badges",
-                description="Browse purchasable profile badges.",
-                default=selected == "badges",
-            ),
-            discord.SelectOption(
-                label="Titles",
-                value="titles",
-                description="Browse purchasable profile titles.",
-                default=selected == "titles",
-            ),
-            discord.SelectOption(
-                label="Colors",
-                value="colors",
-                description="Browse purchasable profile colors.",
-                default=selected == "colors",
-            ),
-            discord.SelectOption(
-                label="Lottery",
-                value="lottery",
-                description="Learn about lottery tickets and the hourly draw.",
-                default=selected == "lottery",
-            ),
-            discord.SelectOption(
-                label="Racing Emoji",
-                value="racing-emoji",
-                description="Choose an emoji for Sea Animal Race.",
-                default=selected == "racing-emoji",
-            ),
-            discord.SelectOption(
-                label="Rings",
-                value="rings",
-                description="Browse rings used for marriage.",
-                default=selected == "rings",
-            ),
-        ]
+    def __init__(self, shop: _ShopSnapshot, selected: str | None = None) -> None:
+        self.shop = shop
         super().__init__(
             placeholder="Choose a shop category",
-            min_values=1,
-            max_values=1,
-            options=options,
+            options=[
+                discord.SelectOption(
+                    label=category.label,
+                    value=key,
+                    description=category.description,
+                    default=selected == key,
+                )
+                for key, category in _SHOP_CATEGORIES.items()
+            ],
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        category = self.values[0] if self.values else ""
-        if category == "badges":
-            view: discord.ui.LayoutView = BadgeShopView(
-                accent_color=self.accent_color,
-                command_prefix=self.command_prefix,
-                owned_badges=self.owned_badges,
-                owned_titles=self.owned_titles,
-                owned_colors=self.owned_colors,
-                owned_racing=self.owned_racing,
-            )
-        elif category == "titles":
-            view = TitleShopView(
-                accent_color=self.accent_color,
-                command_prefix=self.command_prefix,
-                owned_badges=self.owned_badges,
-                owned_titles=self.owned_titles,
-                owned_colors=self.owned_colors,
-                owned_racing=self.owned_racing,
-            )
-        elif category == "racing-emoji":
-            view = RacingEmojiShopView(
-                accent_color=self.accent_color,
-                command_prefix=self.command_prefix,
-                owned_racing=self.owned_racing,
-            )
-        elif category == "colors":
-            view = ColorShopView(
-                accent_color=self.accent_color,
-                command_prefix=self.command_prefix,
-                owned_badges=self.owned_badges,
-                owned_titles=self.owned_titles,
-                owned_colors=self.owned_colors,
-                owned_racing=self.owned_racing,
-            )
-        elif category == "lottery":
-            view = LotteryShopView(
-                accent_color=self.accent_color,
-                command_prefix=self.command_prefix,
-                owned_badges=self.owned_badges,
-                owned_titles=self.owned_titles,
-                owned_colors=self.owned_colors,
-                owned_racing=self.owned_racing,
-            )
-        elif category == "rings":
-            view = RingShopView(
-                accent_color=self.accent_color,
-                command_prefix=self.command_prefix,
-            )
-        else:  # pragma: no cover - Discord only sends configured option values.
+        category = _SHOP_CATEGORIES.get(self.values[0] if self.values else "")
+        if category is None:
             await interaction.response.send_message(
                 "That shop category is unavailable.",
                 ephemeral=True,
@@ -631,7 +559,7 @@ class ShopCategorySelect(discord.ui.Select):
             )
             return
         await interaction.response.edit_message(
-            view=view,
+            view=category.view(self.shop),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -639,16 +567,7 @@ class ShopCategorySelect(discord.ui.Select):
 class BadgeShopView(discord.ui.LayoutView):
     """Components V2 presentation of the purchasable badge catalog."""
 
-    def __init__(
-        self,
-        *,
-        accent_color: discord.Colour | int | None = None,
-        command_prefix: str = "fish ",
-        owned_badges: frozenset[str] = frozenset(),
-        owned_titles: frozenset[str] = frozenset(),
-        owned_colors: frozenset[str] = frozenset(),
-        owned_racing: frozenset[str] = frozenset(),
-    ) -> None:
+    def __init__(self, shop: _ShopSnapshot = _ShopSnapshot()) -> None:
         super().__init__(timeout=600)
         # Disabled catalog rows remain available for existing owners to sell
         # or manage, but are omitted from the public shop.
@@ -665,7 +584,7 @@ class BadgeShopView(discord.ui.LayoutView):
                 f"{label} (`{offer.command_selector}`) · " f"**{offer.price:,} Coins**"
             )
             lines.append(
-                f"~~{line}~~" if _shop_badge_owned(offer, owned_badges) else line
+                f"~~{line}~~" if _shop_badge_owned(offer, shop.badges) else line
             )
         self.add_item(
             discord.ui.Container(
@@ -677,24 +596,12 @@ class BadgeShopView(discord.ui.LayoutView):
                 discord.ui.TextDisplay("\n".join(lines)),
                 discord.ui.Separator(),
                 discord.ui.TextDisplay(
-                    f"Purchase one with `{command_prefix}purchase badge <badge>`."
+                    f"Purchase one with `{shop.command_prefix}purchase badge <badge>`."
                 ),
-                accent_color=accent_color,
+                accent_color=shop.accent_color,
             )
         )
-        self.add_item(
-            discord.ui.ActionRow(
-                ShopCategorySelect(
-                    accent_color=accent_color,
-                    selected="badges",
-                    command_prefix=command_prefix,
-                    owned_badges=owned_badges,
-                    owned_titles=owned_titles,
-                    owned_colors=owned_colors,
-                    owned_racing=owned_racing,
-                )
-            )
-        )
+        self.add_item(shop.menu("badges"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -727,23 +634,9 @@ class RingOffer:
 class TitleShopView(discord.ui.LayoutView):
     """Components V2 presentation of the purchasable title catalog."""
 
-    def __init__(
-        self,
-        *,
-        accent_color: discord.Colour | int | None = None,
-        command_prefix: str = "fish ",
-        owned_titles: frozenset[str] = frozenset(),
-        owned_badges: frozenset[str] = frozenset(),
-        owned_colors: frozenset[str] = frozenset(),
-        owned_racing: frozenset[str] = frozenset(),
-    ) -> None:
+    def __init__(self, shop: _ShopSnapshot = _ShopSnapshot()) -> None:
         super().__init__(timeout=600)
-        self.accent_color = accent_color
-        self.command_prefix = command_prefix
-        self.owned_badges = owned_badges
-        self.owned_titles = owned_titles
-        self.owned_colors = owned_colors
-        self.owned_racing = owned_racing
+        self.shop = shop
         self.category_index = 0
         self.page_index = 0
         self._render()
@@ -851,7 +744,7 @@ class TitleShopView(discord.ui.LayoutView):
                 f"{display_name} (`{offer.command_selector}`) · "
                 f"**{offer.price:,} Coins**"
             )
-            lines.append(f"~~{line}~~" if offer.key in self.owned_titles else line)
+            lines.append(f"~~{line}~~" if offer.key in self.shop.titles else line)
         lines.append(f"-# Page {self.page_index + 1}/{len(pages)}")
 
         previous_category = discord.ui.Button(
@@ -878,7 +771,7 @@ class TitleShopView(discord.ui.LayoutView):
                 discord.ui.TextDisplay("\n".join(lines)),
                 discord.ui.Separator(),
                 discord.ui.TextDisplay(
-                    f"Purchase one with `{self.command_prefix}purchase title <title>`."
+                    f"Purchase one with `{self.shop.command_prefix}purchase title <title>`."
                 ),
                 discord.ui.Separator(),
                 discord.ui.ActionRow(
@@ -887,22 +780,10 @@ class TitleShopView(discord.ui.LayoutView):
                     next_page,
                     next_category,
                 ),
-                accent_color=self.accent_color,
+                accent_color=self.shop.accent_color,
             )
         )
-        self.add_item(
-            discord.ui.ActionRow(
-                ShopCategorySelect(
-                    accent_color=self.accent_color,
-                    selected="titles",
-                    command_prefix=self.command_prefix,
-                    owned_badges=self.owned_badges,
-                    owned_titles=self.owned_titles,
-                    owned_colors=self.owned_colors,
-                    owned_racing=self.owned_racing,
-                )
-            )
-        )
+        self.add_item(self.shop.menu("titles"))
 
     async def _previous_category(self, interaction: discord.Interaction) -> None:
         self.category_index = (self.category_index - 1) % len(self._categories())
@@ -974,166 +855,6 @@ class RacingEmojiCategory:
     enabled: bool = True
 
 
-RACING_EMOJI_BLOCKED_MARKERS = frozenset(
-    {
-        "square",
-        "circle",
-        "diamond",
-        "triangle",
-        "octagon",
-        "rectangle",
-    }
-)
-RACING_EMOJI_SEA_MARKERS = frozenset(
-    {
-        "fish",
-        "octopus",
-        "squid",
-        "jellyfish",
-        "shrimp",
-        "lobster",
-        "crab",
-        "blowfish",
-        "tropical_fish",
-        "dolphin",
-        "whale",
-        "shark",
-        "seal",
-        "crocodile",
-        "otter",
-        "oyster",
-        "coral",
-        "shell",
-    }
-)
-RACING_EMOJI_ANIMAL_MARKERS = frozenset(
-    {
-        "animal",
-        "cat",
-        "dog",
-        "mouse",
-        "hamster",
-        "rabbit",
-        "fox",
-        "bear",
-        "panda",
-        "koala",
-        "tiger",
-        "lion",
-        "cow",
-        "pig",
-        "frog",
-        "monkey",
-        "chicken",
-        "penguin",
-        "bird",
-        "bug",
-        "bee",
-        "butterfly",
-        "snail",
-        "horse",
-        "unicorn",
-        "dragon",
-        "dinosaur",
-        "wolf",
-        "boar",
-        "deer",
-        "elephant",
-        "giraffe",
-        "zebra",
-        "gorilla",
-        "orangutan",
-        "camel",
-        "llama",
-        "raccoon",
-        "badger",
-        "skunk",
-        "kangaroo",
-        "hippopotamus",
-        "rhinoceros",
-        "mouse",
-    }
-)
-RACING_EMOJI_FOOD_MARKERS = frozenset(
-    {
-        "apple",
-        "avocado",
-        "banana",
-        "beans",
-        "beer",
-        "bread",
-        "burger",
-        "cake",
-        "candy",
-        "carrot",
-        "cheese",
-        "cherries",
-        "chocolate",
-        "cookie",
-        "corn",
-        "croissant",
-        "cucumber",
-        "cupcake",
-        "doughnut",
-        "egg",
-        "fries",
-        "garlic",
-        "grape",
-        "hotdog",
-        "lemon",
-        "mango",
-        "meat",
-        "melon",
-        "mushroom",
-        "noodles",
-        "orange",
-        "pancake",
-        "peach",
-        "pear",
-        "pepper",
-        "pie",
-        "pizza",
-        "popcorn",
-        "potato",
-        "ramen",
-        "rice",
-        "sandwich",
-        "shaved_ice",
-        "spaghetti",
-        "strawberry",
-        "sushi",
-        "taco",
-        "tomato",
-        "watermelon",
-        "wine",
-    }
-)
-RACING_EMOJI_HEART_MARKERS = frozenset({"heart", "love", "cupid"})
-RACING_EMOJI_FACE_MARKERS = frozenset(
-    {
-        "face",
-        "smile",
-        "grin",
-        "laugh",
-        "wink",
-        "kiss",
-        "cry",
-        "sob",
-        "angry",
-        "rage",
-        "scream",
-        "thinking",
-        "person",
-        "man",
-        "woman",
-        "boy",
-        "girl",
-        "human",
-        "head",
-    }
-)
-
-
 def _racing_emoji_category(value: str) -> RacingEmojiCategory:
     """Classify a Unicode emoji into its Racing Emoji price bucket."""
     try:
@@ -1150,16 +871,7 @@ def _racing_emoji_category(value: str) -> RacingEmojiCategory:
 class ColorShopView(discord.ui.LayoutView):
     """Components V2 presentation of the purchasable colour catalog."""
 
-    def __init__(
-        self,
-        *,
-        accent_color: discord.Colour | int | None = None,
-        command_prefix: str = "fish ",
-        owned_colors: frozenset[str] = frozenset(),
-        owned_badges: frozenset[str] = frozenset(),
-        owned_titles: frozenset[str] = frozenset(),
-        owned_racing: frozenset[str] = frozenset(),
-    ) -> None:
+    def __init__(self, shop: _ShopSnapshot = _ShopSnapshot()) -> None:
         super().__init__(timeout=600)
         offers = sorted(
             _color_catalog_offers(enabled_only=True), key=lambda offer: -offer.price
@@ -1171,7 +883,7 @@ class ColorShopView(discord.ui.LayoutView):
                 f"{offer.description} (`{offer.command_selector}`){suffix} · "
                 f"**{offer.price:,} Coins**"
             )
-            lines.append(f"~~{line}~~" if offer.key in owned_colors else line)
+            lines.append(f"~~{line}~~" if offer.key in shop.colors else line)
         self.add_item(
             discord.ui.Container(
                 discord.ui.TextDisplay(
@@ -1181,40 +893,19 @@ class ColorShopView(discord.ui.LayoutView):
                 discord.ui.TextDisplay("\n".join(lines)),
                 discord.ui.Separator(),
                 discord.ui.TextDisplay(
-                    f"Purchase one with `{command_prefix}purchase color <color> "
+                    f"Purchase one with `{shop.command_prefix}purchase color <color> "
                     "[hex/rgb]`."
                 ),
-                accent_color=accent_color,
+                accent_color=shop.accent_color,
             )
         )
-        self.add_item(
-            discord.ui.ActionRow(
-                ShopCategorySelect(
-                    accent_color=accent_color,
-                    selected="colors",
-                    command_prefix=command_prefix,
-                    owned_badges=owned_badges,
-                    owned_titles=owned_titles,
-                    owned_colors=owned_colors,
-                    owned_racing=owned_racing,
-                )
-            )
-        )
+        self.add_item(shop.menu("colors"))
 
 
 class RacingEmojiShopView(discord.ui.LayoutView):
     """Components V2 presentation of Racing Emoji price categories."""
 
-    def __init__(
-        self,
-        *,
-        accent_color: discord.Colour | int | None = None,
-        command_prefix: str = "fish ",
-        owned_racing: frozenset[str] = frozenset(),
-        owned_badges: frozenset[str] = frozenset(),
-        owned_titles: frozenset[str] = frozenset(),
-        owned_colors: frozenset[str] = frozenset(),
-    ) -> None:
+    def __init__(self, shop: _ShopSnapshot = _ShopSnapshot()) -> None:
         super().__init__(timeout=600)
         # Keep each separator as a real Components V2 separator rather than
         # putting Markdown dashes into a TextDisplay.  This preserves the
@@ -1239,7 +930,7 @@ class RacingEmojiShopView(discord.ui.LayoutView):
             key=lambda category: (-category.price, category.label.casefold()),
         ):
             samples = " ".join(category.samples[:10])
-            owned_samples = {key for key in owned_racing if key in category.samples}
+            owned_samples = {key for key in shop.racing if key in category.samples}
             # Samples are illustrative and can be struck through when the
             # caller owns that exact Unicode emoji.
             if owned_samples:
@@ -1259,40 +950,23 @@ class RacingEmojiShopView(discord.ui.LayoutView):
             (
                 discord.ui.Separator(),
                 discord.ui.TextDisplay(
-                    f"Purchase one with `{command_prefix}purchase racing-emoji <emoji>`."
+                    f"Purchase one with `{shop.command_prefix}purchase racing-emoji <emoji>`."
                 ),
             )
         )
         self.add_item(
             discord.ui.Container(
                 *content,
-                accent_color=accent_color,
+                accent_color=shop.accent_color,
             )
         )
-        self.add_item(
-            discord.ui.ActionRow(
-                ShopCategorySelect(
-                    accent_color=accent_color,
-                    selected="racing-emoji",
-                    command_prefix=command_prefix,
-                    owned_badges=owned_badges,
-                    owned_titles=owned_titles,
-                    owned_colors=owned_colors,
-                    owned_racing=owned_racing,
-                )
-            )
-        )
+        self.add_item(shop.menu("racing-emoji"))
 
 
 class RingShopView(discord.ui.LayoutView):
     """Components V2 presentation of the stackable ring catalog."""
 
-    def __init__(
-        self,
-        *,
-        accent_color: discord.Colour | int | None = None,
-        command_prefix: str = "fish ",
-    ) -> None:
+    def __init__(self, shop: _ShopSnapshot = _ShopSnapshot()) -> None:
         super().__init__(timeout=600)
         lines = [
             f"{offer.emoji} {offer.name} (`{offer.key}`) · "
@@ -1312,74 +986,37 @@ class RingShopView(discord.ui.LayoutView):
                 discord.ui.TextDisplay("\n".join(lines)),
                 discord.ui.Separator(),
                 discord.ui.TextDisplay(
-                    f"Purchase one with `{command_prefix}purchase ring <ring>`."
+                    f"Purchase one with `{shop.command_prefix}purchase ring <ring>`."
                 ),
-                accent_color=accent_color,
+                accent_color=shop.accent_color,
             )
         )
-        self.add_item(
-            discord.ui.ActionRow(
-                ShopCategorySelect(
-                    accent_color=accent_color,
-                    selected="rings",
-                    command_prefix=command_prefix,
-                )
-            )
-        )
+        self.add_item(shop.menu("rings"))
 
 
 class ShopLandingView(discord.ui.LayoutView):
     """Landing page shown by the base ``shop`` command."""
 
-    def __init__(
-        self,
-        *,
-        accent_color: discord.Colour | int | None = None,
-        command_prefix: str = "fish ",
-        owned_badges: frozenset[str] = frozenset(),
-        owned_titles: frozenset[str] = frozenset(),
-        owned_colors: frozenset[str] = frozenset(),
-        owned_racing: frozenset[str] = frozenset(),
-    ) -> None:
+    def __init__(self, shop: _ShopSnapshot = _ShopSnapshot()) -> None:
         super().__init__(timeout=600)
         self.add_item(
             discord.ui.Container(
                 discord.ui.TextDisplay("## Coin shop"),
                 discord.ui.TextDisplay(
                     "Spend Coins on profile badges, titles, colors, rings, and lottery tickets.\n\n"
-                    f"Buy items with `{command_prefix}purchase <category> <item>`\n\n"
+                    f"Buy items with `{shop.command_prefix}purchase <category> <item>`\n\n"
                     "Choose a category below to browse the available items."
                 ),
-                accent_color=accent_color,
+                accent_color=shop.accent_color,
             )
         )
-        self.add_item(
-            discord.ui.ActionRow(
-                ShopCategorySelect(
-                    accent_color=accent_color,
-                    command_prefix=command_prefix,
-                    owned_badges=owned_badges,
-                    owned_titles=owned_titles,
-                    owned_colors=owned_colors,
-                    owned_racing=owned_racing,
-                )
-            )
-        )
+        self.add_item(shop.menu())
 
 
 class LotteryShopView(discord.ui.LayoutView):
     """Components V2 explanation page for the hourly lottery."""
 
-    def __init__(
-        self,
-        *,
-        accent_color: discord.Colour | int | None = None,
-        command_prefix: str = "fish ",
-        owned_badges: frozenset[str] = frozenset(),
-        owned_titles: frozenset[str] = frozenset(),
-        owned_colors: frozenset[str] = frozenset(),
-        owned_racing: frozenset[str] = frozenset(),
-    ) -> None:
+    def __init__(self, shop: _ShopSnapshot = _ShopSnapshot()) -> None:
         super().__init__(timeout=600)
         self.add_item(
             discord.ui.Container(
@@ -1396,24 +1033,41 @@ class LotteryShopView(discord.ui.LayoutView):
                 ),
                 discord.ui.Separator(),
                 discord.ui.TextDisplay(
-                    f"Purchase tickets with `{command_prefix}purchase ticket <amount>`."
+                    f"Purchase tickets with `{shop.command_prefix}purchase ticket <amount>`."
                 ),
-                accent_color=accent_color,
+                accent_color=shop.accent_color,
             )
         )
-        self.add_item(
-            discord.ui.ActionRow(
-                ShopCategorySelect(
-                    accent_color=accent_color,
-                    selected="lottery",
-                    command_prefix=command_prefix,
-                    owned_badges=owned_badges,
-                    owned_titles=owned_titles,
-                    owned_colors=owned_colors,
-                    owned_racing=owned_racing,
-                )
-            )
-        )
+        self.add_item(shop.menu("lottery"))
+
+
+@dataclass(frozen=True, slots=True)
+class _ShopCategory:
+    label: str
+    description: str
+    view: Callable[[_ShopSnapshot], discord.ui.LayoutView]
+
+
+_SHOP_CATEGORIES = {
+    "badges": _ShopCategory(
+        "Badges", "Browse purchasable profile badges.", BadgeShopView
+    ),
+    "titles": _ShopCategory(
+        "Titles", "Browse purchasable profile titles.", TitleShopView
+    ),
+    "colors": _ShopCategory(
+        "Colors", "Browse purchasable profile colors.", ColorShopView
+    ),
+    "lottery": _ShopCategory(
+        "Lottery", "Learn about lottery tickets and the hourly draw.", LotteryShopView
+    ),
+    "racing-emoji": _ShopCategory(
+        "Racing Emoji", "Choose an emoji for Sea Animal Race.", RacingEmojiShopView
+    ),
+    "rings": _ShopCategory(
+        "Rings", "Browse rings used for marriage.", RingShopView
+    ),
+}
 
 
 class LotteryTicketModal(discord.ui.Modal, title="Buy lottery tickets"):
@@ -1547,6 +1201,19 @@ class LotteryView(discord.ui.LayoutView):
         )
 
 
+def _reef_inventory(rewards: reef.Rewards) -> list[tuple[str, str]]:
+    entries = [
+        ("Reef badges", f"{badge['emoji_name']} {badge['text']}")
+        for badge in rewards.badges
+    ]
+    for title in rewards.titles:
+        suffix = " · equipped" if title["equipped"] else ""
+        entries.append(
+            ("Reef titles", discord.utils.escape_markdown(title["text"]) + suffix)
+        )
+    return entries
+
+
 class InventoryView(discord.ui.LayoutView):
     """Components V2 inventory browser for badges, titles, and colours."""
 
@@ -1582,30 +1249,18 @@ class InventoryView(discord.ui.LayoutView):
         self.page %= self.page_count
         start = self.page * self.PAGE_SIZE
         page_entries = self.entries[start : start + self.PAGE_SIZE]
-        lines = [
+        title = (
             "## "
             f"{discord.utils.escape_mentions(discord.utils.escape_markdown(self.display_user.display_name))}"
             "'s inventory"
-        ]
-        if not page_entries:
-            lines.append("This inventory is empty.")
-        else:
-            last_category: str | None = None
-            for index, (category, text) in enumerate(page_entries):
-                if category != last_category:
-                    if index:
-                        lines.append("")
-                    lines.append(f"### {category}")
-                    last_category = category
-                lines.append(text)
-            lines.extend(("", f"-# Page {self.page + 1}/{self.page_count}"))
+        )
         content: list[discord.ui.Item[Any]] = []
         if not page_entries:
-            content.append(discord.ui.TextDisplay("\n".join(lines)))
+            content.append(discord.ui.TextDisplay(f"{title}\nThis inventory is empty."))
         else:
-            content.append(discord.ui.TextDisplay(lines[0]))
-            last_category = None
-            for index, (category, text) in enumerate(page_entries):
+            content.append(discord.ui.TextDisplay(title))
+            last_category: str | None = None
+            for category, text in page_entries:
                 if category != last_category:
                     content.append(discord.ui.Separator())
                     content.append(discord.ui.TextDisplay(f"### {category}"))
@@ -1632,6 +1287,14 @@ class InventoryView(discord.ui.LayoutView):
 
     async def _check_user(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.ctx.author.id:
+            # A public inventory can stay open after its owner hides or
+            # deletes game history. Recheck before exposing another page.
+            if any(category.startswith("Reef ") for category, _ in self.entries):
+                current = await reef.read(self.ctx.bot, self.display_user.id)
+                self.entries = [
+                    entry for entry in self.entries if not entry[0].startswith("Reef ")
+                ]
+                self.entries.extend(_reef_inventory(current))
             return True
         await interaction.response.send_message(
             "This inventory is not yours to browse.",
@@ -1731,17 +1394,6 @@ def _badge_catalog_offers(*, enabled_only: bool = False) -> tuple[BadgeOffer, ..
     if enabled_only:
         return tuple(offer for offer in offers if offer.enabled)
     return offers
-
-
-def _catalog_row_value(row: Any, key: str, default: Any = None) -> Any:
-    """Read a catalog row from an asyncpg record or a test mapping."""
-
-    if isinstance(row, Mapping):
-        return row.get(key, default)
-    try:
-        return row[key]
-    except (KeyError, IndexError, TypeError):
-        return getattr(row, key, default)
 
 
 _BADGE_OFFER_ALIASES = {
@@ -2185,8 +1837,7 @@ class Currency(Cog):
         if enabled:
             return True
         await ctx.send(
-            "Currency tracking is disabled. Enable it from `settings tracking` "
-            "before using Coins commands.",
+            "Enable currency in `fish settings` to use Coins.",
             ephemeral=ctx.interaction is not None,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -2233,7 +1884,7 @@ class Currency(Cog):
     ) -> None:
         """Browse profile badges."""
 
-        info = self.bot.get_cog("Info")
+        info = self.bot.get_cog("Discord")
         sender = getattr(info, "_send_badges", None)
         if not callable(sender):
             raise commands.CommandError("The badge service is unavailable.")
@@ -2248,7 +1899,7 @@ class Currency(Cog):
     ) -> None:
         """Set the order of your profile badges."""
 
-        info = self.bot.get_cog("Info")
+        info = self.bot.get_cog("Discord")
         setter = getattr(info, "_set_badge_order", None)
         if not callable(setter):
             raise commands.CommandError("The badge service is unavailable.")
@@ -2274,9 +1925,26 @@ class Currency(Cog):
     @profile_equip.command(name="title")
     @app_commands.describe(title="The title you want to equip.")
     async def profile_equip_title(self, ctx: Context, *, title: str) -> None:
-        """Equip one of your purchased titles."""
+        """Equip a purchased or earned title."""
 
         await self._equip_title(ctx, title)
+
+    @profile_equip_title.autocomplete("title")
+    async def profile_title_choices(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        choices = []
+        search = current.strip().casefold()
+        for title in await self._profile_titles(interaction.user.id):
+            name, key = title["text"], title["title_key"]
+            if search not in name.casefold() and search not in key.casefold():
+                continue
+            if key.startswith(reef.PREFIX):
+                name += " · Click Reef"
+            choices.append(app_commands.Choice(name=name[:100], value=key))
+            if len(choices) == 25:
+                break
+        return choices
 
     @profile_equip.command(name="color", aliases=("colour",))
     @app_commands.describe(
@@ -2371,7 +2039,7 @@ class Currency(Cog):
         await self._send_limits(ctx)
 
     async def cog_load(self) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             self.bot.logger.info(
                 "Skipping shared currency schedulers on legacy bot instance"
             )
@@ -2401,9 +2069,9 @@ class Currency(Cog):
 
         try:
             await refresh_stat_badges(self.bot)
-            revoke = getattr(self.bot.badges, "revoke_unavailable_custom_badges", None)
-            if revoke is not None:
-                await revoke({emoji.id for emoji in self.bot.emojis})
+            await self.bot.badges.revoke_unavailable_custom_badges(
+                {emoji.id for emoji in self.bot.emojis}
+            )
         except Exception:
             self.bot.logger.exception("Failed to refresh badges")
 
@@ -2414,31 +2082,8 @@ class Currency(Cog):
     @tasks.loop(minutes=5)
     async def recover_stale_wagers(self) -> None:
         try:
-            # A responsive Higher or Lower game may remain open longer than the
-            # stale threshold. Keep the durable cleanup from touching wagers
-            # that the currently loaded Fun cog still owns in memory.
-            active_wager_ids: set[int] = set()
-            fun = self.bot.get_cog("Fun")
-            for attribute in (
-                "_higher_or_lower_games",
-                "_heads_or_tails_games",
-                "_rock_paper_scissors_games",
-                "_mines_games",
-                "_crash_games",
-                "_blackjack_games",
-            ):
-                games = getattr(fun, attribute, {})
-                for game in games.values():
-                    # Blackjack can reserve a second wager when the player
-                    # doubles. Keep every reservation protected while its
-                    # in-memory game is still alive.
-                    wager_ids = getattr(game, "wager_ids", None)
-                    if wager_ids:
-                        active_wager_ids.update(int(wager_id) for wager_id in wager_ids)
-                    else:
-                        wager_id = getattr(game, "wager_id", None)
-                        if wager_id is not None:
-                            active_wager_ids.add(int(wager_id))
+            fun = cast("Fun | None", self.bot.get_cog("Fun"))
+            active_wager_ids = fun.active_wager_ids() if fun else set()
             recovered = await self.bot.currency.recover_stale_wagers(
                 older_than=timedelta(minutes=15),
                 exclude_wager_ids=active_wager_ids,
@@ -2447,7 +2092,7 @@ class Currency(Cog):
             self.bot.logger.exception("Failed to recover stale currency wagers")
             return
         if recovered:
-            self.bot.logger.info("Refunded %s", f"{plural(recovered):wager}")
+            self.bot.logger.info("Recovered %s", f"{plural(recovered):wager}")
 
     @recover_stale_wagers.before_loop
     async def before_recover_stale_wagers(self) -> None:
@@ -2547,93 +2192,44 @@ class Currency(Cog):
             )
             return
 
-        bonuses: list[str] = []
-        if result.bonus_amount:
-            bonuses.append(f"+{result.bonus_amount:,} reputation bonus")
+        bonus_text = ""
         if result.streak_bonus_amount:
-            label = "daily" if claim_type == "daily" else "weekly"
-            bonuses.append(f"+{result.streak_bonus_amount:,} {label} streak bonus")
-        bonus_text = f" ({' · '.join(bonuses)})" if bonuses else ""
+            bonus_text = f" (+{result.streak_bonus_amount:,} {claim_type} streak bonus)"
         await ctx.send(
             f"You claimed **{result.amount:,} Coins**{bonus_text}.\n"
             f"-# Wallet balance: {result.wallet.balance:,} Coins",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    async def _shop_owned(
-        self, user_id: int
-    ) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
-        """Load the caller's shop ownership once for a shop page.
+    async def _send_shop(self, ctx: Context, category: str | None = None) -> None:
+        """Load each source once; a failed read leaves the other markers intact."""
 
-        Shop pages are read-only snapshots.  Keeping the ownership keys on the
-        view means category switches do not perform another database query and
-        still let the page strike through items the caller already owns.
-        """
-
-        badges: list[Any] = []
-        service = getattr(self.bot, "badges", None) or getattr(
-            self.bot, "badge_service", None
-        )
-        owned_badges = getattr(service, "owned", None)
-        if callable(owned_badges):
+        async def owned(
+            fetch: Callable[[int], Awaitable[list[Any]]], field: str, label: str
+        ) -> frozenset[str]:
             try:
-                fetch_badges = cast(Callable[[int], Awaitable[Any]], owned_badges)
-                badges = list(await fetch_badges(int(user_id)))
+                rows = await fetch(ctx.author.id)
+                return frozenset(
+                    str(self._badge_result_value(row, field, ""))
+                    for row in rows
+                    if self._badge_result_value(row, "active", True)
+                )
             except Exception:
-                self.bot.logger.exception("Failed to load shop badge ownership")
+                self.bot.logger.exception("Failed to load %s ownership", label)
+                return frozenset()
 
-        titles: list[Any] = []
-        owned_titles = getattr(self.bot.currency, "owned_titles", None)
-        if callable(owned_titles):
-            try:
-                fetch_titles = cast(Callable[[int], Awaitable[Any]], owned_titles)
-                titles = list(await fetch_titles(int(user_id)))
-            except Exception:
-                self.bot.logger.exception("Failed to load shop title ownership")
-
-        colors: list[Any] = []
-        owned_colors = getattr(self.bot.currency, "owned_colors", None)
-        if callable(owned_colors):
-            try:
-                fetch_colors = cast(Callable[[int], Awaitable[Any]], owned_colors)
-                colors = list(await fetch_colors(int(user_id)))
-            except Exception:
-                self.bot.logger.exception("Failed to load shop colour ownership")
-
-        badge_keys = frozenset(
-            str(self._badge_result_value(row, "badge_key", ""))
-            for row in badges
-            if bool(self._badge_result_value(row, "active", True))
+        shop = _ShopSnapshot(
+            accent_color=ctx.embedcolor,
+            command_prefix=self._shop_prefix(ctx),
+            badges=await owned(self.bot.badges.owned, "badge_key", "shop badge"),
+            titles=await owned(self.bot.currency.owned_titles, "title_key", "shop title"),
+            colors=await owned(self.bot.currency.owned_colors, "color_key", "shop colour"),
+            racing=await owned(
+                self.bot.currency.owned_racing_emojis, "emoji_key", "racing emoji"
+            ),
         )
-        title_keys = frozenset(
-            str(self._badge_result_value(row, "title_key", ""))
-            for row in titles
-            if bool(self._badge_result_value(row, "active", True))
-        )
-        color_keys = frozenset(
-            str(self._badge_result_value(row, "color_key", ""))
-            for row in colors
-            if bool(self._badge_result_value(row, "active", True))
-        )
-        return badge_keys, title_keys, color_keys
-
-    async def _shop_racing_owned(self, user_id: int) -> frozenset[str]:
-        """Load active Racing Emoji ownership for a shop snapshot."""
-
-        owned = getattr(self.bot.currency, "owned_racing_emojis", None)
-        if not callable(owned):
-            return frozenset()
-        try:
-            fetch = cast(Callable[[int], Awaitable[Any]], owned)
-            rows = await fetch(int(user_id))
-        except Exception:
-            self.bot.logger.exception("Failed to load racing emoji ownership")
-            return frozenset()
-        return frozenset(
-            str(self._badge_result_value(row, "emoji_key", ""))
-            for row in rows
-            if bool(self._badge_result_value(row, "active", True))
-        )
+        view = _SHOP_CATEGORIES[category].view if category else ShopLandingView
+        await ctx.send(view=view(shop), allowed_mentions=discord.AllowedMentions.none())
 
     @staticmethod
     def _ring_offer(selector: str) -> RingOffer | None:
@@ -2698,9 +2294,7 @@ class Currency(Cog):
         return "/" if getattr(ctx, "interaction", None) is not None else "fish "
 
     @commands.hybrid_command(name="wallet", aliases=("balance", "bal", "coins"))
-    @app_commands.describe(
-        user="User whose Coins balance to check (defaults to yourself)."
-    )
+    @app_commands.describe(user="Whose balance to show. Defaults to you.")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def wallet(
@@ -2708,17 +2302,15 @@ class Currency(Cog):
         ctx: Context,
         user: discord.User = commands.param(
             default=commands.Author,
-            description="User whose Coins balance to check (defaults to yourself).",
+            description="Whose balance to show. Defaults to you.",
         ),
     ) -> None:
-        """Show a user's Coins balance, creating an empty wallet if needed."""
+        """Show a user's balance."""
 
         wallet = await self.bot.currency.get_wallet(user.id)
         name = discord.utils.escape_markdown(user.name)
-        if user.id == ctx.author.id:
-            message = f"You have **{wallet.balance:,} Coins** in your wallet."
-        else:
-            message = f"{name} has **{wallet.balance:,} Coins** in their wallet."
+        subject = "You have" if user.id == ctx.author.id else f"{name} has"
+        message = f"{subject} **{wallet.balance:,} {plural(wallet.balance, False):Coin}**."
         bot_user_id = getattr(getattr(self.bot, "user", None), "id", None)
         if int(user.id) == int(bot_user_id or FISHIE_USER_ID):
             total_game_losses = await self.bot.currency.get_total_game_losses()
@@ -2783,13 +2375,13 @@ class Currency(Cog):
                 return
             if resolved_amount <= 0:
                 await ctx.send(
-                    "Your wallet is empty, so there are no Coins to give.",
+                    "Your wallet is empty.",
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
             if (
                 await ctx.prompt(
-                    "Are you sure you want to give everything?",
+                    f"Give all {resolved_amount:,} {plural(resolved_amount, False):Coin} to {user.mention}?",
                     confirm_label="Yes",
                     cancel_label="No",
                     allowed_mentions=discord.AllowedMentions.none(),
@@ -2818,7 +2410,7 @@ class Currency(Cog):
             )
         except InsufficientFunds as error:
             await ctx.send(
-                f"You only have **{error.balance:,} Coins** in your wallet.",
+                str(error),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -2895,93 +2487,67 @@ class Currency(Cog):
                     f"🎟️ {ticket_count:,} active {plural(ticket_count, False):ticket}",
                 )
             )
-        service = getattr(self.bot, "badges", None) or getattr(
-            self.bot, "badge_service", None
-        )
-        owned_badges = getattr(service, "owned", None)
-        if callable(owned_badges):
-            fetch_badges = cast(Callable[[int], Awaitable[Any]], owned_badges)
-            badges = await fetch_badges(int(user_id))
-            for badge in badges:
-                if not bool(self._badge_result_value(badge, "active", True)):
-                    continue
-                emoji_name = str(self._badge_result_value(badge, "emoji_name", ""))
-                emoji_id = self._badge_result_value(badge, "emoji_id")
-                if emoji_id:
-                    animated = (
-                        "a"
-                        if bool(self._badge_result_value(badge, "animated", False))
-                        else ""
-                    )
-                    emoji_name = f"<{animated}:{emoji_name}:{int(emoji_id)}>"
-                text = str(self._badge_result_value(badge, "text", "")).strip()
-                display = " ".join(part for part in (emoji_name, text) if part)
-                if display:
-                    entries.append(("Badges", display))
-
-        owned_titles = getattr(self.bot.currency, "owned_titles", None)
-        if callable(owned_titles):
-            fetch_titles = cast(Callable[[int], Awaitable[Any]], owned_titles)
-            for title in await fetch_titles(int(user_id)):
-                text = str(self._badge_result_value(title, "text", "")).strip()
-                if not text:
-                    continue
-                suffix = (
-                    " · equipped"
-                    if bool(self._badge_result_value(title, "equipped", False))
+        for badge in await self.bot.badges.owned(int(user_id)):
+            if not bool(self._badge_result_value(badge, "active", True)):
+                continue
+            emoji_name = str(self._badge_result_value(badge, "emoji_name", ""))
+            emoji_id = self._badge_result_value(badge, "emoji_id")
+            if emoji_id:
+                animated = (
+                    "a"
+                    if bool(self._badge_result_value(badge, "animated", False))
                     else ""
                 )
-                entries.append(
-                    ("Titles", f"{discord.utils.escape_markdown(text)}{suffix}")
-                )
+                emoji_name = f"<{animated}:{emoji_name}:{int(emoji_id)}>"
+            text = str(self._badge_result_value(badge, "text", "")).strip()
+            display = " ".join(part for part in (emoji_name, text) if part)
+            if display:
+                entries.append(("Badges", display))
 
-        owned_colors = getattr(self.bot.currency, "owned_colors", None)
-        if callable(owned_colors):
-            fetch_colors = cast(Callable[[int], Awaitable[Any]], owned_colors)
-            for color in await fetch_colors(int(user_id)):
-                key = str(self._badge_result_value(color, "color_key", "")).strip()
-                value = str(self._badge_result_value(color, "hex_value", "")).strip()
-                if not key:
-                    continue
-                suffix = (
-                    " · equipped"
-                    if bool(self._badge_result_value(color, "equipped", False))
-                    else ""
-                )
-                detail = f" ({value})" if value else ""
-                entries.append(("Colors", f"**{key}**{detail}{suffix}"))
+        for title in await self.bot.currency.owned_titles(user_id):
+            text = discord.utils.escape_markdown(title["text"])
+            suffix = " · equipped" if title["equipped"] else ""
+            entries.append(("Titles", text + suffix))
 
-        owned_racing = getattr(self.bot.currency, "owned_racing_emojis", None)
-        if callable(owned_racing):
-            fetch_racing = cast(Callable[[int], Awaitable[Any]], owned_racing)
-            for racing in await fetch_racing(int(user_id)):
-                display = self._racing_emoji_markup(racing)
-                suffix = (
-                    " · equipped"
-                    if bool(self._badge_result_value(racing, "equipped", False))
-                    else ""
-                )
-                entries.append(("Racing Emoji", f"{display}{suffix}"))
+        for color in await self.bot.currency.owned_colors(int(user_id)):
+            key = str(self._badge_result_value(color, "color_key", "")).strip()
+            value = str(self._badge_result_value(color, "hex_value", "")).strip()
+            if not key:
+                continue
+            suffix = (
+                " · equipped"
+                if bool(self._badge_result_value(color, "equipped", False))
+                else ""
+            )
+            detail = f" ({value})" if value else ""
+            entries.append(("Colors", f"**{key}**{detail}{suffix}"))
 
-        owned_rings = getattr(self.bot.currency, "owned_rings", None)
-        if callable(owned_rings):
-            fetch_rings = cast(Callable[[int], Awaitable[Any]], owned_rings)
-            for ring in await fetch_rings(int(user_id)):
-                quantity = int(self._badge_result_value(ring, "quantity", 0) or 0)
-                if quantity <= 0:
-                    continue
-                display = str(self._badge_result_value(ring, "display", "💍"))
-                name = discord.utils.escape_markdown(
-                    str(self._badge_result_value(ring, "display_name", "Ring"))
+        for racing in await self.bot.currency.owned_racing_emojis(int(user_id)):
+            display = self._racing_emoji_markup(racing)
+            suffix = (
+                " · equipped"
+                if bool(self._badge_result_value(racing, "equipped", False))
+                else ""
+            )
+            entries.append(("Racing Emoji", f"{display}{suffix}"))
+
+        for ring in await self.bot.currency.owned_rings(int(user_id)):
+            quantity = int(self._badge_result_value(ring, "quantity", 0) or 0)
+            if quantity <= 0:
+                continue
+            display = str(self._badge_result_value(ring, "display", "💍"))
+            name = discord.utils.escape_markdown(
+                str(self._badge_result_value(ring, "display_name", "Ring"))
+            )
+            equipped = int(self._badge_result_value(ring, "equipped_count", 0) or 0)
+            suffix = " · equipped" if equipped else ""
+            entries.append(
+                (
+                    "Rings",
+                    f"{display} **{name}** · {quantity:,}{suffix}",
                 )
-                equipped = int(self._badge_result_value(ring, "equipped_count", 0) or 0)
-                suffix = " · equipped" if equipped else ""
-                entries.append(
-                    (
-                        "Rings",
-                        f"{display} **{name}** · {quantity:,}{suffix}",
-                    )
-                )
+            )
+        entries.extend(_reef_inventory(await reef.read(self.bot, user_id)))
         return entries
 
     @commands.command(name="inventory", aliases=("inv",))
@@ -3092,7 +2658,8 @@ class Currency(Cog):
                 )
                 reputation = 0
 
-            title: str | None = None
+            rewards = await reef.read(self.bot, user.id)
+            title = rewards.title
             try:
                 for row in await self.bot.currency.owned_titles(user.id):
                     if bool(row["equipped"]):
@@ -3103,7 +2670,7 @@ class Currency(Cog):
 
             logger = self.bot.logger
             badge_entries: list[dict[str, Any]] = []
-            info = self.bot.get_cog("Info")
+            info = self.bot.get_cog("Discord")
             get_entries = getattr(info, "get_badge_entries", None)
             logger.info(
                 "Profile badge collection started user_id=%s info_cog=%s callable=%s",
@@ -3118,9 +2685,9 @@ class Currency(Cog):
                         if isinstance(user, discord.User)
                         else await self.bot.fetch_user(user.id)
                     )
-                    badge_entries = list(
+                    badge_entries = reef.featured(
                         await cast(Callable[..., Awaitable[Any]], get_entries)(
-                            user, ctx, fetched
+                            user, ctx, fetched, rewards=rewards
                         )
                     )
                     logger.info(
@@ -3149,15 +2716,13 @@ class Currency(Cog):
             # owner, purchased, or stat badges.
             if not badge_entries:
                 fallback_rows: list[Any] = []
-                badge_service = getattr(self.bot, "badges", None)
-                if badge_service is not None:
-                    try:
-                        fallback_rows = list(await badge_service.owned(user.id))
-                    except Exception:
-                        logger.exception(
-                            "Profile badge database fallback failed user_id=%s",
-                            user.id,
-                        )
+                try:
+                    fallback_rows = await self.bot.badges.owned(user.id)
+                except Exception:
+                    logger.exception(
+                        "Profile badge database fallback failed user_id=%s",
+                        user.id,
+                    )
                 if not fallback_rows:
                     cached = getattr(
                         getattr(self.bot, "db_cache", None), "user_badges", {}
@@ -3190,6 +2755,8 @@ class Currency(Cog):
                         for entry in badge_entries
                     ],
                 )
+
+                badge_entries.extend(reef.featured(rewards.badges))
 
             badge_markup = inline_badge_markup(badge_entries)
             badge_tokens = badge_markup.split()
@@ -3333,46 +2900,6 @@ class Currency(Cog):
 
         await self._claim(ctx, "weekly", WEEKLY_COINS)
 
-    @staticmethod
-    def _work_easy_words() -> tuple[str, ...]:
-        """Load a small, approachable word pool for the scramble task."""
-
-        path = FILES_ROOT / "data" / "word-games.txt"
-        try:
-            words = tuple(
-                dict.fromkeys(
-                    word.strip().casefold()
-                    for word in path.read_text(encoding="utf-8").splitlines()
-                    if 5 <= len(word.strip()) <= 6 and word.strip().isalpha()
-                )
-            )
-        except OSError:
-            words = ()
-        return words or (
-            "apple",
-            "beach",
-            "bread",
-            "chair",
-            "cloud",
-            "grape",
-            "house",
-            "lemon",
-            "mouse",
-            "plant",
-            "river",
-            "stone",
-        )
-
-    @staticmethod
-    def _work_scramble(word: str) -> str:
-        letters = list(word)
-        for _ in range(16):
-            random.shuffle(letters)
-            scrambled = "".join(letters)
-            if scrambled != word:
-                return scrambled
-        return word[1:] + word[:1]
-
     async def _finish_work_task(
         self,
         ctx: Context,
@@ -3440,9 +2967,9 @@ class Currency(Cog):
             f"-# Wallet balance: {wallet.balance:,} Coins",
         )
 
-    @commands.hybrid_command(name="work")
+    # This is the earnings timer for both the base payout and the Wordle bonus.
+    @commands.hybrid_command(name="work", extras={"reward_cooldown": True})
     @commands.cooldown(1, 5 * 60, commands.BucketType.user)
-    @app_commands.checks.cooldown(1, 5 * 60)
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def work(self, ctx: Context) -> None:
@@ -3538,8 +3065,8 @@ class Currency(Cog):
             return
 
         if task == "unscramble":
-            word = random.choice(self._work_easy_words())
-            scrambled = self._work_scramble(word)
+            word = random.choice(await asyncio.to_thread(work_easy_words))
+            scrambled = scramble_word(word, attempts=16)
             await ctx.send(
                 f"Unscramble **`{scrambled}`** within 60 seconds.",
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -3674,7 +3201,7 @@ class Currency(Cog):
     async def work_wordle_listener(self, message: discord.Message) -> None:
         """Accept normal five-letter messages as guesses for work Wordle."""
 
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if message.author.bot:
             return
@@ -3690,7 +3217,7 @@ class Currency(Cog):
     async def work_math_listener(self, message: discord.Message) -> None:
         """Accept typed answers for an active work math task."""
 
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if message.author.bot:
             return
@@ -3704,119 +3231,37 @@ class Currency(Cog):
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def shop(self, ctx: Context) -> None:
         """Browse the Coins shop."""
-
-        owned_badges, owned_titles, owned_colors = await self._shop_owned(ctx.author.id)
-        owned_racing = await self._shop_racing_owned(ctx.author.id)
-        await ctx.send(
-            view=ShopLandingView(
-                accent_color=ctx.embedcolor,
-                command_prefix=self._shop_prefix(ctx),
-                owned_badges=owned_badges,
-                owned_titles=owned_titles,
-                owned_colors=owned_colors,
-                owned_racing=owned_racing,
-            ),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._send_shop(ctx)
 
     @shop.command(name="badges", aliases=("badge",))
     async def shop_badges(self, ctx: Context) -> None:
         """Show badges that can be purchased with Coins."""
-        owned_badges, owned_titles, owned_colors = await self._shop_owned(ctx.author.id)
-        owned_racing = await self._shop_racing_owned(ctx.author.id)
-        await ctx.send(
-            view=BadgeShopView(
-                accent_color=ctx.embedcolor,
-                command_prefix=self._shop_prefix(ctx),
-                owned_badges=owned_badges,
-                owned_titles=owned_titles,
-                owned_colors=owned_colors,
-                owned_racing=owned_racing,
-            ),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._send_shop(ctx, "badges")
 
     @shop.command(name="titles", aliases=("title",))
     async def shop_titles(self, ctx: Context) -> None:
         """Show titles that can be purchased with Coins."""
-        owned_badges, owned_titles, owned_colors = await self._shop_owned(ctx.author.id)
-        owned_racing = await self._shop_racing_owned(ctx.author.id)
-        await ctx.send(
-            view=TitleShopView(
-                accent_color=ctx.embedcolor,
-                command_prefix=self._shop_prefix(ctx),
-                owned_badges=owned_badges,
-                owned_titles=owned_titles,
-                owned_colors=owned_colors,
-                owned_racing=owned_racing,
-            ),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._send_shop(ctx, "titles")
 
     @shop.command(name="colors", aliases=("color", "colours", "colour"))
     async def shop_colors(self, ctx: Context) -> None:
         """Show colours that can be purchased with Coins."""
-        owned_badges, owned_titles, owned_colors = await self._shop_owned(ctx.author.id)
-        owned_racing = await self._shop_racing_owned(ctx.author.id)
-        await ctx.send(
-            view=ColorShopView(
-                accent_color=ctx.embedcolor,
-                command_prefix=self._shop_prefix(ctx),
-                owned_badges=owned_badges,
-                owned_titles=owned_titles,
-                owned_colors=owned_colors,
-                owned_racing=owned_racing,
-            ),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._send_shop(ctx, "colors")
 
     @shop.command(name="racing-emoji", aliases=("racingemoji", "remoji"))
     async def shop_racing_emoji(self, ctx: Context) -> None:
         """Show the Racing Emoji price categories."""
-
-        owned_badges, owned_titles, owned_colors = await self._shop_owned(ctx.author.id)
-        owned_racing = await self._shop_racing_owned(ctx.author.id)
-        await ctx.send(
-            view=RacingEmojiShopView(
-                accent_color=ctx.embedcolor,
-                command_prefix=self._shop_prefix(ctx),
-                owned_racing=owned_racing,
-                owned_badges=owned_badges,
-                owned_titles=owned_titles,
-                owned_colors=owned_colors,
-            ),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._send_shop(ctx, "racing-emoji")
 
     @shop.command(name="lottery", aliases=("ticket", "tickets"))
     async def shop_lottery(self, ctx: Context) -> None:
         """Explain lottery tickets and the hourly draw."""
-
-        owned_badges, owned_titles, owned_colors = await self._shop_owned(ctx.author.id)
-        owned_racing = await self._shop_racing_owned(ctx.author.id)
-        await ctx.send(
-            view=LotteryShopView(
-                accent_color=ctx.embedcolor,
-                command_prefix=self._shop_prefix(ctx),
-                owned_badges=owned_badges,
-                owned_titles=owned_titles,
-                owned_colors=owned_colors,
-                owned_racing=owned_racing,
-            ),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._send_shop(ctx, "lottery")
 
     @shop.command(name="rings", aliases=("ring",))
     async def shop_rings(self, ctx: Context) -> None:
         """Show rings that can be purchased with Coins."""
-
-        await ctx.send(
-            view=RingShopView(
-                accent_color=ctx.embedcolor,
-                command_prefix=self._shop_prefix(ctx),
-            ),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._send_shop(ctx, "rings")
 
     @commands.hybrid_group(name="purchase", aliases=("buy",), fallback="help")
     @app_commands.allowed_installs(guilds=True, users=True)
@@ -3845,11 +3290,10 @@ class Currency(Cog):
                     wallet = await self.bot.currency.get_wallet(ctx.author.id)
                     parsed_amount = int(wallet.balance) // LOTTERY_TICKET_PRICE
                     if parsed_amount <= 0:
-                        raise InvalidAmount(
-                            "Your wallet does not have enough Coins for a ticket."
-                        )
+                        raise InsufficientFunds(wallet.balance, LOTTERY_TICKET_PRICE)
                     confirmed = await ctx.prompt(
-                        "Are you sure you want to buy as many tickets as possible?",
+                        f"Buy {parsed_amount:,} {plural(parsed_amount, False):ticket} "
+                        f"for {parsed_amount * LOTTERY_TICKET_PRICE:,} Coins?",
                         confirm_label="Yes",
                         cancel_label="No",
                         allowed_mentions=discord.AllowedMentions.none(),
@@ -3889,10 +3333,7 @@ class Currency(Cog):
                 offer.price,
             )
         except InsufficientFunds as error:
-            raise commands.BadArgument(
-                f"You need **{error.required:,} Coins**, but only have "
-                f"**{error.balance:,} Coins**."
-            ) from error
+            raise commands.BadArgument(str(error)) from error
         except RingNotOwned as error:
             raise commands.BadArgument(
                 "That ring is not currently available."
@@ -3987,15 +3428,9 @@ class Currency(Cog):
         )
 
     def _racing_emoji_info(
-        self, selector: str, guild: discord.Guild | None
-    ) -> tuple[str, str, int | None, bool, bool, str, int]:
-        """Resolve and price a Unicode or current-server custom emoji.
-
-        The returned tuple is ``(key, name, id, unicode, animated, display,
-        price)``.  The category is resolved separately by the caller; keeping
-        the parser synchronous makes it safe for slash and text command paths
-        alike.
-        """
+        self, selector: str
+    ) -> tuple[str, str, int | None, bool, bool, str, str, int]:
+        """Resolve a racing emoji to (key, name, id, unicode, animated, display, category, price)."""
 
         raw = str(selector).strip()
         if not raw:
@@ -4018,6 +3453,7 @@ class Currency(Cog):
                 False,
                 bool(partial.animated),
                 str(partial),
+                "custom",
                 _catalog.racing["custom"].price,
             )
 
@@ -4038,12 +3474,9 @@ class Currency(Cog):
             True,
             False,
             candidate,
+            category.key,
             category.price,
         )
-
-    @staticmethod
-    def _racing_emoji_category_for_value(value: str) -> RacingEmojiCategory:
-        return _racing_emoji_category(value)
 
     @staticmethod
     def _racing_emoji_markup(row: Any) -> str:
@@ -4063,13 +3496,7 @@ class Currency(Cog):
         )
 
     async def _owned_racing_emoji(self, user_id: int, selector: str) -> Any:
-        owned = getattr(self.bot.currency, "owned_racing_emojis", None)
-        if not callable(owned):
-            raise commands.BadArgument(
-                "Racing emoji management is temporarily unavailable. Please try again later."
-            )
-        fetch = cast(Callable[[int], Awaitable[Any]], owned)
-        rows = list(await fetch(int(user_id)))
+        rows = await self.bot.currency.owned_racing_emojis(int(user_id))
         normalized = str(selector).strip()
         folded = normalized.casefold()
         matches: list[Any] = []
@@ -4120,13 +3547,7 @@ class Currency(Cog):
     async def _owned_color(self, user_id: int, selector: str) -> Any:
         """Resolve a colour selector against the user's active colours."""
 
-        owned_colors = getattr(self.bot.currency, "owned_colors", None)
-        if not callable(owned_colors):
-            raise commands.BadArgument(
-                "Colour management is temporarily unavailable. Please try again later."
-            )
-        fetch_colors = cast(Callable[[int], Awaitable[Any]], owned_colors)
-        rows = list(await fetch_colors(int(user_id)))
+        rows = await self.bot.currency.owned_colors(int(user_id))
         normalized = str(selector).strip()
         folded = normalized.casefold()
         offer = self._color_offer(normalized)
@@ -4168,16 +3589,9 @@ class Currency(Cog):
         return matches[0]
 
     async def _refresh_color_cache(self, user_id: int) -> None:
-        """Refresh the optional runtime colour cache after a mutation."""
+        """Refresh the equipped profile colour after a mutation."""
 
-        cache = getattr(self.bot, "db_cache", None)
-        if cache is None:
-            return
-        owned_colors = getattr(self.bot.currency, "owned_colors", None)
-        if not callable(owned_colors):
-            return
-        fetch_colors = cast(Callable[[int], Awaitable[Any]], owned_colors)
-        rows = await fetch_colors(int(user_id))
+        rows = await self.bot.currency.owned_colors(int(user_id))
         equipped = next(
             (
                 row
@@ -4188,40 +3602,23 @@ class Currency(Cog):
             None,
         )
         if equipped is None:
-            refresh = getattr(cache, "refresh_user_color", None)
-            if callable(refresh):
-                refresh(int(user_id), None)
-                return
-            remove = getattr(cache, "remove_user_color", None)
-            if callable(remove):
-                remove(int(user_id))
+            self.bot.db_cache.refresh_user_color(int(user_id), None)
             return
-        refresh = getattr(cache, "refresh_user_color", None)
-        if callable(refresh):
-            refresh(
-                int(user_id),
-                str(self._badge_result_value(equipped, "color_key", "")),
-                str(self._badge_result_value(equipped, "hex_value", "")),
-            )
-            return
-        set_color = getattr(cache, "set_user_color", None)
-        if callable(set_color):
-            set_color(
-                int(user_id),
-                str(self._badge_result_value(equipped, "color_key", "")),
-                str(self._badge_result_value(equipped, "hex_value", "")),
-            )
+        self.bot.db_cache.refresh_user_color(
+            int(user_id),
+            str(self._badge_result_value(equipped, "color_key", "")),
+            str(self._badge_result_value(equipped, "hex_value", "")),
+        )
+
+    async def _profile_titles(self, user_id: int) -> list[Any]:
+        earned = await reef.read(self.bot, user_id)
+        purchased = await self.bot.currency.owned_titles(user_id)
+        return [*purchased, *earned.titles]
 
     async def _owned_title(self, user_id: int, selector: str) -> Any:
         """Resolve a title selector against the user's active titles."""
 
-        owned_titles = getattr(self.bot.currency, "owned_titles", None)
-        if not callable(owned_titles):
-            raise commands.BadArgument(
-                "Title management is temporarily unavailable. Please try again later."
-            )
-        fetch_titles = cast(Callable[[int], Awaitable[Any]], owned_titles)
-        rows = list(await fetch_titles(int(user_id)))
+        rows = await self._profile_titles(user_id)
         normalized = str(selector).strip()
         folded = normalized.casefold()
         offer = self._title_offer(normalized)
@@ -4229,8 +3626,12 @@ class Currency(Cog):
         matches: list[Any] = []
         for row in rows:
             key = str(self._badge_result_value(row, "title_key", ""))
+            # A custom title can share a name with an earned one. Exact keys
+            # (also sent by slash autocomplete) always pick the intended item.
+            if key.casefold() == folded:
+                return row
             text = str(self._badge_result_value(row, "text", ""))
-            aliases = {key.casefold(), text.casefold()}
+            aliases = {text.casefold()}
             # A catalog offer's aliases belong only to its matching ownership
             # row.  Applying them to every owned title made selectors such as
             # ``custom-title`` ambiguous when a user owned multiple titles.
@@ -4246,35 +3647,14 @@ class Currency(Cog):
             ):
                 matches.append(row)
         if len(matches) > 1:
-            raise commands.BadArgument(
-                "That selector matches multiple titles; use the title name."
-            )
+            choices = " or ".join(f"`{row['title_key']}`" for row in matches)
+            raise commands.BadArgument(f"More than one title matches. Use {choices}.")
         if not matches:
             raise commands.BadArgument("You do not own that title.")
         return matches[0]
 
-    @staticmethod
-    def _title_result_value(result: Any, key: str, default: Any = None) -> Any:
-        """Read a title row/result from either a mapping or dataclass."""
-
-        if isinstance(result, Mapping):
-            return result.get(key, default)
-        try:
-            return result[key]
-        except (KeyError, IndexError, TypeError):
-            return getattr(result, key, default)
-
-    @staticmethod
-    def _badge_result_value(result: Any, key: str, default: Any = None) -> Any:
-        if isinstance(result, Mapping):
-            return result.get(key, default)
-        # asyncpg.Record supports item access but is not a Mapping and does
-        # not expose columns as normal attributes.
-        try:
-            return result[key]
-        except (KeyError, IndexError, TypeError):
-            pass
-        return getattr(result, key, default)
+    _title_result_value = staticmethod(_catalog_row_value)
+    _badge_result_value = staticmethod(_catalog_row_value)
 
     async def _purchase_badge(
         self,
@@ -4288,7 +3668,7 @@ class Currency(Cog):
         animated: bool,
         display_name: str,
         guild_id: int | None,
-    ) -> Any:
+    ) -> BadgePurchase:
         """Delegate an atomic wallet debit and badge insert to the badge service.
 
         Badge persistence is deliberately kept out of this cog.  The service
@@ -4297,21 +3677,13 @@ class Currency(Cog):
         never consumes Coins.
         """
 
-        service = getattr(self.bot, "badges", None)
-        if service is None:
-            service = getattr(self.bot, "badge_service", None)
-        purchase = getattr(service, "purchase_badge", None)
-        if purchase is None:
-            raise commands.BadArgument(
-                "Badge purchases are temporarily unavailable. Please try again later."
-            )
         catalog_key = f"purchase:{offer.key}"
         badge_key = catalog_key
         if offer.kind == "flag":
             badge_key = f"{catalog_key}:{emoji_name}"
         elif offer.kind == "custom_emoji":
             badge_key = f"{catalog_key}:{emoji_id}"
-        return await purchase(
+        return await self.bot.badges.purchase_badge(
             user_id=ctx.author.id,
             badge_key=badge_key,
             catalog_key=catalog_key,
@@ -4430,10 +3802,7 @@ class Currency(Cog):
                     ),
                 )
             except InsufficientFunds as error:
-                raise commands.BadArgument(
-                    f"You need **{error.required:,} Coins**, but only have "
-                    f"**{error.balance:,} Coins**."
-                ) from error
+                raise commands.BadArgument(str(error)) from error
             await ctx.send("no", allowed_mentions=discord.AllowedMentions.none())
             return
         try:
@@ -4449,33 +3818,16 @@ class Currency(Cog):
                 guild_id=ctx.guild.id if ctx.guild else None,
             )
         except InsufficientFunds as error:
-            raise commands.BadArgument(
-                f"You need **{error.required:,} Coins**, but only have "
-                f"**{error.balance:,} Coins**."
-            ) from error
+            raise commands.BadArgument(str(error)) from error
         except BadgeAlreadyOwned as error:
             raise commands.BadArgument("You already own that badge.") from error
         except BadgeNotFound as error:
             raise commands.BadArgument(
                 "That badge is not currently available."
             ) from error
-        balance = self._badge_result_value(result, "wallet_balance")
-        if balance is None:
-            wallet = self._badge_result_value(result, "wallet")
-            balance = self._badge_result_value(wallet, "balance")
-        badge_display = (
-            self._badge_result_value(result, "badge_display")
-            or self._badge_result_value(result, "display")
-            or display_name
-        )
-        balance_text = (
-            f"\n-# Wallet balance: {int(balance):,} Coins"
-            if balance is not None
-            else ""
-        )
         await ctx.send(
-            f"Purchased the {badge_display} badge for **{offer.price:,} Coins**."
-            f"{balance_text}",
+            f"Purchased the {result.badge_display} badge for **{offer.price:,} Coins**."
+            f"\n-# Wallet balance: {result.wallet_balance:,} Coins",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -4517,26 +3869,15 @@ class Currency(Cog):
         display_name = discord.utils.escape_mentions(display_name)[:100]
         if not display_name:
             raise commands.BadArgument("The title text cannot be empty.")
-        purchase = getattr(self.bot.currency, "purchase_title", None)
-        if not callable(purchase):
-            raise commands.BadArgument(
-                "Title purchases are temporarily unavailable. Please try again later."
-            )
         try:
-            purchase_title = cast(
-                Callable[[int, str, str, int], Awaitable[Any]], purchase
-            )
-            wallet = await purchase_title(
+            wallet = await self.bot.currency.purchase_title(
                 ctx.author.id,
                 offer.key,
                 display_name,
                 offer.price,
             )
         except InsufficientFunds as error:
-            raise commands.BadArgument(
-                f"You need **{error.required:,} Coins**, but only have "
-                f"**{error.balance:,} Coins**."
-            ) from error
+            raise commands.BadArgument(str(error)) from error
         except TitleAlreadyOwned as error:
             raise commands.BadArgument("You already own that title.") from error
         await ctx.send(
@@ -4595,43 +3936,26 @@ class Currency(Cog):
             if hex_value is None:  # pragma: no cover - static preset invariant.
                 raise commands.BadArgument("That colour has no configured value.")
 
-        purchase = getattr(self.bot.currency, "purchase_color", None)
-        if not callable(purchase):
-            raise commands.BadArgument(
-                "Colour purchases are temporarily unavailable. Please try again later."
-            )
         try:
-            purchase_color = cast(
-                Callable[[int, str, str, int], Awaitable[Any]], purchase
-            )
-            wallet = await purchase_color(
+            wallet = await self.bot.currency.purchase_color(
                 ctx.author.id,
                 color_key,
                 hex_value,
                 offer.price,
             )
         except InsufficientFunds as error:
-            raise commands.BadArgument(
-                f"You need **{error.required:,} Coins**, but only have "
-                f"**{error.balance:,} Coins**."
-            ) from error
+            raise commands.BadArgument(str(error)) from error
         except ColorAlreadyOwned as error:
             raise commands.BadArgument("You already own that colour.") from error
         except InvalidAmount as error:
             raise commands.BadArgument(str(error)) from error
         await self._refresh_color_cache(ctx.author.id)
-        balance = self._badge_result_value(wallet, "balance")
-        balance_text = (
-            f"\n-# Wallet balance: {int(balance):,} Coins"
-            if balance is not None
-            else ""
-        )
         display = offer.description
         if offer.key == "custom":
             display = f"Custom ({hex_value})"
         await ctx.send(
             f"Purchased the **{display}** colour for **{offer.price:,} Coins**."
-            f"{balance_text}",
+            f"\n-# Wallet balance: {wallet.balance:,} Coins",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -4641,22 +3965,11 @@ class Currency(Cog):
     async def purchase_racing_emoji(self, ctx: Context, *, emoji: str) -> None:
         """Purchase an emoji to use in Sea Animal Race games."""
 
-        key, name, emoji_id, is_unicode, animated, display, price = (
-            self._racing_emoji_info(emoji, ctx.guild)
+        key, name, emoji_id, is_unicode, animated, display, category, price = (
+            self._racing_emoji_info(emoji)
         )
-        category = (
-            "custom"
-            if not is_unicode
-            else self._racing_emoji_category_for_value(display).key
-        )
-        purchase = getattr(self.bot.currency, "purchase_racing_emoji", None)
-        if not callable(purchase):
-            raise commands.BadArgument(
-                "Racing emoji purchases are temporarily unavailable. Please try again later."
-            )
         try:
-            purchase_emoji = cast(Callable[..., Awaitable[Any]], purchase)
-            wallet = await purchase_emoji(
+            wallet = await self.bot.currency.purchase_racing_emoji(
                 ctx.author.id,
                 key,
                 name,
@@ -4669,16 +3982,12 @@ class Currency(Cog):
                 ctx.guild.id if ctx.guild else None,
             )
         except InsufficientFunds as error:
-            raise commands.BadArgument(
-                f"You need **{error.required:,} Coins**, but only have "
-                f"**{error.balance:,} Coins**."
-            ) from error
+            raise commands.BadArgument(str(error)) from error
         except RacingEmojiAlreadyOwned as error:
             raise commands.BadArgument("You already own that racing emoji.") from error
-        balance = int(self._badge_result_value(wallet, "balance", 0) or 0)
         await ctx.send(
             f"Purchased {display} as your racing emoji for **{price:,} Coins**.\n"
-            f"-# Wallet balance: {balance:,} Coins",
+            f"-# Wallet balance: {wallet.balance:,} Coins",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -4690,7 +3999,7 @@ class Currency(Cog):
 
     @equip.command(name="title")
     async def equip_title(self, ctx: Context, *, title: str) -> None:
-        """Equip one of your purchased titles."""
+        """Equip a purchased or earned title."""
 
         await self._equip_title(ctx, title)
 
@@ -4851,16 +4160,9 @@ class Currency(Cog):
         await ctx.send_help(ctx.command)
 
     async def _owned_purchased_badge(self, user_id: int, selector: str) -> Any:
-        service = getattr(self.bot, "badges", None)
-        if service is None:
-            service = getattr(self.bot, "badge_service", None)
-        if service is None or not hasattr(service, "owned"):
-            raise commands.BadArgument(
-                "Badge sales are temporarily unavailable. Please try again later."
-            )
         rows = [
             row
-            for row in await service.owned(user_id)
+            for row in await self.bot.badges.owned(user_id)
             if str(self._badge_result_value(row, "badge_source", "")) == "purchase"
             and bool(self._badge_result_value(row, "active", True))
         ]
@@ -4923,15 +4225,8 @@ class Currency(Cog):
         """Sell one purchased badge and receive half of its original price."""
 
         row = await self._owned_purchased_badge(ctx.author.id, badge)
-        service = getattr(self.bot, "badges", None)
-        if service is None:
-            service = getattr(self.bot, "badge_service", None)
-        if service is None or not hasattr(service, "sell_badge"):
-            raise commands.BadArgument(
-                "Badge sales are temporarily unavailable. Please try again later."
-            )
         try:
-            result = await service.sell_badge(
+            result = await self.bot.badges.sell_badge(
                 ctx.author.id,
                 str(self._badge_result_value(row, "badge_key", "")),
             )
@@ -4944,22 +4239,7 @@ class Currency(Cog):
         # immediately instead of waiting for a restart.  ``Info`` also reads
         # active rows from PostgreSQL, but this keeps every cache consumer in
         # sync and avoids a stale badge briefly reappearing elsewhere.
-        cache = getattr(self.bot, "db_cache", None)
-        remove_cached = getattr(cache, "remove_user_badge", None)
-        if callable(remove_cached):
-            remove_cached(ctx.author.id, sold_key)
-        else:
-            cached = getattr(cache, "user_badges", None)
-            if isinstance(cached, dict):
-                entries = cached.get(ctx.author.id)
-                if isinstance(entries, list):
-                    entries[:] = [
-                        entry
-                        for entry in entries
-                        if str(entry.get("badge_key") or "") != sold_key
-                    ]
-                    if not entries:
-                        cached.pop(ctx.author.id, None)
+        self.bot.db_cache.remove_user_badge(ctx.author.id, sold_key)
         sold_badge = self._badge_result_value(result, "badge")
         display = " ".join(
             value
@@ -4984,6 +4264,8 @@ class Currency(Cog):
 
         row = await self._owned_title(ctx.author.id, title)
         title_key = str(self._title_result_value(row, "title_key", ""))
+        if title_key.startswith(reef.PREFIX):
+            raise commands.BadArgument("Earned titles can't be sold.")
         try:
             result = await self.bot.currency.sell_title(ctx.author.id, title_key)
         except TitleNotOwned as error:

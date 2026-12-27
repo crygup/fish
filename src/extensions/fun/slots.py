@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING, Any, cast
 import discord
 from discord.ext import commands
 
+from services.economy.wallet import CurrencyError
+
+from .pvp import guard_game_start
+
 if TYPE_CHECKING:
     from core import Fishie
     from extensions.context import Context
@@ -92,8 +96,6 @@ class SlotsGame:
     multiplier: float = 0.0
     matching_symbol: str | None = None
     finished: bool = False
-    message: discord.Message | None = None
-    task: asyncio.Task[None] | None = field(default=None, repr=False)
     settled: bool = False
 
 
@@ -145,15 +147,11 @@ class SlotsView(discord.ui.LayoutView):
         self.game = game
         self.games = game.games if isinstance(game, SlotsSession) else [game]
         self.display = discord.ui.TextDisplay(self._content())
-        self.details = discord.ui.TextDisplay(self._details())
-        self.summary = discord.ui.TextDisplay(self._summary())
-        container_items: list[discord.ui.Item[Any]] = [self.display]
-        if len(self.games) == 1:
-            container_items.extend((discord.ui.Separator(), self.details))
-        else:
-            container_items.extend((discord.ui.Separator(), self.summary))
+        self.footer = discord.ui.TextDisplay(self._footer())
         self.container = discord.ui.Container(
-            *container_items,
+            self.display,
+            discord.ui.Separator(),
+            self.footer,
             accent_color=getattr(cog.bot, "embedcolor", discord.Colour.blurple()),
         )
         self.add_item(self.container)
@@ -179,50 +177,27 @@ class SlotsView(discord.ui.LayoutView):
         ]
         return "## Slots\n" + "\n".join(rows)
 
-    def _details(self) -> str:
-        if not all(game.finished for game in self.games):
-            wager = sum(game.stake for game in self.games)
-            suffix = f" · **{len(self.games)} spins**" if len(self.games) > 1 else ""
-            return f"-# Wager: **{wager:,} Coins**{suffix}"
-        if len(self.games) == 1:
-            game = self.games[0]
-            if game.payout:
-                symbol = game.matching_symbol or ""
-                match = "3-match" if game.reels.count(symbol) == 3 else "2-match"
-                return (
-                    f"-# {match} {symbol} · **{game.multiplier:g}×** · "
-                    f"Payout: **{game.payout:,} Coins**"
-                )
-            return "-# No match · **0 Coins**"
-
-        results: list[str] = []
-        for index, game in enumerate(self.games, start=1):
-            if game.payout:
-                symbol = game.matching_symbol or ""
-                match = "3-match" if game.reels.count(symbol) == 3 else "2-match"
-                results.append(
-                    f"**{index}.** {match} {symbol} · **{game.payout:,} Coins**"
-                )
-            else:
-                results.append(f"**{index}.** No match · **0 Coins**")
-        return (
-            f"-# Total wager: **{sum(game.stake for game in self.games):,} Coins** · "
-            f"Total payout: **{sum(game.payout for game in self.games):,} Coins**\n"
-            + "\n".join(results)
-        )
-
-    def _summary(self) -> str:
-        """Render the compact total shown below a multi-spin grid."""
-
-        return (
-            f"-# Total spent: **{sum(game.stake for game in self.games):,} Coins** · "
-            f"Total payout: **{sum(game.payout for game in self.games):,} Coins**"
-        )
+    def _footer(self) -> str:
+        if len(self.games) != 1:
+            return (
+                f"-# Total spent: **{self.game.stake:,} Coins** · "
+                f"Total payout: **{self.game.payout:,} Coins**"
+            )
+        game = self.games[0]
+        if not game.finished:
+            return f"-# Wager: **{game.stake:,} Coins**"
+        if game.payout:
+            symbol = game.matching_symbol or ""
+            match = "3-match" if game.reels.count(symbol) == 3 else "2-match"
+            return (
+                f"-# {match} {symbol} · **{game.multiplier:g}×** · "
+                f"Payout: **{game.payout:,} Coins**"
+            )
+        return "-# No match · **0 Coins**"
 
     def refresh(self) -> None:
         self.display.content = self._content()
-        self.details.content = self._details()
-        self.summary.content = self._summary()
+        self.footer.content = self._footer()
 
 
 class SlotsCommands:
@@ -251,12 +226,16 @@ class SlotsCommands:
                     candidate = int(tokens[-1].replace(",", ""))
                 except (TypeError, ValueError):
                     candidate = None
-                if candidate is not None and 1 <= candidate <= SLOTS_MAX_ROUNDS:
+                if candidate is not None and (
+                    1 <= candidate <= SLOTS_MAX_ROUNDS
+                    or tokens[-2].replace(",", "").isdigit()
+                ):
                     count = candidate
                     tokens.pop()
             amount = " ".join(tokens)
         await self._start_slots(ctx, amount, count)
 
+    @guard_game_start
     async def _start_slots(
         self, ctx: Context, amount: object | None = None, count: int = 1
     ) -> None:
@@ -267,7 +246,7 @@ class SlotsCommands:
             return
         user_id = int(ctx.author.id)
         active = self._slots_games.get(user_id)
-        if active is not None and not active.finished:
+        if active is not None:
             await ctx.send(
                 "You already have an active Slots game.",
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -290,77 +269,61 @@ class SlotsCommands:
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        games: list[SlotsGame] = []
         try:
-            for _ in range(count):
-                wager = await self.bot.currency.open_wager(
-                    user_id,
-                    stake,
-                    source=SLOTS_SOURCE,
-                )
-                games.append(
-                    SlotsGame(ctx, user_id, stake, wager.id, reels=choose_reels())
-                )
-        except Exception as exc:
-            from core.currency import InsufficientFunds, InvalidAmount
-
-            # Every wager is reserved independently.  If a multi-spin request
-            # cannot reserve all of its stakes, return the already reserved
-            # stakes before reporting the error.
-            for game in games:
-                try:
-                    await self.bot.currency.settle_wager(
-                        game.wager_id, game.stake, track_stats=False
-                    )
-                except Exception:
-                    self.bot.logger.exception("Failed to refund partial Slots wager")
-
-            if isinstance(exc, InsufficientFunds):
-                message = "You do not have enough Coins for that bid."
-            elif isinstance(exc, InvalidAmount):
-                # Keep the user-facing validation in sync with the Slots
-                # command even if a stale service or database constraint
-                # rejects the wager.
-                message = f"Bids must be at least {SLOTS_MIN_BID:,} Coins."
-            else:
-                self.bot.logger.exception("Failed to open Slots wager")
-                message = "I couldn't start that Slots game. Please try again."
-            await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
+            wagers = await self.bot.currency.open_round(
+                [(user_id, stake)] * count,
+                SLOTS_SOURCE,
+                max_payout=stake * int(max(high for _, high in SLOT_PAYOUTS.values())),
+            )
+        except CurrencyError as error:
+            await ctx.send(str(error), allowed_mentions=discord.AllowedMentions.none())
             return
-
-        session = SlotsSession(ctx, user_id, games)
-        self._slots_games[user_id] = session
-        view = SlotsView(self, session)
         try:
+            games = [
+                SlotsGame(ctx, user_id, stake, wager.id, reels=choose_reels())
+                for wager in wagers
+            ]
+            session = SlotsSession(ctx, user_id, games)
+            view = SlotsView(self, session)
+            self._slots_games[user_id] = session
             session.message = await ctx.send(
                 view=view, allowed_mentions=discord.AllowedMentions.none()
             )
             session.task = asyncio.create_task(self._run_slots(session, view))
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             self._slots_games.pop(user_id, None)
-            for game in games:
-                try:
-                    await self.bot.currency.settle_wager(
-                        game.wager_id, game.stake, track_stats=False
-                    )
-                except Exception:
-                    self.bot.logger.exception("Failed to refund Slots wager after send")
+            try:
+                await self.bot.currency.settle_wagers(
+                    {w.id: w.stake for w in wagers}, track_stats=False
+                )
+            except Exception:
+                self.bot.logger.exception("Failed to refund unsent Slots round")
             raise
 
-    async def _run_slots(
-        self, session: SlotsSession | SlotsGame, view: SlotsView
-    ) -> None:
-        # Keep the worker callable with a single SlotsGame for extensions or
-        # tests that used the original one-spin implementation directly.
-        if isinstance(session, SlotsGame):
-            session = SlotsSession(
-                session.ctx,
-                session.user_id,
-                [session],
-                message=session.message,
-                task=session.task,
-            )
+    async def _run_slots(self, session: SlotsSession, view: SlotsView) -> None:
         try:
+            # Commit the whole spin before revealing any reels. Discord edits
+            # can fail or be cancelled without turning a loss into a refund.
+            for game in session.games:
+                game.payout, game.multiplier, game.matching_symbol = _payout_for(
+                    game.reels, game.stake
+                )
+            try:
+                paid = await self.bot.currency.settle_wagers(
+                    {game.wager_id: game.payout for game in session.games}
+                )
+            except Exception:
+                self.bot.logger.exception("Failed to settle Slots round")
+                paid = False
+            if not paid:
+                view.footer.content = "Wager settlement unconfirmed."
+                if session.message is not None:
+                    await session.message.edit(
+                        view=view, allowed_mentions=discord.AllowedMentions.none()
+                    )
+                return
+            for game in session.games:
+                game.settled = True
             await asyncio.sleep(SLOTS_CURSOR_DELAY)
             for game in session.games:
                 game.cursor_visible = True
@@ -380,52 +343,15 @@ class SlotsCommands:
                         view=view, allowed_mentions=discord.AllowedMentions.none()
                     )
             for game in session.games:
-                game.payout, game.multiplier, game.matching_symbol = _payout_for(
-                    game.reels, game.stake
-                )
                 game.finished = True
-                await self.bot.currency.settle_wager(game.wager_id, game.payout)
-                game.settled = True
             session.finished = True
             view.refresh()
             if session.message is not None:
                 await session.message.edit(
                     view=view, allowed_mentions=discord.AllowedMentions.none()
                 )
-        except asyncio.CancelledError:
-            # A cog reload or shutdown must not strand the reserved stake.
-            for game in session.games:
-                if game.settled:
-                    continue
-                try:
-                    await self.bot.currency.settle_wager(
-                        game.wager_id, game.stake, track_stats=False
-                    )
-                except Exception:
-                    self.bot.logger.exception("Failed to refund cancelled Slots wager")
-            return
-        except Exception:
-            self.bot.logger.exception("Slots game loop failed")
-            for game in session.games:
-                if game.settled:
-                    continue
-                try:
-                    await self.bot.currency.settle_wager(
-                        game.wager_id, game.stake, track_stats=False
-                    )
-                except Exception:
-                    self.bot.logger.exception(
-                        "Failed to refund Slots wager after failure"
-                    )
-                game.finished = True
-            session.finished = True
-            view.refresh()
-            if session.message is not None:
-                try:
-                    await session.message.edit(
-                        view=view, allowed_mentions=discord.AllowedMentions.none()
-                    )
-                except discord.HTTPException:
-                    pass
+        except discord.HTTPException:
+            self.bot.logger.warning("Could not display Slots round", exc_info=True)
         finally:
-            self._slots_games.pop(session.user_id, None)
+            if self._slots_games.get(session.user_id) is session:
+                self._slots_games.pop(session.user_id)

@@ -10,7 +10,7 @@ import asyncpg
 import discord
 from discord.ext import commands
 
-from core.currency import BalanceOverflow
+from services.economy.wallet import BalanceOverflow
 
 if TYPE_CHECKING:
     from core import Fishie

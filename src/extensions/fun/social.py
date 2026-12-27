@@ -49,6 +49,17 @@ class Marriage:
     ring_display: str
     married_at: datetime
 
+    @classmethod
+    def from_row(cls, row: Any) -> Marriage:
+        return cls(
+            id=int(_row_value(row, "id")),
+            proposer_id=int(_row_value(row, "proposer_id")),
+            recipient_id=int(_row_value(row, "recipient_id")),
+            ring_key=str(_row_value(row, "ring_key")),
+            ring_display=str(_row_value(row, "ring_display")),
+            married_at=_utc(_row_value(row, "married_at")),
+        )
+
     @property
     def member_ids(self) -> tuple[int, int]:
         return self.proposer_id, self.recipient_id
@@ -286,14 +297,7 @@ class SocialService:
         )
         if row is None:
             return None
-        return Marriage(
-            id=int(_row_value(row, "id")),
-            proposer_id=int(_row_value(row, "proposer_id")),
-            recipient_id=int(_row_value(row, "recipient_id")),
-            ring_key=str(_row_value(row, "ring_key")),
-            ring_display=str(_row_value(row, "ring_display")),
-            married_at=_utc(_row_value(row, "married_at")),
-        )
+        return Marriage.from_row(row)
 
     async def cooldown_until(self, user_id: int) -> datetime | None:
         value = await self.pool.fetchval(
@@ -336,7 +340,6 @@ class SocialService:
 
         proposer_id = int(proposer_id)
         recipient_id = int(recipient_id)
-        now = datetime.now(timezone.utc)
         low_id, high_id = friendship_pair(proposer_id, recipient_id)
         async with self.pool.acquire() as connection:
             async with connection.transaction():
@@ -383,51 +386,34 @@ class SocialService:
                     )
                 # The recipient may never have used a currency command. Their
                 # wallet must exist before the ring inventory FK can be added.
-                first_member_id, second_member_id = sorted((proposer_id, recipient_id))
                 await connection.execute(
                     """
                     INSERT INTO currency_wallets(user_id)
                     VALUES ($1), ($2)
                     ON CONFLICT DO NOTHING
                     """,
-                    first_member_id,
-                    second_member_id,
+                    low_id,
+                    high_id,
                 )
-                total_rings = await connection.fetchval(
+                # Check both eligibility and the transfer against the same locked stock.
+                rows = await connection.fetch(
                     """
-                    SELECT COALESCE(SUM(quantity), 0)
+                    SELECT ring_key, quantity
                     FROM user_rings
                     WHERE user_id = $1 AND quantity > 0
+                    FOR UPDATE
                     """,
                     proposer_id,
                 )
-                if int(total_rings or 0) < 2:
+                inventory = {
+                    _row_value(row, "ring_key"): int(_row_value(row, "quantity"))
+                    for row in rows
+                }
+                if sum(inventory.values()) < 2:
                     raise SocialError(
                         "You need to own at least two rings to marry someone."
                     )
-                # Lock the proposer's complete inventory before transferring a
-                # unit.  This keeps the remaining-ring choice consistent if a
-                # purchase/equip request races with proposal acceptance.
-                await connection.fetch(
-                    """
-                    SELECT ring_key
-                    FROM user_rings
-                    WHERE user_id = $1 AND quantity > 0
-                    FOR UPDATE
-                    """,
-                    proposer_id,
-                )
-                selected = await connection.fetchrow(
-                    """
-                    SELECT quantity
-                    FROM user_rings
-                    WHERE user_id = $1 AND ring_key = $2 AND quantity > 0
-                    FOR UPDATE
-                    """,
-                    proposer_id,
-                    ring_key,
-                )
-                if selected is None:
+                if ring_key not in inventory:
                     raise SocialError("You no longer own that ring.")
                 marriage_id = await connection.fetchval(
                     """
@@ -448,7 +434,6 @@ class SocialService:
                     recipient_id,
                     int(marriage_id),
                 )
-                sender_quantity = int(_row_value(selected, "quantity")) - 1
                 await connection.execute(
                     """
                     UPDATE user_rings
@@ -457,20 +442,18 @@ class SocialService:
                     """,
                     proposer_id,
                     ring_key,
-                    sender_quantity,
+                    inventory[ring_key] - 1,
                     0,
                 )
-                # The proposer must always have a ring equipped after the
-                # marriage.  Clear any previous choice, then select the most
-                # expensive ring still owned (the transferred unit no longer
-                # counts toward this inventory).
+                # Clear both choices before equipping the transferred ring
+                # and the most valuable ring remaining with the proposer.
                 await connection.execute(
                     """
                     UPDATE user_rings
                     SET equipped_count = 0, updated_at = now()
-                    WHERE user_id = $1 AND equipped_count > 0
+                    WHERE user_id = ANY($1::BIGINT[]) AND equipped_count > 0
                     """,
-                    proposer_id,
+                    [low_id, high_id],
                 )
                 proposer_ring = await connection.fetchrow(
                     """
@@ -500,14 +483,6 @@ class SocialService:
                 )
                 await connection.execute(
                     """
-                    UPDATE user_rings
-                    SET equipped_count = 0, updated_at = now()
-                    WHERE user_id = $1 AND equipped_count > 0
-                    """,
-                    recipient_id,
-                )
-                await connection.execute(
-                    """
                     INSERT INTO user_rings(user_id, ring_key, quantity, equipped_count)
                     VALUES ($1, $2, 1, 1)
                     ON CONFLICT (user_id, ring_key) DO UPDATE SET
@@ -531,14 +506,7 @@ class SocialService:
                 )
         if row is None:  # pragma: no cover - returned immediately after insert.
             raise SocialError("I couldn't finish that marriage.")
-        return Marriage(
-            id=int(_row_value(row, "id")),
-            proposer_id=int(_row_value(row, "proposer_id")),
-            recipient_id=int(_row_value(row, "recipient_id")),
-            ring_key=str(_row_value(row, "ring_key")),
-            ring_display=str(_row_value(row, "ring_display")),
-            married_at=_utc(_row_value(row, "married_at", now)),
-        )
+        return Marriage.from_row(row)
 
     async def divorce(self, user_id: int) -> Marriage | None:
         user_id = int(user_id)
@@ -559,12 +527,12 @@ class SocialService:
                 )
                 if row is None:
                     return None
-                proposer_id = int(_row_value(row, "proposer_id"))
-                recipient_id = int(_row_value(row, "recipient_id"))
+                marriage = Marriage.from_row(row)
+                proposer_id, recipient_id = marriage.member_ids
                 available_at = datetime.now(timezone.utc) + MARRIAGE_COOLDOWN
                 await connection.execute(
                     "DELETE FROM social_marriages WHERE id = $1",
-                    int(_row_value(row, "id")),
+                    marriage.id,
                 )
                 await connection.execute(
                     """
@@ -586,14 +554,7 @@ class SocialService:
                     """,
                     [proposer_id, recipient_id],
                 )
-        return Marriage(
-            id=int(_row_value(row, "id")),
-            proposer_id=proposer_id,
-            recipient_id=recipient_id,
-            ring_key=str(_row_value(row, "ring_key")),
-            ring_display=str(_row_value(row, "ring_display")),
-            married_at=_utc(_row_value(row, "married_at")),
-        )
+        return marriage
 
 
 def _social_container(
@@ -662,7 +623,6 @@ class FriendRequestPrompt(discord.ui.LayoutView):
         accepted = await self.cog.social.accept_friend(
             self.recipient.id, self.requester.id
         )
-        self._disable()
         self.stop()
         text = (
             f"**{self.recipient}** and **{self.requester}** are now friends."
@@ -679,7 +639,6 @@ class FriendRequestPrompt(discord.ui.LayoutView):
 
     async def _decline(self, interaction: discord.Interaction) -> None:
         await self.cog.social.decline_friend(self.recipient.id, self.requester.id)
-        self._disable()
         self.stop()
         self.clear_items()
         self.add_item(
@@ -825,7 +784,7 @@ class FriendRequestsView(discord.ui.LayoutView):
 
     async def _change(self, interaction: discord.Interaction, offset: int) -> None:
         if self.users:
-            self.page = (self.page + offset) % len(self.users)
+            self.page += offset
         self._render()
         await interaction.response.edit_message(view=self)
 
@@ -847,10 +806,6 @@ class FriendRequestsView(discord.ui.LayoutView):
         else:
             await self.cog.social.decline_friend(self.ctx.author.id, requester.id)
         self.users.pop(self.page)
-        if self.users:
-            self.page %= len(self.users)
-        else:
-            self.page = 0
         self._render()
         await interaction.response.edit_message(view=self)
 

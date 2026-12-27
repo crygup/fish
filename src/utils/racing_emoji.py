@@ -68,20 +68,7 @@ DEFAULT_RACE_SEA_ANIMALS: Final[frozenset[str]] = frozenset(
 # code point also covers skin-tone and gender variants where applicable.
 SEA_ANIMAL_TERMS: Final[frozenset[str]] = frozenset(
     {
-        "blowfish",
-        "crab",
-        "crocodile",
-        "dolphin",
-        "fish",
-        "jellyfish",
-        "lobster",
-        "octopus",
-        "seal",
-        "shark",
-        "shrimp",
-        "squid",
-        "tropical_fish",
-        "whale",
+        *DEFAULT_RACE_SEA_ANIMALS,
         "shell",
         "snail",
         "turtle",

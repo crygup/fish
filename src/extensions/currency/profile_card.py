@@ -283,7 +283,6 @@ def _render_profile_card(
         # Leave a small breathing gap below the username/title so the icons
         # do not visually touch the text above them.
         badge_y = y + 16
-        right_edge = content_x + content_width
         for raw_badge in data.badge_images[:MAX_PROFILE_BADGES]:
             try:
                 with Image.open(BytesIO(raw_badge)) as opened:
@@ -302,9 +301,6 @@ def _render_profile_card(
                 )
             except (UnidentifiedImageError, OSError, ValueError, TypeError):
                 continue
-            if badge_x + badge_size > right_edge:
-                badge_x = content_x + 4
-                badge_y += badge_size + 8
             image.alpha_composite(icon, (badge_x, badge_y))
             badge_x += badge_size + badge_gap
         y = badge_y + badge_size + 1

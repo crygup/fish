@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import random
 from collections import Counter
 from dataclasses import dataclass, field
@@ -9,11 +8,11 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
-from core.badges import schedule_stat_badge_refresh
-from core.currency import award_daily_capped_coins
+from services.economy.badges import schedule_stat_badge_refresh
+from services.economy.currency import award_daily_capped_coins
 
 from .connectfour_solver import ScoredMove, score_moves
-from .pvp import DuelBidView
+from .pvp import DuelBoardController, board_start, check_opponent, open_board_bid
 
 if TYPE_CHECKING:
     from extensions.context import Context
@@ -245,6 +244,7 @@ class ConnectFourGame:
     # The winner's total PvP wager pool, retained for the completed-board
     # summary after the individual wager reservations are settled and cleared.
     pvp_payout: int = 0
+    pvp_refunded: bool = False
     # Reserved player-vs-player wagers. Bot matches keep this empty.
     wager_ids: dict[int, int] = field(default_factory=dict)
     wager_stakes: dict[int, int] = field(default_factory=dict)
@@ -351,6 +351,8 @@ class ConnectFourBoardView(discord.ui.LayoutView):
         red = discord.utils.escape_markdown(self.game.names[self.game.players["red"]])
         if self.game.result == "draw":
             status = "Draw game."
+            if self.game.pvp_refunded:
+                status += " Bids refunded."
         elif self.game.result in COLORS:
             winner = discord.utils.escape_markdown(
                 self.game.names[self.game.players[self.game.result]]
@@ -377,6 +379,8 @@ class ConnectFourBoardView(discord.ui.LayoutView):
                 self.game.names[self.game.players[self.game.current_color]]
             )
             status = f"{current}'s turn"
+        if self.game.result is not None and self.game.wager_ids:
+            status += " · Wager settlement not confirmed."
         return (
             f"{COLOR_EMOJIS['red']} {red} · "
             f"{COLOR_EMOJIS['yellow']} {yellow} · {status}"
@@ -389,7 +393,7 @@ class ConnectFourBoardView(discord.ui.LayoutView):
         self.left.disabled = disabled
         self.place.disabled = disabled
         self.right.disabled = disabled
-        self.rematch.disabled = not disabled
+        self.rematch.disabled = not disabled or bool(self.game.wager_ids)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if self.game.view is self and interaction.user.id in self.game.player_ids:
@@ -409,9 +413,12 @@ class ConnectFourBoardView(discord.ui.LayoutView):
         await self.game.controller.handle_move(interaction, self.game, "right")
 
     async def _play_again(self, interaction: discord.Interaction) -> None:
-        restart = False
         async with self.game.lock:
-            if self.game.view is not self or self.game.result is None:
+            if (
+                self.game.view is not self
+                or self.game.result is None
+                or self.game.wager_ids
+            ):
                 await interaction.response.send_message(
                     "This Connect Four game is no longer active.", ephemeral=True
                 )
@@ -430,7 +437,6 @@ class ConnectFourBoardView(discord.ui.LayoutView):
                         ephemeral=True,
                     )
                     return
-                restart = True
             else:
                 if interaction.user.id in self.rematch_confirmed:
                     await interaction.response.send_message(
@@ -438,17 +444,15 @@ class ConnectFourBoardView(discord.ui.LayoutView):
                     )
                     return
                 self.rematch_confirmed.add(interaction.user.id)
-                restart = self.rematch_confirmed == set(self.game.player_ids)
-                if not restart:
+                if self.rematch_confirmed != set(self.game.player_ids):
                     self.refresh()
                     await interaction.response.edit_message(
                         view=self, allowed_mentions=discord.AllowedMentions.none()
                     )
                     return
 
-        if restart:
-            await self.game.controller.restart_game(self.game, interaction)
-            self.stop()
+        await self.game.controller.restart_game(self.game, interaction)
+        self.stop()
 
 
 class ConnectFourSetupView(discord.ui.LayoutView):
@@ -558,59 +562,10 @@ class ConnectFourChallengeView(discord.ui.LayoutView):
         self.add_item(self.container)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.opponent.id:
-            return True
-        await interaction.response.send_message(
-            "Only the challenged user can answer this invitation.", ephemeral=True
-        )
-        return False
+        return await check_opponent(interaction, self.opponent)
 
     async def _accept(self, interaction: discord.Interaction) -> None:
-        if self.challenger_bid is not None:
-
-            async def on_ready(
-                ready_interaction: discord.Interaction,
-                stakes: tuple[int, int],
-            ) -> None:
-                try:
-                    await self.controller.start_user_game(
-                        self.ctx,
-                        self.opponent,
-                        interaction=ready_interaction,
-                        stakes=stakes,
-                    )
-                except Exception as exc:
-                    self.controller.bot.logger.exception(
-                        "Failed to start wagered Connect Four duel"
-                    )
-                    if ready_interaction.response.is_done():
-                        await ready_interaction.followup.send(
-                            f"I couldn't start that wagered game: {exc}",
-                            ephemeral=True,
-                        )
-                    else:
-                        await ready_interaction.response.send_message(
-                            f"I couldn't start that wagered game: {exc}",
-                            ephemeral=True,
-                        )
-
-            bid_view = DuelBidView(
-                self.ctx,
-                self.ctx.author,
-                self.opponent,
-                game_name="Connect Four",
-                challenger_bid=self.challenger_bid,
-                on_ready=on_ready,
-            )
-            bid_view.message = self.message
-            await interaction.response.edit_message(
-                # Both the challenge and bid prompts use Components V2.  Do
-                # not send a content field while updating an existing V2
-                # message; Discord rejects it with error 50035.
-                view=bid_view,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            self.stop()
+        if await open_board_bid(self, interaction, "Connect Four"):
             return
         game = await self.controller.start_user_game(
             self.ctx, self.opponent, interaction=interaction
@@ -711,7 +666,7 @@ class ConnectFourStatsView(discord.ui.LayoutView):
         )
 
 
-class ConnectFourController:
+class ConnectFourController(DuelBoardController):
     def __init__(self, cog: Any):
         self.cog = cog
         self.bot = cog.bot
@@ -809,65 +764,34 @@ class ConnectFourController:
                     return
                 game.forfeited_color = game.current_color
                 game.result = "red" if game.current_color == "yellow" else "yellow"
+                await self.record_game(game)
                 if isinstance(game.view, ConnectFourBoardView):
                     game.view.refresh()
-                await self.record_game(game)
                 message = game.message
                 view = game.view
             if message is not None and isinstance(view, ConnectFourBoardView):
                 await message.edit(
                     view=view, allowed_mentions=discord.AllowedMentions.none()
                 )
-        except asyncio.CancelledError:
-            raise
         except Exception:
             self.bot.logger.exception("Failed to forfeit inactive Connect Four game")
 
-    async def _send_or_edit(
-        self,
-        ctx: Context,
-        game: ConnectFourGame,
-        view: discord.ui.LayoutView,
-        interaction: discord.Interaction | None,
+    async def _start_game(
+        self, game: ConnectFourGame, interaction: discord.Interaction | None
     ) -> None:
-        if interaction is None:
-            game.message = await ctx.send(
-                view=view, allowed_mentions=discord.AllowedMentions.none()
-            )
-            return
-        if not interaction.response.is_done():
-            await interaction.response.edit_message(
-                view=view, allowed_mentions=discord.AllowedMentions.none()
-            )
-            game.message = interaction.message
-        elif interaction.message is not None:
-            game.message = await interaction.message.edit(
-                view=view, allowed_mentions=discord.AllowedMentions.none()
-            )
-        else:
-            game.message = await interaction.edit_original_response(
-                view=view, allowed_mentions=discord.AllowedMentions.none()
-            )
-
-    async def _edit_interaction_view(
-        self,
-        interaction: discord.Interaction,
-        view: discord.ui.LayoutView,
-    ) -> discord.Message | None:
-        """Edit a component response whether or not it was deferred."""
-
-        if not interaction.response.is_done():
-            await interaction.response.edit_message(
-                view=view, allowed_mentions=discord.AllowedMentions.none()
-            )
-            return interaction.message
-        if interaction.message is not None:
-            return await interaction.message.edit(
-                view=view, allowed_mentions=discord.AllowedMentions.none()
-            )
-        return await interaction.edit_original_response(
-            view=view, allowed_mentions=discord.AllowedMentions.none()
-        )
+        # Reserve the players before funding, bot moves or Discord can yield.
+        self._register(game)
+        async with board_start(
+            game, "pvp_connectfour", self._settle_wagers, self.remove_game
+        ):
+            if game.against_bot and game.current_color == game.bot_color:
+                if interaction is not None and not interaction.response.is_done():
+                    await interaction.response.defer()
+                await self._play_bot_turn(game)
+            view = ConnectFourBoardView(game)
+            game.view = view
+            await self._send_or_edit(game.ctx, game, view, interaction)
+            self.schedule_timeout(game)
 
     async def start_bot_game(
         self,
@@ -904,7 +828,6 @@ class ConnectFourController:
         # always the opening turn; the player selected as Red is not tied to
         # whoever started the command.
         players = random_player_colors(ctx.author.id, bot_id)
-        bot_color = "red" if players["red"] == bot_id else "yellow"
         game = ConnectFourGame(
             self,
             ctx,
@@ -917,19 +840,7 @@ class ConnectFourController:
             ctx.author.id,
             current_color="red",
         )
-        if game.current_color == bot_color:
-            if interaction is not None and not interaction.response.is_done():
-                await interaction.response.defer()
-            await self._play_bot_turn(game)
-        self._register(game)
-        view = ConnectFourBoardView(game)
-        game.view = view
-        try:
-            await self._send_or_edit(ctx, game, view, interaction)
-        except Exception:
-            self.remove_game(game)
-            raise
-        self.schedule_timeout(game)
+        await self._start_game(game, interaction)
         return game
 
     async def start_user_game(
@@ -953,52 +864,7 @@ class ConnectFourController:
             opponent.id: getattr(opponent, "name", str(opponent.id)),
         }
         player_ids = (ctx.author.id, opponent.id)
-        wager_ids: dict[int, int] = {}
-        wager_stakes: dict[int, int] = {}
-        wager_stake = 0
-        if stakes is not None:
-            if len(stakes) != 2 or any(int(stake) <= 0 for stake in stakes):
-                raise ValueError("Player wagers must be positive.")
-            wager_stakes = {
-                int(player_ids[0]): int(stakes[0]),
-                int(player_ids[1]): int(stakes[1]),
-            }
-            # Retain the original field for compatibility with older callers;
-            # settlement uses the per-player mapping below.
-            wager_stake = int(stakes[0])
-            checker = getattr(
-                getattr(self.bot, "db_cache", None),
-                "user_currency_tracking_enabled",
-                None,
-            )
-            if callable(checker) and any(
-                not checker(player_id) for player_id in player_ids
-            ):
-                raise ValueError(
-                    "Both players must have currency tracking enabled to place a bid."
-                )
-            try:
-                for player_id, player_stake in wager_stakes.items():
-                    wager = await self.bot.currency.open_wager(
-                        player_id,
-                        player_stake,
-                        source="pvp_connectfour",
-                    )
-                    wager_ids[player_id] = wager.id
-            except Exception:
-                for player_id, wager_id in wager_ids.items():
-                    try:
-                        await self.bot.currency.settle_wager(
-                            wager_id,
-                            wager_stakes[player_id],
-                            track_stats=False,
-                        )
-                    except Exception:
-                        self.bot.logger.exception(
-                            "Failed to refund a Connect Four duel wager"
-                        )
-                raise
-
+        wager_stakes, wager_stake = self._board_stakes(player_ids, stakes)
         game = ConnectFourGame(
             self,
             ctx,
@@ -1012,30 +878,10 @@ class ConnectFourController:
             ctx.channel.id,
             ctx.author.id,
             current_color="red",
-            wager_ids=wager_ids,
             wager_stakes=wager_stakes,
             wager_stake=wager_stake,
         )
-        self._register(game)
-        view = ConnectFourBoardView(game)
-        game.view = view
-        try:
-            await self._send_or_edit(ctx, game, view, interaction)
-        except Exception:
-            self.remove_game(game)
-            for player_id, wager_id in wager_ids.items():
-                try:
-                    await self.bot.currency.settle_wager(
-                        wager_id,
-                        wager_stakes.get(player_id, wager_stake),
-                        track_stats=False,
-                    )
-                except Exception:
-                    self.bot.logger.exception(
-                        "Failed to refund Connect Four wagers after startup failed"
-                    )
-            raise
-        self.schedule_timeout(game)
+        await self._start_game(game, interaction)
         return game
 
     async def restart_game(
@@ -1044,7 +890,11 @@ class ConnectFourController:
         """Start a rematch from a completed game using its original settings."""
 
         async with game.lock:
-            if game.result is None or not isinstance(game.view, ConnectFourBoardView):
+            if (
+                game.result is None
+                or game.wager_ids
+                or not isinstance(game.view, ConnectFourBoardView)
+            ):
                 if not interaction.response.is_done():
                     await interaction.response.send_message(
                         "This Connect Four game is still in progress or expired.",
@@ -1076,6 +926,7 @@ class ConnectFourController:
             game.recorded = False
             game.coin_reward = 0
             game.pvp_payout = 0
+            game.pvp_refunded = False
             if game.against_bot:
                 human_id = game.human_id
                 bot_id = game.bot_id
@@ -1084,7 +935,6 @@ class ConnectFourController:
                 # Pick a fresh random first player for every rematch and give
                 # that player Red, which also remains the opening turn.
                 game.players = random_player_colors(human_id, bot_id)
-                bot_color = game.color_for(bot_id)
             else:
                 # Player-vs-player rematches also get a fresh random player 1.
                 game.players = random_player_colors(
@@ -1092,16 +942,7 @@ class ConnectFourController:
                 )
 
             game.current_color = "red"
-            if game.against_bot:
-                if game.current_color == bot_color:
-                    if not interaction.response.is_done():
-                        await interaction.response.defer()
-                    await self._play_bot_turn(game)
-            self._register(game)
-            view = ConnectFourBoardView(game)
-            game.view = view
-            game.message = await self._edit_interaction_view(interaction, view)
-            self.schedule_timeout(game)
+            await self._start_game(game, interaction)
 
     async def handle_move(
         self, interaction: discord.Interaction, game: ConnectFourGame, action: str
@@ -1194,41 +1035,46 @@ class ConnectFourController:
             view.refresh()
             game.message = await self._edit_interaction_view(interaction, view)
 
-    async def record_game(self, game: ConnectFourGame) -> None:
-        if game.recorded:
+    async def _settle_wagers(
+        self, game: ConnectFourGame, winner_id: int | None
+    ) -> None:
+        stakes = game.wager_stakes or dict.fromkeys(game.wager_ids, game.wager_stake)
+        try:
+            if not await self.bot.currency.settle_duel(
+                game.wager_ids, stakes, winner_id
+            ):
+                self.bot.logger.warning(
+                    "Unconfirmed Connect Four settlement: %s", game.wager_ids
+                )
+                return
+        except Exception:
+            self.bot.logger.exception("Failed to settle Connect Four player wagers")
             return
+        game.pvp_payout = sum(stakes.values()) if winner_id is not None else 0
+        game.pvp_refunded = winner_id is None
+        game.wager_ids = {}
+        game.wager_stakes = {}
+        game.wager_stake = 0
+
+    async def record_game(self, game: ConnectFourGame) -> None:
+        if game.result is None:
+            return
+        try:
+            if game.wager_ids:
+                winner_id = None if game.result == "draw" else game.players[game.result]
+                await self._settle_wagers(game, winner_id)
+            if not game.recorded:
+                await self._record_result(game)
+        finally:
+            self.cancel_timeout(game)
+            self.remove_game(game)
+
+    async def _record_result(self, game: ConnectFourGame) -> None:
         game.recorded = True
         try:
             game.coin_reward = await self.award_bot_win(game)
         except Exception:
             self.bot.logger.exception("Failed to award Connect Four Coins")
-        if game.wager_ids:
-            stakes = game.wager_stakes or {
-                player_id: game.wager_stake for player_id in game.wager_ids
-            }
-            pool = sum(
-                stakes.get(player_id, game.wager_stake) for player_id in game.wager_ids
-            )
-            try:
-                if game.result == "draw":
-                    for player_id, wager_id in game.wager_ids.items():
-                        await self.bot.currency.settle_wager(
-                            wager_id,
-                            stakes.get(player_id, game.wager_stake),
-                            track_stats=False,
-                        )
-                elif game.result in COLORS:
-                    winner_id = game.players[game.result]
-                    for player_id, wager_id in game.wager_ids.items():
-                        payout = pool if player_id == winner_id else 0
-                        await self.bot.currency.settle_wager(wager_id, payout)
-                    game.pvp_payout = pool
-            except Exception:
-                self.bot.logger.exception("Failed to settle Connect Four player wagers")
-            finally:
-                game.wager_ids.clear()
-                game.wager_stakes.clear()
-                game.wager_stake = 0
         # A game row contains both human participants.  Skip persistence when
         # either participant has disabled game tracking so an opted-out user
         # is never written into another player's history.
@@ -1246,8 +1092,6 @@ class ConnectFourController:
             not self.bot.db_cache.user_game_tracking_enabled(player_id)
             for player_id in human_ids
         ):
-            self.cancel_timeout(game)
-            self.remove_game(game)
             return
         winner_id = game.players.get(game.result) if game.result in COLORS else None
         loser_id = None
@@ -1275,15 +1119,12 @@ class ConnectFourController:
                 game.started_by_id,
                 discord.utils.utcnow(),
                 game.move_count,
-                json.dumps(game.move_history, separators=(",", ":")),
+                game.move_history,
             )
             schedule_stat_badge_refresh(self.bot)
         except Exception:
             game.recorded = False
             self.bot.logger.exception("Failed to record Connect Four game")
-        finally:
-            self.cancel_timeout(game)
-            self.remove_game(game)
 
     async def _label(self, user_id: int) -> str:
         try:

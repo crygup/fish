@@ -251,30 +251,29 @@ class ReactionStats(Cog):
             user_index = len(scope_values) + 1
             given_scope = f"{scope} AND giver_id = ${user_index}"
             received_scope = f"{scope} AND receiver_id = ${user_index}"
-            given_args = [*scope_values, user.id]
-            received_args = [*scope_values, user.id]
+            user_args = [*scope_values, user.id]
             if emoji_filter is None:
                 given_emojis = await self.bot.pool.fetch(
                     "SELECT emoji_name, emoji_id, unicode, COUNT(*) AS total "
                     f"FROM reaction_logs WHERE {given_scope} "
                     "GROUP BY emoji_name, emoji_id, unicode ORDER BY total DESC LIMIT 3",
-                    *given_args,
+                    *user_args,
                 )
                 received_emojis = await self.bot.pool.fetch(
                     "SELECT emoji_name, emoji_id, unicode, COUNT(*) AS total "
                     f"FROM reaction_logs WHERE {received_scope} "
                     "GROUP BY emoji_name, emoji_id, unicode ORDER BY total DESC LIMIT 3",
-                    *received_args,
+                    *user_args,
                 )
             given_users = await self.bot.pool.fetch(
                 "SELECT receiver_id, COUNT(*) AS total FROM reaction_logs "
                 f"WHERE {given_scope} GROUP BY receiver_id ORDER BY total DESC LIMIT 3",
-                *given_args,
+                *user_args,
             )
             received_users = await self.bot.pool.fetch(
                 "SELECT giver_id, COUNT(*) AS total FROM reaction_logs "
                 f"WHERE {received_scope} GROUP BY giver_id ORDER BY total DESC LIMIT 3",
-                *received_args,
+                *user_args,
             )
             if emoji_filter is not None:
                 sections.extend(
@@ -307,59 +306,39 @@ class ReactionStats(Cog):
                         ),
                     )
                 )
-            title = f"## {emoji_prefix}Reaction stats · {title_label}"
         else:
-            if emoji_filter is not None:
-                givers = await self.bot.pool.fetch(
-                    "SELECT giver_id, COUNT(*) AS total FROM reaction_logs "
-                    f"WHERE {scope} GROUP BY giver_id ORDER BY total DESC LIMIT 3",
-                    *scope_values,
-                )
-                receivers = await self.bot.pool.fetch(
-                    "SELECT receiver_id, COUNT(*) AS total FROM reaction_logs "
-                    f"WHERE {scope} GROUP BY receiver_id ORDER BY total DESC LIMIT 3",
-                    *scope_values,
-                )
-                sections.extend(
-                    (
-                        ("Givers", await self._user_lines(givers, "giver_id", "total")),
-                        (
-                            "Receivers",
-                            await self._user_lines(receivers, "receiver_id", "total"),
-                        ),
-                    )
-                )
-            else:
+            if emoji_filter is None:
                 emoji_rows = await self.bot.pool.fetch(
                     "SELECT emoji_name, emoji_id, unicode, COUNT(*) AS total "
                     f"FROM reaction_logs WHERE {scope} "
                     "GROUP BY emoji_name, emoji_id, unicode ORDER BY total DESC LIMIT 3",
                     *scope_values,
                 )
-                givers = await self.bot.pool.fetch(
-                    "SELECT giver_id, COUNT(*) AS total FROM reaction_logs "
-                    f"WHERE {scope} GROUP BY giver_id ORDER BY total DESC LIMIT 3",
-                    *scope_values,
-                )
-                receivers = await self.bot.pool.fetch(
-                    "SELECT receiver_id, COUNT(*) AS total FROM reaction_logs "
-                    f"WHERE {scope} GROUP BY receiver_id ORDER BY total DESC LIMIT 3",
-                    *scope_values,
-                )
-                sections.extend(
+                sections.append(("Top emojis", await self._emoji_lines(emoji_rows)))
+            givers = await self.bot.pool.fetch(
+                "SELECT giver_id, COUNT(*) AS total FROM reaction_logs "
+                f"WHERE {scope} GROUP BY giver_id ORDER BY total DESC LIMIT 3",
+                *scope_values,
+            )
+            receivers = await self.bot.pool.fetch(
+                "SELECT receiver_id, COUNT(*) AS total FROM reaction_logs "
+                f"WHERE {scope} GROUP BY receiver_id ORDER BY total DESC LIMIT 3",
+                *scope_values,
+            )
+            sections.extend(
+                (
                     (
-                        ("Top emojis", await self._emoji_lines(emoji_rows)),
-                        (
-                            "Top givers",
-                            await self._user_lines(givers, "giver_id", "total"),
-                        ),
-                        (
-                            "Top receivers",
-                            await self._user_lines(receivers, "receiver_id", "total"),
-                        ),
-                    )
+                        "Top givers" if emoji_filter is None else "Givers",
+                        await self._user_lines(givers, "giver_id", "total"),
+                    ),
+                    (
+                        "Top receivers" if emoji_filter is None else "Receivers",
+                        await self._user_lines(receivers, "receiver_id", "total"),
+                    ),
                 )
-            title = f"## {emoji_prefix}Reaction stats · {title_label}"
+            )
+
+        title = f"## {emoji_prefix}Reaction stats · {title_label}"
 
         if not any(content != "None" for _, content in sections):
             sections = [
@@ -377,7 +356,7 @@ class ReactionStats(Cog):
     @commands.hybrid_command(
         name="reactions",
         aliases=("reaction",),
-        extras={"usage": "[global] [user] [server] [emoji]"},
+        extras={"usage": "[global] [user] [server] [emoji]", "help_category": "Tools"},
     )
     @app_commands.describe(
         arguments=(

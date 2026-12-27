@@ -132,18 +132,13 @@ class WordBombLobbyView(discord.ui.View):
                 self.game.players.append(
                     WordBombPlayer(interaction.user.id, _username(interaction.user))
                 )
-                response = f"{interaction.user.mention} joined the Word Bomb lobby."
             else:
                 self.game.players.pop(existing)
-                response = f"{interaction.user.mention} left the Word Bomb lobby."
             await interaction.response.edit_message(
                 embed=self.cog._wordbomb_lobby_embed(self.game),
                 view=self,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        # Keep this out of the embed so a join/leave does not create a noisy
-        # public message; it is still useful as an ephemeral confirmation.
-        del response
 
     async def _start(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.game.host_id:
@@ -290,8 +285,6 @@ class WordBombCommands:
             except asyncio.TimeoutError:
                 pass
             await self._begin_wordbomb(game)
-        except asyncio.CancelledError:
-            raise
         except Exception:
             self.bot.logger.exception(
                 "Word Bomb lobby failed in channel %s", game.channel_id
@@ -309,7 +302,6 @@ class WordBombCommands:
                 await self._edit_wordbomb_lobby(
                     game,
                     "Word Bomb needs at least two players to start.",
-                    remove_view=True,
                 )
                 self._wordbomb_games.pop(game.channel_id, None)
                 return
@@ -320,20 +312,13 @@ class WordBombCommands:
             await self._edit_wordbomb_lobby(
                 game,
                 f"Word Bomb started with **{len(game.players)}** players.",
-                remove_view=True,
             )
         game.task = asyncio.create_task(
             self._run_wordbomb(game),
             name=f"wordbomb-game-{game.channel_id}",
         )
 
-    async def _edit_wordbomb_lobby(
-        self,
-        game: WordBombGame,
-        status: str,
-        *,
-        remove_view: bool = False,
-    ) -> None:
+    async def _edit_wordbomb_lobby(self, game: WordBombGame, status: str) -> None:
         if game.lobby_message is None:
             return
         embed = self._wordbomb_lobby_embed(game)
@@ -341,7 +326,7 @@ class WordBombCommands:
         try:
             await game.lobby_message.edit(
                 embed=embed,
-                view=None if remove_view else game.lobby_view,
+                view=None,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except (discord.NotFound, discord.HTTPException):
@@ -433,10 +418,7 @@ class WordBombCommands:
                         # timeout from the context manager itself.
                         pass
                     attempted_this_cycle.add(player.user_id)
-                    correct = answer is not None and is_valid_word_bomb_guess(
-                        answer.content, fragment
-                    )
-                    if correct:
+                    if answer is not None:
                         await add_correct_answer_reaction(answer, prompt)
                         solved = True
                         game.turn_index = (game.turn_index + 1) % len(game.players)
@@ -478,8 +460,6 @@ class WordBombCommands:
                     break
 
             await self._finish_wordbomb(game, winner=winner, eliminated=eliminated)
-        except asyncio.CancelledError:
-            raise
         except Exception:
             self.bot.logger.exception(
                 "Word Bomb game failed in channel %s", game.channel_id
@@ -527,8 +507,6 @@ class WordBombCommands:
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         for player in eliminated:
-            if winner is not None and player == winner.user_id:
-                continue
             try:
                 await record_wordbomb_result(
                     self.bot.pool,

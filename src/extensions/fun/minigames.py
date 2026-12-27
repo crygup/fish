@@ -203,21 +203,11 @@ UNSCRAMBLE_WORDS = _word_difficulty_buckets(WORD_GAME_WORDS)
 # importing the game does not allocate a tuple containing every rare match.
 _WORDLE_WORDS = _load_word_game_words(WORDLE_WORD_LIST_PATH)
 WORD_BOMB_WORDS = tuple(dict.fromkeys((*WORD_GAME_WORDS[:10_000], *_WORDLE_WORDS)))
-# Keep this name for callers that use the extended-candidate index; the shared
-# list now contains those entries directly.
+# Keep the extended-index name for callers using the shared dictionary.
 WORD_BOMB_EXTENDED_WORDS = WORD_GAME_WORDS
 
-# Word Bomb uses short fragments rather than a fixed answer list.  Build the
-# fragments from the words we already trust for the other word games so every
-# fragment selected below has at least one valid answer. Keeping the bundled
-# candidate map in memory avoids scanning the smaller lists for every turn;
-# the large dictionary contributes only a compact word/fragment index.
+# Derive selectable fragments from the index so each has a valid answer.
 WORD_BOMB_CANDIDATES = _bundled_candidates(WORD_BOMB_WORDS)
-
-# Keep the large dictionary compact: the game only needs a set of valid words,
-# selectable fragments, and one representative candidate per extended
-# fragment. Full candidate tuples remain available for the smaller bundled
-# lists.
 WORD_BOMB_WORD_LOOKUP = set(WORD_GAME_WORDS).union(_WORDLE_WORDS)
 WORD_BOMB_EXTENDED_CANDIDATE_EXAMPLES = _extended_examples(WORD_BOMB_EXTENDED_WORDS)
 _FRAGMENTS = WORD_BOMB_CANDIDATES.keys() | WORD_BOMB_EXTENDED_CANDIDATE_EXAMPLES.keys()
@@ -262,8 +252,6 @@ def add_word_bomb_words(words: Iterable[str]) -> tuple[str, ...]:
         WORD_BOMB_WORD_LOOKUP.add(word)
         added.append(word)
         for length in (2, 3, 4):
-            if len(word) < length:
-                continue
             for index in range(len(word) - length + 1):
                 fragment = word[index : index + length]
                 candidates = WORD_BOMB_CANDIDATES.get(fragment, ())
@@ -586,18 +574,19 @@ def color_memorize_content(game: ColorMemorizeGame) -> str:
     return f"## Color Memorize • {game.difficulty.title()}\n{status}"
 
 
-def scramble_word(word: str, *, avoid: str | None = None) -> str:
+def scramble_word(
+    word: str, *, avoid: str | None = None, attempts: int = 12
+) -> str:
     letters = list(word)
-    original = "".join(letters)
-    for _ in range(12):
+    for _ in range(attempts):
         random.shuffle(letters)
         scrambled = "".join(letters)
-        if scrambled != original and scrambled != avoid:
+        if scrambled != word and scrambled != avoid:
             return scrambled
-    rotated = original[1:] + original[:1]
-    if rotated != original and rotated != avoid:
+    rotated = word[1:] + word[:1]
+    if rotated != word and rotated != avoid:
         return rotated
-    return original
+    return word
 
 
 def unscramble_content(game: UnscrambleGame) -> str:

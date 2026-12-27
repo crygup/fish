@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import random
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import discord
 from discord.ext import commands
 
-from core import SILENT_COMMAND_USERS, Cog
+from core import Cog
 from utils import get_or_fetch_user
 from utils.paths import FILES_ROOT
 
@@ -17,12 +17,22 @@ if TYPE_CHECKING:
 
 def crab_command():
     async def predicate(ctx: Context) -> bool:
-        if ctx.author.id in SILENT_COMMAND_USERS["crab"]:
-            return False
-
-        return True
+        return ctx.author.id not in ctx.command.extras["silent_users"]
 
     return commands.check(predicate)
+
+
+async def _corn_lines(
+    bot: Fishie, rows: list[Any], key: str, guild: discord.Guild | None = None
+) -> str:
+    lines = []
+    for row in rows:
+        user_id = row[key]
+        member = guild.get_member(user_id) if guild else None
+        user = member or await get_or_fetch_user(bot, user_id)
+        name = user.name if user else str(user_id)
+        lines.append(f"**{row['total']:,}** {name}")
+    return "\n".join(lines)
 
 
 class Corn(Cog):
@@ -78,19 +88,11 @@ class Corn(Cog):
         embed.set_author(name="Corn Leaderboard  •  Global")
 
         if givers:
-            lines = []
-            for r in givers:
-                user = await get_or_fetch_user(ctx.bot, r["giver_id"])
-                name = user.name if user else str(r["giver_id"])
-                lines.append(f"**{r['total']:,}** {name}")
-            embed.add_field(name="Top Givers", value="\n".join(lines), inline=True)
+            lines = await _corn_lines(ctx.bot, givers, "giver_id")
+            embed.add_field(name="Top Givers", value=lines, inline=True)
         if receivers:
-            lines = []
-            for r in receivers:
-                user = await get_or_fetch_user(ctx.bot, r["receiver_id"])
-                name = user.name if user else str(r["receiver_id"])
-                lines.append(f"**{r['total']:,}** {name}")
-            embed.add_field(name="Top Receivers", value="\n".join(lines), inline=True)
+            lines = await _corn_lines(ctx.bot, receivers, "receiver_id")
+            embed.add_field(name="Top Receivers", value=lines, inline=True)
         await ctx.send(embed=embed)
 
     async def _server_leaderboard(self, ctx: Context, guild: discord.Guild) -> None:
@@ -113,23 +115,11 @@ class Corn(Cog):
             icon_url=guild.icon.url if guild.icon else None,
         )
         if givers:
-            lines = []
-            for r in givers:
-                user = guild.get_member(r["giver_id"]) or await get_or_fetch_user(
-                    ctx.bot, r["giver_id"]
-                )
-                name = user.name if user else str(r["giver_id"])
-                lines.append(f"**{r['total']:,}** {name}")
-            embed.add_field(name="Top Givers", value="\n".join(lines), inline=True)
+            lines = await _corn_lines(ctx.bot, givers, "giver_id", guild)
+            embed.add_field(name="Top Givers", value=lines, inline=True)
         if receivers:
-            lines = []
-            for r in receivers:
-                user = guild.get_member(r["receiver_id"]) or await get_or_fetch_user(
-                    ctx.bot, r["receiver_id"]
-                )
-                name = user.name if user else str(r["receiver_id"])
-                lines.append(f"**{r['total']:,}** {name}")
-            embed.add_field(name="Top Receivers", value="\n".join(lines), inline=True)
+            lines = await _corn_lines(ctx.bot, receivers, "receiver_id", guild)
+            embed.add_field(name="Top Receivers", value=lines, inline=True)
         await ctx.send(embed=embed)
 
     async def _user_stats(self, ctx: Context, user: discord.User) -> None:
@@ -155,14 +145,8 @@ class Corn(Cog):
             user.id,
         )
         if given_rows:
-            lines = []
-            for r in given_rows:
-                target = await get_or_fetch_user(ctx.bot, r["receiver_id"])
-                name = target.name if target else str(r["receiver_id"])
-                lines.append(f"**{r['total']:,}** {name}")
-            embed.add_field(
-                name=f"Given ({given_total:,})", value="\n".join(lines), inline=True
-            )
+            lines = await _corn_lines(ctx.bot, given_rows, "receiver_id")
+            embed.add_field(name=f"Given ({given_total:,})", value=lines, inline=True)
         else:
             embed.add_field(name="Given (0)", value="*None*", inline=True)
 
@@ -172,22 +156,16 @@ class Corn(Cog):
             user.id,
         )
         if received_rows:
-            lines = []
-            for r in received_rows:
-                target = await get_or_fetch_user(ctx.bot, r["giver_id"])
-                name = target.name if target else str(r["giver_id"])
-                lines.append(f"**{r['total']:,}** {name}")
+            lines = await _corn_lines(ctx.bot, received_rows, "giver_id")
             embed.add_field(
-                name=f"Received ({received_total:,})",
-                value="\n".join(lines),
-                inline=True,
+                name=f"Received ({received_total:,})", value=lines, inline=True
             )
         else:
             embed.add_field(name="Received (0)", value="*None*", inline=True)
 
         await ctx.send(embed=embed)
 
-    @commands.command(name="crab")
+    @commands.command(name="crab", extras={"silent_users": (662378595192274974,)})
     @crab_command()
     async def crab_corn(self, ctx: Context):
         """Send a random crab quote."""
@@ -228,10 +206,8 @@ class Corn(Cog):
         choice = random.choice(things)
 
         if choice == "VIDEO":
-            videos = [FILES_ROOT / "videos" / "crab_rock.mp4"]
-            return await ctx.send(
-                file=discord.File(random.choice(videos), filename="crab.mp4")
-            )
+            video = FILES_ROOT / "videos" / "crab_rock.mp4"
+            return await ctx.send(file=discord.File(video, filename="crab.mp4"))
 
         await ctx.send(choice)
 

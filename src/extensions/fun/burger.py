@@ -178,10 +178,8 @@ def _select_write_target() -> tuple[Path, Path]:
 
 
 def _png_bytes(data: bytes) -> bytes:
-    """Validate an image and return a normalized PNG representation."""
+    """Return a normalized PNG from a verified image."""
 
-    with Image.open(BytesIO(data)) as image:
-        image.verify()
     with Image.open(BytesIO(data)) as image:
         image = ImageOps.exif_transpose(image)
         if image.width > BURGER_MAX_DIMENSION or image.height > BURGER_MAX_DIMENSION:
@@ -257,12 +255,7 @@ async def add_burger_asset(
                 "That URL did not return valid image or video media."
             ) from error
         png, extension = result.data, ".mp4"
-    except (
-        OSError,
-        ValueError,
-        Image.DecompressionBombError,
-        Image.UnidentifiedImageError,
-    ) as error:
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
         raise commands.BadArgument("That URL did not return a valid image.") from error
 
     async with _catalog_lock:
@@ -391,8 +384,6 @@ class BurgerPageView(discord.ui.LayoutView):
         return False
 
     async def _set_page(self, interaction: discord.Interaction, page: int) -> None:
-        if not self.assets:
-            return
         self.page = page % len(self.assets)
         self._render()
         await interaction.response.defer()

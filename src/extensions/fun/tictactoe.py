@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
-from core.currency import award_daily_capped_coins
+from services.economy.currency import award_daily_capped_coins
 
-from .pvp import DuelBidView
+from .pvp import DuelBoardController, board_start, check_opponent, open_board_bid
 
 if TYPE_CHECKING:
     from extensions.context import Context
@@ -144,6 +144,7 @@ class TicTacToeGame:
     # The winner's total PvP wager pool is retained for the completed-board
     # summary after each reservation has been settled and cleared.
     pvp_payout: int = 0
+    pvp_refunded: bool = False
     move_timeout_task: asyncio.Task[None] | None = field(default=None, repr=False)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
@@ -193,6 +194,7 @@ class TicTacToeGame:
         self.wager_stakes.clear()
         self.wager_stake = 0
         self.pvp_payout = 0
+        self.pvp_refunded = False
         self.started_at = discord.utils.utcnow()
         self.view = None
         self.move_timeout_task = None
@@ -262,6 +264,8 @@ class TicTacToeView(discord.ui.LayoutView):
         )
         if self.game.result == "draw":
             status = "Draw game."
+            if self.game.pvp_refunded:
+                status += " Bids refunded."
         elif self.game.result in MARKS:
             winner = discord.utils.escape_markdown(
                 self.game.names[self.game.players[self.game.result]]
@@ -282,6 +286,8 @@ class TicTacToeView(discord.ui.LayoutView):
                 self.game.names[self.game.players[self.game.current_mark]]
             )
             status = f"{current}'s turn"
+        if self.game.result is not None and self.game.wager_ids:
+            status += " · Wager settlement not confirmed."
         return (
             f"{MARK_LABELS['X']} {player_x} · "
             f"{MARK_LABELS['O']} {player_o} · {status}"
@@ -305,15 +311,9 @@ class TicTacToeView(discord.ui.LayoutView):
             # The mark emoji communicates X/O; keep every button the default
             # grey so the board matches the other CV2 minigame controls.
             button.style = discord.ButtonStyle.secondary
-        self.rematch.disabled = self.game.result is None
+        self.rematch.disabled = self.game.result is None or bool(self.game.wager_ids)
 
     async def _select_cell(self, interaction: discord.Interaction, index: int) -> None:
-        if self.game.view is not self:
-            await interaction.response.send_message(
-                "This Tic-Tac-Toe game is no longer active.", ephemeral=True
-            )
-            return
-
         mark = self.game.mark_for(interaction.user.id)
         if mark is None:
             return
@@ -353,7 +353,6 @@ class TicTacToeView(discord.ui.LayoutView):
                 )
                 self.game.apply_move(ai_mark, ai_index)
 
-            self.refresh()
             if self.game.result is not None:
                 await self.game.controller.record_game(self.game)
             else:
@@ -372,7 +371,11 @@ class TicTacToeView(discord.ui.LayoutView):
 
     async def _play_again(self, interaction: discord.Interaction) -> None:
         async with self.game.lock:
-            if self.game.view is not self or self.game.result is None:
+            if (
+                self.game.view is not self
+                or self.game.result is None
+                or self.game.wager_ids
+            ):
                 await interaction.response.send_message(
                     "This Tic-Tac-Toe game is no longer active.", ephemeral=True
                 )
@@ -630,61 +633,14 @@ class TicTacToeChallengeView(discord.ui.LayoutView):
         self.add_item(self.container)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.opponent.id:
-            return True
-        await interaction.response.send_message(
-            "Only the challenged user can answer this invitation.", ephemeral=True
-        )
-        return False
+        return await check_opponent(interaction, self.opponent)
 
     def disable_all(self) -> None:
         self.accept_button.disabled = True
         self.decline_button.disabled = True
 
     async def accept(self, interaction: discord.Interaction) -> None:
-        if self.challenger_bid is not None:
-
-            async def on_ready(
-                ready_interaction: discord.Interaction,
-                stakes: tuple[int, int],
-            ) -> None:
-                try:
-                    await self.controller.start_user_game(
-                        self.ctx,
-                        self.opponent,
-                        interaction=ready_interaction,
-                        stakes=stakes,
-                    )
-                except Exception as exc:
-                    self.controller.bot.logger.exception(
-                        "Failed to start wagered Tic-Tac-Toe duel"
-                    )
-                    if ready_interaction.response.is_done():
-                        await ready_interaction.followup.send(
-                            f"I couldn't start that wagered game: {exc}",
-                            ephemeral=True,
-                        )
-                    else:
-                        await ready_interaction.response.send_message(
-                            f"I couldn't start that wagered game: {exc}",
-                            ephemeral=True,
-                        )
-
-            bid_view = DuelBidView(
-                self.ctx,
-                self.ctx.author,
-                self.opponent,
-                game_name="Tic-Tac-Toe",
-                challenger_bid=self.challenger_bid,
-                on_ready=on_ready,
-            )
-            bid_view.message = self.message
-            await interaction.response.edit_message(
-                # The challenge and bid prompt are both Components V2 views.
-                view=bid_view,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            self.stop()
+        if await open_board_bid(self, interaction, "Tic-Tac-Toe"):
             return
         try:
             game = await self.controller.start_user_game(
@@ -807,16 +763,12 @@ class TicTacToeStatsView(discord.ui.View):
         self,
         author_id: int,
         embeds: dict[str, discord.Embed],
-        fishie_embeds: dict[str, discord.Embed] | None = None,
+        fishie_embeds: dict[str, discord.Embed],
     ):
         super().__init__(timeout=300)
         self.author_id = author_id
         self.embeds = embeds
-        self.fishie_embeds = fishie_embeds or {
-            "wins": embeds["fishie"],
-            "losses": embeds["fishie"],
-            "draws": embeds["fishie"],
-        }
+        self.fishie_embeds = fishie_embeds
         self.current_mode = "players"
         self.fishie_sort = "wins"
         self.message: discord.Message | None = None
@@ -903,7 +855,7 @@ class TicTacToeStatsView(discord.ui.View):
                 pass
 
 
-class TicTacToeController:
+class TicTacToeController(DuelBoardController):
     def __init__(self, cog: Any):
         self.cog = cog
         self.bot = cog.bot
@@ -984,21 +936,34 @@ class TicTacToeController:
 
                 game.forfeited_mark = game.current_mark
                 game.result = "O" if game.current_mark == "X" else "X"
+                await self.record_game(game)
                 if isinstance(game.view, TicTacToeView):
                     game.view.refresh()
-                await self.record_game(game)
                 view = game.view
 
             if game.message is not None and isinstance(view, TicTacToeView):
-                view.refresh()
                 await game.message.edit(
                     view=view,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
-        except asyncio.CancelledError:
-            raise
         except Exception:
             self.bot.logger.exception("Failed to forfeit inactive Tic-Tac-Toe game")
+
+    async def _start_game(
+        self, game: TicTacToeGame, interaction: discord.Interaction | None
+    ) -> None:
+        # Reserve the players before funding, bot moves or Discord can yield.
+        self._register_game(game)
+        async with board_start(
+            game, "pvp_tictactoe", self._settle_wagers, self.remove_game
+        ):
+            if game.against_bot and game.current_mark == "O":
+                ai_index = choose_ai_move(game.board, "O", game.difficulty or "normal")
+                game.apply_move("O", ai_index)
+            view = TicTacToeView(game)
+            game.view = view
+            await self._send_or_edit(game.ctx, game, view, interaction)
+            self.schedule_move_timeout(game)
 
     async def start_bot_game(
         self,
@@ -1012,12 +977,6 @@ class TicTacToeController:
         )
         player_ids = (ctx.author.id, bot_id)
         active = self._active_game(player_ids, against_bot=True)
-        # A failed component edit can leave an in-memory game registered
-        # without a message. Treat that as a stale setup so the next click or
-        # command can recover instead of reporting a phantom active game.
-        if active is not None and active.message is None:
-            self.remove_game(active)
-            active = None
         if active is not None:
             message = "You already have an active Tic-Tac-Toe game."
             if interaction is not None and not interaction.response.is_done():
@@ -1042,46 +1001,7 @@ class TicTacToeController:
             started_by_id=ctx.author.id,
             current_mark=random.choice(MARKS),
         )
-        self._register_game(game)
-        view = TicTacToeView(game)
-        game.view = view
-
-        if game.current_mark == "O":
-            ai_index = choose_ai_move(game.board, "O", difficulty)
-            game.apply_move("O", ai_index)
-            view.refresh()
-
-        if interaction is None:
-            try:
-                game.message = await ctx.send(
-                    view=view,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            except Exception:
-                self.remove_game(game)
-                raise
-        else:
-            try:
-                if not interaction.response.is_done():
-                    await interaction.response.edit_message(
-                        view=view,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                    game.message = interaction.message
-                elif interaction.message is not None:
-                    game.message = await interaction.message.edit(
-                        view=view,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                else:
-                    game.message = await interaction.edit_original_response(
-                        view=view,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-            except Exception:
-                self.remove_game(game)
-                raise
-        self.schedule_move_timeout(game)
+        await self._start_game(game, interaction)
         return game
 
     async def start_user_game(
@@ -1106,55 +1026,7 @@ class TicTacToeController:
             ctx.author.id: getattr(ctx.author, "display_name", ctx.author.name),
             opponent.id: getattr(opponent, "display_name", opponent.name),
         }
-        wager_ids: dict[int, int] = {}
-        wager_stakes: dict[int, int] = {}
-        wager_stake = 0
-        if stakes is not None:
-            if len(stakes) != 2 or any(int(stake) <= 0 for stake in stakes):
-                raise ValueError("Player wagers must be positive.")
-            wager_stakes = {
-                int(player_ids[0]): int(stakes[0]),
-                int(player_ids[1]): int(stakes[1]),
-            }
-            # Retain the original field for compatibility with older callers;
-            # all new settlement paths use the per-player mapping.
-            wager_stake = int(stakes[0])
-            checker = getattr(
-                getattr(self.bot, "db_cache", None),
-                "user_currency_tracking_enabled",
-                None,
-            )
-            if callable(checker) and any(
-                not checker(player_id) for player_id in player_ids
-            ):
-                raise ValueError(
-                    "Both players must have currency tracking enabled to place a bid."
-                )
-            # Escrow both players before exposing the board.  If the second
-            # wallet cannot cover its stake, return the first reservation and
-            # leave no partial duel behind.
-            try:
-                for player_id, player_stake in wager_stakes.items():
-                    wager = await self.bot.currency.open_wager(
-                        player_id,
-                        player_stake,
-                        source="pvp_tictactoe",
-                    )
-                    wager_ids[player_id] = wager.id
-            except Exception:
-                for player_id, wager_id in wager_ids.items():
-                    try:
-                        await self.bot.currency.settle_wager(
-                            wager_id,
-                            wager_stakes[player_id],
-                            track_stats=False,
-                        )
-                    except Exception:
-                        self.bot.logger.exception(
-                            "Failed to refund a Tic-Tac-Toe duel wager"
-                        )
-                raise
-
+        wager_stakes, wager_stake = self._board_stakes(player_ids, stakes)
         game = TicTacToeGame(
             controller=self,
             ctx=ctx,
@@ -1166,51 +1038,10 @@ class TicTacToeController:
             channel_id=ctx.channel.id,
             started_by_id=ctx.author.id,
             current_mark=random.choice(MARKS),
-            wager_ids=wager_ids,
             wager_stakes=wager_stakes,
             wager_stake=wager_stake,
         )
-        self._register_game(game)
-        view = TicTacToeView(game)
-        game.view = view
-        try:
-            if interaction is None:
-                game.message = await ctx.send(
-                    view=view,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            else:
-                if not interaction.response.is_done():
-                    await interaction.response.edit_message(
-                        view=view,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                    game.message = interaction.message
-                elif interaction.message is not None:
-                    game.message = await interaction.message.edit(
-                        view=view,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                else:
-                    game.message = await interaction.edit_original_response(
-                        view=view,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-        except Exception:
-            self.remove_game(game)
-            for player_id, wager_id in wager_ids.items():
-                try:
-                    await self.bot.currency.settle_wager(
-                        wager_id,
-                        wager_stakes.get(player_id, wager_stake),
-                        track_stats=False,
-                    )
-                except Exception:
-                    self.bot.logger.exception(
-                        "Failed to refund Tic-Tac-Toe wagers after startup failed"
-                    )
-            raise
-        self.schedule_move_timeout(game)
+        await self._start_game(game, interaction)
         return game
 
     async def restart_game(
@@ -1220,7 +1051,7 @@ class TicTacToeController:
         interaction: discord.Interaction,
     ) -> None:
         async with game.lock:
-            if game.view is None:
+            if game.view is None or game.result is None or game.wager_ids:
                 message = "This Tic-Tac-Toe game setup has expired."
                 if interaction.response.is_done():
                     await interaction.followup.send(message, ephemeral=True)
@@ -1239,75 +1070,48 @@ class TicTacToeController:
 
             self.cancel_move_timeout(game)
             game.reset(difficulty)
-            self._register_game(game)
-            view = TicTacToeView(game)
-            game.view = view
-            if game.against_bot and game.current_mark == "O":
-                ai_index = choose_ai_move(game.board, "O", game.difficulty or "normal")
-                game.apply_move("O", ai_index)
-                view.refresh()
+            await self._start_game(game, interaction)
 
-            if interaction.response.is_done():
-                try:
-                    game.message = await interaction.edit_original_response(
-                        view=view,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                except Exception:
-                    self.remove_game(game)
-                    raise
-            else:
-                try:
-                    await interaction.response.edit_message(
-                        view=view,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                    game.message = interaction.message
-                except Exception:
-                    self.remove_game(game)
-                    raise
-            self.schedule_move_timeout(game)
+    async def _settle_wagers(self, game: TicTacToeGame, winner_id: int | None) -> None:
+        stakes = game.wager_stakes or dict.fromkeys(game.wager_ids, game.wager_stake)
+        try:
+            if not await self.bot.currency.settle_duel(
+                game.wager_ids, stakes, winner_id
+            ):
+                self.bot.logger.warning(
+                    "Unconfirmed Tic-Tac-Toe settlement: %s", game.wager_ids
+                )
+                return
+        except Exception:
+            self.bot.logger.exception("Failed to settle Tic-Tac-Toe player wagers")
+            return
+        game.pvp_payout = sum(stakes.values()) if winner_id is not None else 0
+        game.pvp_refunded = winner_id is None
+        game.wager_ids = {}
+        game.wager_stakes = {}
+        game.wager_stake = 0
 
     async def record_game(self, game: TicTacToeGame) -> None:
-        if game.recorded:
+        if game.result is None:
             return
+        try:
+            if game.wager_ids:
+                winner_id = None if game.result == "draw" else game.players[game.result]
+                await self._settle_wagers(game, winner_id)
+            if not game.recorded:
+                await self._record_result(game)
+        finally:
+            self.cancel_move_timeout(game)
+            self.remove_game(game)
+
+    async def _record_result(self, game: TicTacToeGame) -> None:
         game.recorded = True
         try:
             game.coin_reward = await self.award_bot_win(game)
         except Exception:
             self.bot.logger.exception("Failed to award Tic-Tac-Toe Coins")
-        if game.wager_ids:
-            # The losing stake is already debited.  A winner receives the
-            # complete two-player pool; a draw refunds both reservations.
-            stakes = game.wager_stakes or {
-                player_id: game.wager_stake for player_id in game.wager_ids
-            }
-            pool = sum(
-                stakes.get(player_id, game.wager_stake) for player_id in game.wager_ids
-            )
-            try:
-                if game.result == "draw":
-                    for player_id, wager_id in game.wager_ids.items():
-                        await self.bot.currency.settle_wager(
-                            wager_id,
-                            stakes.get(player_id, game.wager_stake),
-                            track_stats=False,
-                        )
-                elif game.result in MARKS:
-                    winner_id = game.players[game.result]
-                    game.pvp_payout = pool
-                    for player_id, wager_id in game.wager_ids.items():
-                        payout = pool if player_id == winner_id else 0
-                        await self.bot.currency.settle_wager(wager_id, payout)
-            except Exception:
-                self.bot.logger.exception("Failed to settle Tic-Tac-Toe player wagers")
-            finally:
-                game.wager_ids.clear()
-                game.wager_stakes.clear()
-                game.wager_stake = 0
         # Game tracking can be disabled independently for either human
-        # participant.  Do not persist a row containing someone who has opted
-        # out, while still cleaning up the in-memory game below.
+        # participant. Do not persist a row containing someone who opted out.
         bot_id = (
             self.bot.user.id
             if self.bot.user is not None
@@ -1322,8 +1126,6 @@ class TicTacToeController:
             not self.bot.db_cache.user_game_tracking_enabled(player_id)
             for player_id in human_ids
         ):
-            self.cancel_move_timeout(game)
-            self.remove_game(game)
             return
         winner_id: int | None = None
         loser_id: int | None = None
@@ -1354,9 +1156,6 @@ class TicTacToeController:
         except Exception:
             game.recorded = False
             self.bot.logger.exception("Failed to record Tic-Tac-Toe game")
-        finally:
-            self.cancel_move_timeout(game)
-            self.remove_game(game)
 
     async def _user_label(self, user_id: int) -> str:
         try:
@@ -1592,20 +1391,6 @@ class TicTacToeController:
             )
         return discord.Embed(
             title=title,
-            description=description,
-            color=getattr(self.bot, "embedcolor", discord.Color.blurple()),
-        )
-
-    def rematch_embed(
-        self, game: TicTacToeGame, message: str | None = None
-    ) -> discord.Embed:
-        description = message or (
-            "Choose a difficulty to play Fishie again."
-            if game.against_bot
-            else "Both players must confirm before the rematch starts."
-        )
-        return discord.Embed(
-            title="Tic-Tac-Toe rematch",
             description=description,
             color=getattr(self.bot, "embedcolor", discord.Color.blurple()),
         )

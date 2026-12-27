@@ -27,16 +27,18 @@ import discord
 from discord.ext import commands
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
-from core.currency import (
+from extensions.context import Context
+from services.economy.wallet import (
     EVERYTHING_AMOUNT,
+    BalanceOverflow,
     CoinAmountError,
     InsufficientFunds,
     InvalidAmount,
     parse_coin_amount,
 )
-from extensions.context import Context
 from utils.paths import FILES_ROOT
 
+from .pvp import guard_game_start
 from .streak_games import PlayingCard, quarter_size_cards
 
 if TYPE_CHECKING:
@@ -277,11 +279,9 @@ async def render_blackjack_board(
             take = max(1, min(len(row), remaining))
             capped_rows.append((user_id, row[:take]))
             remaining -= take
-        player_rows = capped_rows or [(int(game.user_id), [None])]
+        player_rows = capped_rows
     if not dealer_cards:
         dealer_cards = [None]
-    if not player_rows:
-        player_rows = [(int(game.user_id), [None])]
 
     # Resolve visibility and snapshot the hands before yielding. The worker
     # never reads mutable game state or receives another player's hidden cards.
@@ -359,6 +359,17 @@ def _render_blackjack_rows(
     return output
 
 
+def _house_payout(result: BlackjackResult | None, stake: int) -> int:
+    # The stake was already debited; round 3:2 returns down to whole Coins.
+    if result == "push":
+        return stake
+    if result == "blackjack":
+        return stake + stake * 3 // 2
+    if result == "win":
+        return stake * 3 // 2
+    return 0
+
+
 @dataclass(slots=True)
 class BlackjackGame:
     """One in-memory Blackjack round.
@@ -404,7 +415,6 @@ class BlackjackGame:
     player_stood: set[int] = field(default_factory=set)
     player_results: dict[int, BlackjackResult] = field(default_factory=dict)
     player_payouts: dict[int, int] = field(default_factory=dict)
-    player_actions: dict[int, str] = field(default_factory=dict)
     stake_by_player: dict[int, int] = field(default_factory=dict)
     doubled_players: set[int] = field(default_factory=set)
     current_player_index: int = 0
@@ -515,7 +525,6 @@ class BlackjackGame:
                 self.current_player_index = (house_index + 1) % len(self.players)
         self.player_results.clear()
         self.player_payouts.clear()
-        self.player_actions.clear()
         self.stake_by_player = {player_id: self.stake for player_id in self.players}
         self.doubled_players.clear()
         self.last_action = None
@@ -638,19 +647,9 @@ class BlackjackGame:
             else:
                 result = "loss"
             participant_results[player_id] = result
-            stake = self.stake_by_player.get(player_id, self.stake)
-            if result == "push":
-                payout = stake
-            elif result == "blackjack":
-                payout = stake + stake * 3 // 2
-            elif result == "win":
-                # The wager has already been debited from the wallet.  A
-                # regular win therefore returns the stake plus a 50% profit
-                # (1.5x total), rather than crediting a full 2x return.
-                payout = stake * 3 // 2
-            else:
-                payout = 0
-            self.player_payouts[player_id] = payout
+            if self.house_player_id is None:
+                stake = self.stake_by_player.get(player_id, self.stake)
+                self.player_payouts[player_id] = _house_payout(result, stake)
         if self.house_player_id is not None:
             house_id = int(self.house_player_id)
             # A two-player round is a zero-sum outcome from the house's point
@@ -702,7 +701,6 @@ class BlackjackGame:
             return False
         hand = self.hand_for(user_id)
         hand.append(self._draw())
-        self.player_actions[int(user_id)] = "hit"
         self.last_action = "hit"
         self.last_actor_id = int(user_id)
         if hand_value(hand) > 21:
@@ -718,7 +716,6 @@ class BlackjackGame:
         if not self.can_act(user_id):
             return False
         self.player_stood.add(int(user_id))
-        self.player_actions[int(user_id)] = "stand"
         self.last_action = "stand"
         self.last_actor_id = int(user_id)
         if self.players:
@@ -736,7 +733,6 @@ class BlackjackGame:
         self.stake_by_player[int(user_id)] = self.stake_by_player.get(
             int(user_id), self.stake
         ) + self.stake_by_player.get(int(user_id), self.stake)
-        self.player_actions[int(user_id)] = "double"
         self.last_action = "double"
         self.last_actor_id = int(user_id)
         hand = self.hand_for(user_id)
@@ -860,16 +856,7 @@ class BlackjackGame:
     def settlement_payout(self) -> int:
         """Return the amount to credit (the wager was already debited)."""
 
-        if self.result == "push":
-            return self.stake_total
-        if self.result == "blackjack":
-            # Standard 3:2 blackjack payout, rounded down to whole Coins.
-            return self.stake_total + (self.stake_total * 3 // 2)
-        if self.result == "win":
-            # Wagers are debited up front, so this is the complete 1.5x
-            # return (stake plus a 50% profit).
-            return self.stake_total * 3 // 2
-        return 0
+        return _house_payout(self.result, self.stake_total)
 
 
 class BlackjackPrivateView(discord.ui.LayoutView):
@@ -967,13 +954,13 @@ class BlackjackPrivateView(discord.ui.LayoutView):
         return False
 
     async def _hit(self, interaction: discord.Interaction) -> None:
-        await self.parent._private_action(interaction, "hit", self)
+        await self.parent._action(interaction, "hit", self)
 
     async def _stand(self, interaction: discord.Interaction) -> None:
-        await self.parent._private_action(interaction, "stand", self)
+        await self.parent._action(interaction, "stand", self)
 
     async def _double(self, interaction: discord.Interaction) -> None:
-        await self.parent._private_action(interaction, "double", self)
+        await self.parent._action(interaction, "double", self)
 
     async def on_timeout(self) -> None:
         self.stop()
@@ -988,6 +975,8 @@ class BlackjackView(discord.ui.LayoutView):
     live; only each player's up-card and card-back placeholders are shown
     until the round resolves.
     """
+
+    expire_on_delete = True
 
     def __init__(
         self,
@@ -1209,7 +1198,7 @@ class BlackjackView(discord.ui.LayoutView):
     def _footer_text(self) -> str:
         """Return the result footer shown below the board separator."""
 
-        if not self.game.finished:
+        if not self.game.finished or self.game.settlement_error:
             # TextDisplay requires a non-empty value.  The zero-width space is
             # intentionally invisible while the round is live; a result is
             # populated here once the game ends.
@@ -1250,40 +1239,6 @@ class BlackjackView(discord.ui.LayoutView):
             )
         ]
 
-    async def private_card_files(self, user_id: int) -> list[discord.File]:
-        """Return a board image that reveals only ``user_id``'s hand."""
-
-        return [
-            discord.File(
-                await render_blackjack_board(self.game, viewer_id=user_id),
-                filename=BlackjackPrivateView.filename,
-            )
-        ]
-
-    def private_card_text(self, user_id: int) -> str:
-        return self.game.private_card_text(user_id)
-
-    def _get_private_view(self, user_id: int) -> BlackjackPrivateView:
-        """Get (or create) the participant's private card panel.
-
-        Gameplay actions continue to use the currently registered panel so
-        its ephemeral message can be edited in place.  ``send_private_cards``
-        intentionally creates a fresh panel for each public ``View cards``
-        click; see ``_new_private_view`` below.
-        """
-
-        target_id = int(user_id)
-        # Validate the participant before constructing the view so an invalid
-        # user receives the normal, concise error instead of a rendering error.
-        self.game.hand_for(target_id)
-        view = self.private_views.get(target_id)
-        if view is None or view.is_finished():
-            view = BlackjackPrivateView(self, target_id)
-            self.private_views[target_id] = view
-        else:
-            view.refresh()
-        return view
-
     def _new_private_view(self, user_id: int) -> BlackjackPrivateView:
         """Create a fresh private panel for a ``View cards`` interaction.
 
@@ -1303,11 +1258,17 @@ class BlackjackView(discord.ui.LayoutView):
         self.private_views[target_id] = view
         return view
 
-    async def _update_private_views(self) -> None:
+    async def _update_private_views(
+        self, *, skip: BlackjackPrivateView | None = None
+    ) -> None:
         """Refresh every private panel that has already been sent."""
 
         for private_view in tuple(self.private_views.values()):
+            if private_view is skip:
+                continue
             private_view.refresh()
+            if self.game.finished:
+                private_view.stop()
             if private_view.message is None:
                 continue
             try:
@@ -1322,13 +1283,13 @@ class BlackjackView(discord.ui.LayoutView):
                 # a fresh panel regardless of this message's state.
                 private_view.message = None
 
-    async def _private_action(
+    async def _action(
         self,
         interaction: discord.Interaction,
         action: Literal["hit", "stand", "double"],
-        private_view: BlackjackPrivateView,
+        private_view: BlackjackPrivateView | None = None,
     ) -> None:
-        """Apply an action from a private panel and sync both messages."""
+        """Serialize public controls, private controls and timeout on the same hand."""
 
         async with self.game.lock:
             if self.game.finished:
@@ -1373,56 +1334,53 @@ class BlackjackView(discord.ui.LayoutView):
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                     return
-                if self.game.multiplayer:
-                    if self.on_double_player is not None:
-                        allowed = await self.on_double_player(
-                            self.game, interaction.user.id
-                        )
-                    elif self.on_double is not None:
-                        allowed = await self.on_double(self.game)
-                    else:
-                        allowed = True
-                    if not allowed:
-                        await interaction.response.send_message(
-                            "You do not have enough Coins to double this wager.",
-                            ephemeral=True,
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        )
-                        return
-                    self.game.double_for(interaction.user.id)
+                if self.game.multiplayer and self.on_double_player is not None:
+                    allowed = await self.on_double_player(self.game, interaction.user.id)
+                elif self.on_double is not None:
+                    allowed = await self.on_double(self.game)
                 else:
-                    if self.on_double is not None and not await self.on_double(
-                        self.game
-                    ):
-                        await interaction.response.send_message(
-                            "You do not have enough Coins to double this wager.",
-                            ephemeral=True,
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        )
-                        return
-                    self.game.double()
-
-            self.refresh()
-            private_view.refresh()
-            if self.message is not None:
-                try:
-                    await self.message.edit(
-                        view=self,
-                        attachments=await self.card_files(),
+                    allowed = True
+                if not allowed:
+                    await interaction.response.send_message(
+                        "I couldn't reserve the extra wager.",
+                        ephemeral=True,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
-                except discord.HTTPException:
-                    pass
-            await interaction.response.edit_message(
-                view=private_view,
-                attachments=await private_view.card_files(),
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        if self.game.finished and self.on_finish is not None:
-            self.stop()
-            await self.on_finish(self.game)
-        elif not self.game.finished:
-            await self._update_private_views()
+                    return
+                if self.game.multiplayer:
+                    self.game.double_for(interaction.user.id)
+                else:
+                    self.game.double()
+
+            if self.game.finished and self.on_finish is not None:
+                self.stop()
+                try:
+                    await interaction.response.defer()
+                finally:
+                    # The controller settles before publishing either board.
+                    await self.on_finish(self.game)
+                return
+
+            if private_view is None:
+                await self._edit(interaction)
+            else:
+                self.refresh()
+                private_view.refresh()
+                if self.message is not None:
+                    try:
+                        await self.message.edit(
+                            view=self,
+                            attachments=await self.card_files(),
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                    except discord.HTTPException:
+                        pass
+                await interaction.response.edit_message(
+                    view=private_view,
+                    attachments=await private_view.card_files(),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            await self._update_private_views(skip=private_view)
 
     async def send_private_cards(
         self, interaction: discord.Interaction, user_id: int | None = None
@@ -1439,24 +1397,6 @@ class BlackjackView(discord.ui.LayoutView):
         except ValueError:
             kwargs = {
                 "content": "You are not a player in this Blackjack game.",
-                "ephemeral": True,
-                "allowed_mentions": discord.AllowedMentions.none(),
-            }
-            if interaction.response.is_done():
-                await interaction.followup.send(**kwargs)
-            else:
-                await interaction.response.send_message(**kwargs)
-            return
-
-        # A lightweight fallback keeps isolated/unit-test Context mocks (which
-        # do not expose Webhook.followup or original_response) compatible. Real
-        # Discord interactions always use the Components V2 path below.
-        if not hasattr(interaction, "followup") and not hasattr(
-            interaction, "original_response"
-        ):
-            kwargs = {
-                "content": self.private_card_text(target_id),
-                "files": await self.private_card_files(target_id),
                 "ephemeral": True,
                 "allowed_mentions": discord.AllowedMentions.none(),
             }
@@ -1499,7 +1439,7 @@ class BlackjackView(discord.ui.LayoutView):
         # Private card panels are a PvP-only affordance.  Solo/house games
         # show the player's hand directly in the public board and therefore do
         # not expose a button that could create an ephemeral response.
-        self.view_cards_button.disabled = not self.game.multiplayer
+        self.view_cards_button.disabled = self.game.finished or not self.game.multiplayer
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id in self.game.participant_ids:
@@ -1543,118 +1483,13 @@ class BlackjackView(discord.ui.LayoutView):
         )
 
     async def _hit(self, interaction: discord.Interaction) -> None:
-        async with self.game.lock:
-            if self.game.finished:
-                await interaction.response.send_message(
-                    "This Blackjack game is over.",
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            if self.game.multiplayer:
-                if not self.game.can_act(interaction.user.id):
-                    current = self.game.current_player_id
-                    name = self.game.player_names.get(current or 0, str(current))
-                    await interaction.response.send_message(
-                        f"It is **{discord.utils.escape_markdown(name)}'s** turn.",
-                        ephemeral=True,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                    return
-                self.game.hit_for(interaction.user.id)
-            else:
-                self.game.hit()
-            await self._edit(interaction)
-        if self.game.finished and self.on_finish is not None:
-            self.stop()
-            await self.on_finish(self.game)
-        else:
-            await self._update_private_views()
+        await self._action(interaction, "hit")
 
     async def _stand(self, interaction: discord.Interaction) -> None:
-        async with self.game.lock:
-            if self.game.finished:
-                await interaction.response.send_message(
-                    "This Blackjack game is over.",
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            if self.game.multiplayer:
-                if not self.game.can_act(interaction.user.id):
-                    current = self.game.current_player_id
-                    name = self.game.player_names.get(current or 0, str(current))
-                    await interaction.response.send_message(
-                        f"It is **{discord.utils.escape_markdown(name)}'s** turn.",
-                        ephemeral=True,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                    return
-                self.game.stand_for(interaction.user.id)
-            else:
-                self.game.stand()
-            await self._edit(interaction)
-        if self.game.finished and self.on_finish is not None:
-            self.stop()
-            await self.on_finish(self.game)
-        else:
-            await self._update_private_views()
+        await self._action(interaction, "stand")
 
     async def _double(self, interaction: discord.Interaction) -> None:
-        async with self.game.lock:
-            if self.game.finished:
-                await interaction.response.send_message(
-                    "This Blackjack game is over.",
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            if self.game.house_player_id is not None:
-                await interaction.response.send_message(
-                    "Double is not available in player-versus-player Blackjack.",
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            if not self.game.can_double_for(interaction.user.id):
-                await interaction.response.send_message(
-                    "Double is only available on your first two cards.",
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            if self.game.multiplayer:
-                if self.on_double_player is not None:
-                    allowed = await self.on_double_player(
-                        self.game, interaction.user.id
-                    )
-                elif self.on_double is not None:
-                    allowed = await self.on_double(self.game)
-                else:
-                    allowed = True
-                if not allowed:
-                    await interaction.response.send_message(
-                        "You do not have enough Coins to double this wager.",
-                        ephemeral=True,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                    return
-                self.game.double_for(interaction.user.id)
-            else:
-                if self.on_double is not None and not await self.on_double(self.game):
-                    await interaction.response.send_message(
-                        "You do not have enough Coins to double this wager.",
-                        ephemeral=True,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                    return
-                self.game.double()
-            await self._edit(interaction)
-        if self.game.finished and self.on_finish is not None:
-            self.stop()
-            await self.on_finish(self.game)
-        else:
-            await self._update_private_views()
+        await self._action(interaction, "double")
 
     async def _view_cards(self, interaction: discord.Interaction) -> None:
         if not self.game.multiplayer:
@@ -1671,30 +1506,25 @@ class BlackjackView(discord.ui.LayoutView):
             if self.game.finished:
                 return
             self.game.timeout()
-            self.refresh()
-            for private_view in self.private_views.values():
-                private_view.refresh()
-                private_view.stop()
-                if private_view.message is not None:
-                    try:
-                        await private_view.message.edit(
-                            view=private_view,
-                            attachments=await private_view.card_files(),
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        )
-                    except (discord.HTTPException, discord.NotFound):
-                        private_view.message = None
-            if self.message is not None:
-                try:
-                    await self.message.edit(
-                        view=self,
-                        attachments=await self.card_files(),
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                except discord.HTTPException:
-                    pass
-        if self.on_finish is not None:
-            await self.on_finish(self.game)
+            self.stop()
+            if self.on_finish is not None:
+                await self.on_finish(self.game)
+            else:
+                await self._publish_result()
+
+    async def _publish_result(self) -> None:
+        self.stop()
+        self.refresh()
+        await self._update_private_views()
+        if self.message is not None:
+            try:
+                await self.message.edit(
+                    view=self,
+                    attachments=await self.card_files(),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                pass
 
 
 class BlackjackCommands:
@@ -1715,15 +1545,12 @@ class BlackjackCommands:
         arguments: str | None = commands.param(
             default=None,
             displayed_name="user/bid",
-            description="Optional user and/or Coin bid (in either order).",
+            description="Opponent and wager, in either order.",
         ),
     ) -> None:
-        """Play free Blackjack, or challenge a player with an optional wager.
+        """Play Blackjack against Fishie or another player, with or without a wager.
 
-        The Fun cog's dispatcher accepts a target and Coin bid in either
-        order.  Keeping this text command variadic lets the same UX work for
-        ``blackjack @user 100`` and ``blackjack 100 @user`` while preserving
-        the normal no-argument free game.
+        Play for free with `fish blackjack` or try `fish blackjack @gup 67`.
         """
 
         entry = getattr(self, "_blackjack_entry", None)
@@ -1743,13 +1570,13 @@ class BlackjackCommands:
                 amount = int(parsed) if parsed is not None else None
         except (CoinAmountError, TypeError, ValueError):
             await ctx.send(
-                "Give a numeric Coin wager, or use the full Blackjack command "
-                "to challenge another player.",
+                "Enter a wager in Coins.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         await self._start_blackjack(ctx, amount)
 
+    @guard_game_start
     async def _start_blackjack(self, ctx: Context, amount: int | None = None) -> None:
         checker = getattr(self, "_require_currency_tracking", None)
         if amount and callable(checker):
@@ -1757,8 +1584,7 @@ class BlackjackCommands:
             if not allowed:
                 return
         user_id = int(ctx.author.id)
-        active = self._blackjack_games.get(user_id)
-        if active is not None and not active.finished:
+        if user_id in self._blackjack_games:
             await ctx.send(
                 "You already have an active Blackjack game.",
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -1770,7 +1596,7 @@ class BlackjackCommands:
             amount = 0
         if amount and amount < BLACKJACK_MIN_BID:
             await ctx.send(
-                f"Coin wagers must be at least **{BLACKJACK_MIN_BID:,} Coins**.",
+                f"Minimum wager: **{BLACKJACK_MIN_BID:,} Coins**.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -1778,61 +1604,70 @@ class BlackjackCommands:
         if amount:
             try:
                 wager = await self.bot.currency.open_wager(
-                    user_id, amount, source=BLACKJACK_SOURCE
+                    user_id,
+                    amount,
+                    source=BLACKJACK_SOURCE,
+                    max_payout=amount + amount * 3 // 2,
                 )
-            except InvalidAmount:
+            except (BalanceOverflow, InvalidAmount, InsufficientFunds) as error:
                 await ctx.send(
-                    f"Coin wagers must be at least **{BLACKJACK_MIN_BID:,} Coins**.",
+                    str(error),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
-            except InsufficientFunds as error:
-                await ctx.send(
-                    f"You only have **{error.balance:,} Coins**, so you can't wager "
-                    f"**{error.required:,} Coins**.",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-        game = BlackjackGame.new(
-            user_id,
-            amount,
-            wager.id if wager is not None else 0,
-        )
-        view = BlackjackView(
-            game,
-            accent_color=self.bot.embedcolor,
-            on_finish=self._finish_blackjack,
-            on_double=self._double_blackjack,
-        )
-        self._blackjack_games[user_id] = game
+        game = None
         try:
-            view.message = await ctx.send(
-                view=view,
-                files=await view.card_files(),
-                allowed_mentions=discord.AllowedMentions.none(),
+            game = BlackjackGame.new(user_id, amount, wager.id if wager else 0)
+            view = BlackjackView(
+                game,
+                accent_color=self.bot.embedcolor,
+                on_finish=self._finish_blackjack,
+                on_double=self._double_blackjack,
             )
-        except Exception:
-            self._blackjack_games.pop(user_id, None)
-            view.stop()
+            self._blackjack_games[user_id] = game
+            async with game.lock:
+                view.message = await ctx.send(
+                    view=view,
+                    files=await view.card_files(),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+        except (Exception, asyncio.CancelledError):
+            if game is not None:
+                game.finished = True
+                if self._blackjack_games.get(user_id) is game:
+                    self._blackjack_games.pop(user_id)
+                if game.view is not None:
+                    game.view.stop()
             if wager is not None:
                 try:
-                    await self.bot.currency.settle_wager(wager.id, wager.stake)
+                    refunded = await self.bot.currency.settle_wagers(
+                        {wager.id: wager.stake}, track_stats=False
+                    )
+                    if not refunded:
+                        self.bot.logger.warning(
+                            "Blackjack startup refund not confirmed for wager %s",
+                            wager.id,
+                        )
                 except Exception:
                     self.bot.logger.exception(
                         "Failed to refund a Blackjack wager after startup failed"
                     )
             raise
-        if game.finished:
-            await self._finish_blackjack(game)
 
     async def _double_blackjack(self, game: BlackjackGame) -> bool:
         if not game.stake:
             return True
+        if not game.wager_ids:
+            return False
         try:
             wager = await self.bot.currency.open_wager(
-                game.user_id, game.stake, source=BLACKJACK_SOURCE
+                game.user_id,
+                game.stake,
+                source=BLACKJACK_SOURCE,
+                parent_id=game.wager_ids[0],
+                max_payout=game.stake * 2,
             )
-        except (InvalidAmount, InsufficientFunds):
+        except (BalanceOverflow, InvalidAmount, InsufficientFunds):
             return False
         game.wager_ids.append(wager.id)
         return True
@@ -1840,56 +1675,26 @@ class BlackjackCommands:
     async def _finish_blackjack(self, game: BlackjackGame) -> None:
         if self._blackjack_games.get(game.user_id) is not game or game.settled:
             return
-        self._blackjack_games.pop(game.user_id, None)
         payout = game.settlement_payout()
-        if not game.wager_ids:
-            game.payout = payout
-            game.settled = True
-        else:
-            try:
-                # Split the result across reservations so a doubled win is
-                # represented as two winning wagers (rather than marking the
-                # second reservation lost while crediting its payout through
-                # the first). Integer remainders go to the first wager.
-                count = len(game.wager_ids)
-                base, remainder = divmod(payout, count)
-                for index, wager_id in enumerate(game.wager_ids):
-                    await self.bot.currency.settle_wager(
-                        wager_id, base + (remainder if index == 0 else 0)
-                    )
-                game.payout = payout
+        try:
+            if game.wager_ids:
+                # A double is one settlement; keep both wager outcomes for stats.
+                base, remainder = divmod(payout, len(game.wager_ids))
+                payouts = {
+                    wager_id: base + (remainder if index == 0 else 0)
+                    for index, wager_id in enumerate(game.wager_ids)
+                }
+                game.settled = await self.bot.currency.settle_wagers(
+                    payouts, track_stats=game.result != "push"
+                )
+            else:
                 game.settled = True
-            except Exception:
-                game.settlement_error = True
-                game.payout = 0
-                self.bot.logger.exception("Failed to settle Blackjack wager")
+        except Exception:
+            self.bot.logger.exception("Failed to settle Blackjack wager")
+        finally:
+            if self._blackjack_games.get(game.user_id) is game:
+                self._blackjack_games.pop(game.user_id)
+        game.settlement_error = not game.settled
+        game.payout = payout if game.settled else 0
         if game.view is not None:
-            game.view.refresh()
-            game.view.stop()
-            for private_view in game.view.private_views.values():
-                private_view.refresh()
-                private_view.stop()
-                if private_view.message is not None:
-                    try:
-                        await private_view.message.edit(
-                            view=private_view,
-                            attachments=await private_view.card_files(),
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        )
-                    except (discord.HTTPException, discord.NotFound):
-                        private_view.message = None
-            if game.view.message is not None:
-                try:
-                    await game.view.message.edit(
-                        view=game.view,
-                        attachments=await game.view.card_files(),
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                except discord.HTTPException:
-                    pass
-
-    # The implementation below remains as a compatibility shim for older
-    # checkouts; the methods above intentionally shadow it.
-    async def _legacy_start_blackjack(self, ctx: Context, amount: int = 100) -> None:
-        """Deprecated pre-free-game implementation retained for reference."""
-        await self._start_blackjack(ctx, amount)
+            await game.view._publish_result()

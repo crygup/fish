@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from core.currency import award_daily_capped_coins
+from services.economy.currency import award_daily_capped_coins
+from services.history.stats import record_word_game_result
 
 
 async def record_wordbomb_result(
@@ -26,23 +27,7 @@ async def record_wordbomb_result(
     entirely while keeping the active game playable.
     """
 
-    if not tracking_enabled:
-        return
-    wins = 1 if won else 0
-    losses = 0 if won else 1
-    await pool.execute(
-        """
-        INSERT INTO wordbomb_stats (user_id, wins, losses)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (user_id) DO UPDATE SET
-            wins = wordbomb_stats.wins + EXCLUDED.wins,
-            losses = wordbomb_stats.losses + EXCLUDED.losses,
-            updated_at = now()
-        """,
-        int(user_id),
-        wins,
-        losses,
-    )
+    await record_word_game_result(pool, user_id, "wordbomb", won, tracking_enabled)
 
 
 async def award_wordbomb_winner_coins(pool: Any, user_id: int) -> int:

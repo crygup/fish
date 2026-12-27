@@ -346,7 +346,7 @@ class WordleBoardView(discord.ui.LayoutView):
         self.give_up_button = discord.ui.Button(
             label="Give up", style=discord.ButtonStyle.danger
         )
-        self.give_up_button.callback = self._give_up
+        self.give_up_button.callback = self._handle_give_up
         self.container = discord.ui.Container(
             self.display,
             discord.ui.MediaGallery(
@@ -381,31 +381,28 @@ class WordleBoardView(discord.ui.LayoutView):
             image = BytesIO(await asyncio.to_thread(_blank_board))
         return discord.File(image, filename="wordle.png")
 
-    async def _open_modal(self, interaction: discord.Interaction) -> None:
+    async def _can_play(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.game.user_id:
             await interaction.response.send_message(
                 "This Wordle game belongs to another user.", ephemeral=True
             )
-            return
+            return False
         if self.game.completed:
             await interaction.response.send_message(
                 "This Wordle game is already over.", ephemeral=True
             )
+            return False
+        return True
+
+    async def _open_modal(self, interaction: discord.Interaction) -> None:
+        if not await self._can_play(interaction):
             return
         await interaction.response.send_modal(
             WordleGuessModal(self.game, self.on_guess)
         )
 
-    async def _give_up(self, interaction: discord.Interaction) -> None:
-        if interaction.user.id != self.game.user_id:
-            await interaction.response.send_message(
-                "This Wordle game belongs to another user.", ephemeral=True
-            )
-            return
-        if self.game.completed:
-            await interaction.response.send_message(
-                "This Wordle game is already over.", ephemeral=True
-            )
+    async def _handle_give_up(self, interaction: discord.Interaction) -> None:
+        if not await self._can_play(interaction):
             return
         if self.on_give_up_callback is not None:
             await self.on_give_up_callback(interaction, self.game)
@@ -481,15 +478,13 @@ class WordleSettingsView(discord.ui.LayoutView):
 
     async def _toggle_hard(self, interaction: discord.Interaction) -> None:
         self.hard_mode = not self.hard_mode
-        await self.on_change(self.user_id, self.hard_mode, self.colourblind_mode)
-        self.status.content = self._text()
-        await interaction.response.edit_message(
-            view=self,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._save_and_refresh(interaction)
 
     async def _toggle_colourblind(self, interaction: discord.Interaction) -> None:
         self.colourblind_mode = not self.colourblind_mode
+        await self._save_and_refresh(interaction)
+
+    async def _save_and_refresh(self, interaction: discord.Interaction) -> None:
         await self.on_change(self.user_id, self.hard_mode, self.colourblind_mode)
         self.status.content = self._text()
         await interaction.response.edit_message(

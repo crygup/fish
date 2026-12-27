@@ -1,6 +1,6 @@
 """Crash-style wagering game and its Components V2 view.
 
-The wager is reserved by :class:`core.currency.CurrencyService` before a
+The wager is reserved by :class:`services.economy.currency.CurrencyService` before a
 ``CrashGame`` is created.  The game only keeps the in-progress multiplier in
 memory; its final result is persisted through the normal wager settlement
 path, so a process restart cannot pay a wager twice.
@@ -14,6 +14,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Awaitable, Callable
 
 import discord
+
+from services.economy.games import MAX_WAGER_PAYOUT
+
+from .solo_wagers import timeout_wager
 
 if TYPE_CHECKING:
     from extensions.context import Context
@@ -33,6 +37,9 @@ CRASH_INCREMENT_RANGES: tuple[tuple[float, float], ...] = (
     (0.05, 0.13),
     (0.07, 0.16),
     (0.09, 0.22),
+)
+CRASH_MAX_MULTIPLIER = 1 + int(CRASH_GAME_TIMEOUT / CRASH_TICK_SECONDS) * max(
+    high for _, high in CRASH_INCREMENT_RANGES
 )
 
 FinishCallback = Callable[["CrashGame", str], Awaitable[None]]
@@ -115,7 +122,9 @@ class CrashGame:
         next_multiplier = round(max(self.multiplier + increment, self.multiplier), 2)
         self.multiplier = next_multiplier
         self.tick_count += 1
-        self.payout = max(self.stake, int(self.stake * self.multiplier))
+        self.payout = min(
+            MAX_WAGER_PAYOUT, self.stake * round(self.multiplier * 100) // 100
+        )
         return True
 
     def cash_out(self) -> None:
@@ -123,7 +132,9 @@ class CrashGame:
 
         if self.finished:
             raise ValueError("This Crash game is already over.")
-        self.payout = max(self.stake, int(self.stake * self.multiplier))
+        self.payout = min(
+            MAX_WAGER_PAYOUT, self.stake * round(self.multiplier * 100) // 100
+        )
         self.cashed_out = True
         self.finished = True
 
@@ -139,6 +150,8 @@ class CrashGame:
 
 class CrashView(discord.ui.LayoutView):
     """Author-only Components V2 view for a Crash game."""
+
+    expire_on_delete = True
 
     def __init__(
         self,
@@ -184,6 +197,8 @@ class CrashView(discord.ui.LayoutView):
                 f"## Crash\nCashed out at **{game.multiplier:.2f}×** for "
                 f"**{game.payout:,} Coins**."
             )
+        if game.finished:
+            return "## Crash\nRound cancelled. Your wager was returned."
         return (
             "## Crash\n"
             f"**{game.multiplier:.2f}×**\n"
@@ -195,15 +210,27 @@ class CrashView(discord.ui.LayoutView):
         self.status.content = self._status_text()
         self.cash_out_button.disabled = self.game.finished
 
-    async def _try_cash_out(self) -> bool:
-        """Mark the wager as cashed out, returning ``False`` if it is over."""
+    async def _try_cash_out(self, interaction: discord.Interaction | None = None) -> bool:
+        """Claim and settle a cash-out, returning False if the game is over."""
 
         async with self.game.lock:
             if self.game.finished:
                 return False
             self.game.cash_out()
+        self.stop()
+        if self.on_finish is not None:
+            try:
+                if interaction is not None:
+                    await interaction.response.defer()
+            finally:
+                await self.on_finish(self.game, "cashout")
+        else:
             self.refresh()
-            return True
+            if interaction is not None:
+                await interaction.response.edit_message(
+                    view=self, allowed_mentions=discord.AllowedMentions.none()
+                )
+        return True
 
     async def cash_out_from_message(self) -> bool:
         """Cash out without a component interaction.
@@ -213,12 +240,7 @@ class CrashView(discord.ui.LayoutView):
         a near-simultaneous button press cannot settle the wager twice.
         """
 
-        if not await self._try_cash_out():
-            return False
-        self.stop()
-        if self.on_finish is not None:
-            await self.on_finish(self.game, "cashout")
-        return True
+        return await self._try_cash_out()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.game.user_id and not self.game.finished:
@@ -236,38 +258,15 @@ class CrashView(discord.ui.LayoutView):
         return False
 
     async def _cash_out(self, interaction: discord.Interaction) -> None:
-        if not await self._try_cash_out():
+        if not await self._try_cash_out(interaction):
             await interaction.response.send_message(
                 "This Crash game is already over.",
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-            return
-        await interaction.response.edit_message(
-            view=self,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        self.stop()
-        if self.on_finish is not None:
-            await self.on_finish(self.game, "cashout")
 
     async def on_timeout(self) -> None:
-        async with self.game.lock:
-            if self.game.finished:
-                return
-            self.game.timeout()
-            self.refresh()
-            if self.message is not None:
-                try:
-                    await self.message.edit(
-                        view=self,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                except discord.HTTPException:
-                    pass
-        self.stop()
-        if self.on_finish is not None:
-            await self.on_finish(self.game, "timeout")
+        await timeout_wager(self)
 
 
 __all__ = (

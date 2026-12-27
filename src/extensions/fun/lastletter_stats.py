@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from core.currency import award_daily_capped_coins
+from services.economy.currency import award_daily_capped_coins
+from services.history.stats import record_word_game_result
 
 LASTLETTER_DAILY_REWARD_CAP = 5_000
 
@@ -18,23 +19,7 @@ async def record_lastletter_result(
 ) -> None:
     """Record one LastLetter result when game-history tracking is enabled."""
 
-    if not tracking_enabled:
-        return
-    wins = 1 if won else 0
-    losses = 0 if won else 1
-    await pool.execute(
-        """
-        INSERT INTO lastletter_stats (user_id, wins, losses)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (user_id) DO UPDATE SET
-            wins = lastletter_stats.wins + EXCLUDED.wins,
-            losses = lastletter_stats.losses + EXCLUDED.losses,
-            updated_at = now()
-        """,
-        int(user_id),
-        wins,
-        losses,
-    )
+    await record_word_game_result(pool, user_id, "lastletter", won, tracking_enabled)
 
 
 async def award_lastletter_winner_coins(pool: Any, user_id: int, amount: int) -> int:

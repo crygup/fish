@@ -7,22 +7,62 @@ escrows any Coins, which also makes cancelling a challenge side-effect free.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from inspect import isawaitable
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypeVar, cast
 
 import discord
 from discord.ext import commands
 
-from core.currency import EVERYTHING_AMOUNT, CoinAmountError, parse_coin_amount
+from services.economy.games import MAX_WAGER_PAYOUT
+from services.economy.wallet import (
+    EVERYTHING_AMOUNT,
+    BalanceOverflow,
+    CoinAmountError,
+    InsufficientFunds,
+    InvalidAmount,
+    parse_coin_amount,
+)
 
 if TYPE_CHECKING:
+    from core import Fishie
     from extensions.context import Context
+
+    from .connectfour import ConnectFourChallengeView, ConnectFourGame
+    from .tictactoe import TicTacToeChallengeView, TicTacToeGame
 
 
 DUEL_MIN_BID = 10
 ACCOUNT_AGE = timedelta(days=31)
+
+Starter = TypeVar("Starter", bound=Callable[..., Awaitable[None]])
+
+
+def guard_game_start(start: Starter) -> Starter:
+    """Share a per-player startup guard across the text and app entry points."""
+    starting: set[tuple[int, int]] = set()
+
+    @wraps(start)
+    async def guarded(cog: Any, ctx: Context, *args: Any, **kwargs: Any) -> None:
+        key = (id(cog), ctx.author.id)
+        if key in starting:
+            await ctx.send(
+                "That game is already starting.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        starting.add(key)
+        try:
+            await start(cog, ctx, *args, **kwargs)
+        finally:
+            starting.discard(key)
+
+    return cast(Starter, guarded)
 
 
 def account_is_old_enough(
@@ -164,6 +204,17 @@ ChoiceCallback = Callable[[discord.Interaction, dict[int, str]], Awaitable[None]
 ExpireCallback = Callable[[], Awaitable[None] | None]
 
 
+async def check_opponent(
+    interaction: discord.Interaction, opponent: discord.abc.User
+) -> bool:
+    if interaction.user.id == opponent.id:
+        return True
+    await interaction.response.send_message(
+        "Only the challenged user can answer this invitation.", ephemeral=True
+    )
+    return False
+
+
 class DuelChallengeView(discord.ui.View):
     """Simple accept/decline prompt for an un-wagered player duel."""
 
@@ -185,12 +236,7 @@ class DuelChallengeView(discord.ui.View):
         self.message: discord.Message | None = None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.opponent.id:
-            return True
-        await interaction.response.send_message(
-            "Only the challenged user can answer this invitation.", ephemeral=True
-        )
-        return False
+        return await check_opponent(interaction, self.opponent)
 
     @discord.ui.button(label="Accept", style=discord.ButtonStyle.success)
     async def accept(
@@ -248,6 +294,8 @@ class DuelChoiceView(discord.ui.LayoutView):
         self.game_name = game_name
         self.on_resolve = on_resolve
         self.on_expire = on_expire
+        self.wager_ids: dict[int, int] = {}
+        self.resolved = False
         self.selections: dict[int, str] = {}
         self.message: discord.Message | None = None
         self.status = discord.ui.TextDisplay(self.render())
@@ -300,6 +348,8 @@ class DuelChoiceView(discord.ui.LayoutView):
         return False
 
     async def _choose(self, interaction: discord.Interaction, choice: str) -> None:
+        if self.resolved or interaction.user.id in self.selections:
+            return
         self.selections[interaction.user.id] = choice
         if len(self.selections) < 2:
             self.status.content = self.render()
@@ -308,17 +358,19 @@ class DuelChoiceView(discord.ui.LayoutView):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
+        self.resolved = True
+        self.stop()
         for button in self.buttons:
             button.disabled = True
-        self.status.content = self.render()
-        await interaction.response.edit_message(
-            view=self,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        await self.on_resolve(interaction, dict(self.selections))
-        self.stop()
+        try:
+            await interaction.response.defer()
+        finally:
+            await self.on_resolve(interaction, dict(self.selections))
 
     async def on_timeout(self) -> None:
+        if self.resolved:
+            return
+        self.resolved = True
         if self.on_expire is not None:
             result = self.on_expire()
             if isawaitable(result):
@@ -395,7 +447,8 @@ class DuelBidView(discord.ui.LayoutView):
         }
         first_id, second_id = sorted((int(challenger.id), int(opponent.id)))
         self.key = (ctx.channel.id, first_id, second_id)
-        self._active[self.key] = self
+        self._updating = False
+        self._revision = 0
         self.status = discord.ui.TextDisplay(self.content())
         self.place = discord.ui.Button(
             label="Place bid", style=discord.ButtonStyle.secondary
@@ -420,6 +473,34 @@ class DuelBidView(discord.ui.LayoutView):
             accent_color=getattr(ctx.bot, "embedcolor", None),
         )
         self.add_item(self.container)
+
+    async def open(self, interaction: discord.Interaction | None = None) -> None:
+        if interaction is None:
+            self.message = await self.ctx.send(
+                view=self, allowed_mentions=discord.AllowedMentions.none()
+            )
+        else:
+            self.message = interaction.message
+            await interaction.response.edit_message(
+                view=self, allowed_mentions=discord.AllowedMentions.none()
+            )
+        previous = self._active.get(self.key)
+        if previous is not None:
+            previous.stop()
+        self._active[self.key] = self
+
+    def stop(self) -> None:
+        if self._active.get(self.key) is self:
+            self._active.pop(self.key)
+        super().stop()
+
+    def _can_update(self) -> bool:
+        return (
+            self._active.get(self.key) is self
+            and not self._updating
+            and not self.confirmation_started
+            and not self.is_finished()
+        )
 
     def content(self) -> str:
         challenger = self.bids.get(self.challenger.id)
@@ -463,95 +544,87 @@ class DuelBidView(discord.ui.LayoutView):
         )
         return False
 
+    async def _publish(self, interaction: discord.Interaction | None) -> bool:
+        self._refresh()
+        self._updating = True
+        published = False
+        try:
+            if interaction is not None:
+                await interaction.response.edit_message(
+                    view=self, allowed_mentions=discord.AllowedMentions.none()
+                )
+            elif self.message is not None:
+                await self.message.edit(
+                    view=self, allowed_mentions=discord.AllowedMentions.none()
+                )
+            else:
+                return False
+            published = True
+            return not self.is_finished()
+        except discord.HTTPException:
+            return False
+        finally:
+            self._updating = False
+            # An ambiguous edit must never leave a fundable, unseen bid.
+            if not published:
+                self.stop()
+
     async def set_bid(
         self, interaction: discord.Interaction, user_id: int, amount: int
     ) -> None:
-        if self.confirmation_started:
-            await interaction.response.send_message(
-                "Bids can no longer be changed after both players confirm.",
-                ephemeral=True,
-            )
-            return
         if amount < DUEL_MIN_BID:
             await interaction.response.send_message(
                 f"Bids must be at least {DUEL_MIN_BID:,} Coins.", ephemeral=True
             )
             return
-        # Any bid change invalidates consent that was given for the previous
-        # amounts.  Reset both statuses so neither player can accidentally
-        # start a round without reviewing the new pool.
-        for bid in self.bids.values():
-            bid.confirmed = False
-        self.bids[user_id] = DuelBid(user_id, amount)
-        self._refresh()
-        await interaction.response.edit_message(
-            view=self, allowed_mentions=discord.AllowedMentions.none()
-        )
+        if interaction.user.id != user_id or not await self._change_bid(
+            user_id, amount, interaction
+        ):
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "This bid couldn't be updated.", ephemeral=True
+                )
 
-    async def set_bid_from_context(self, ctx: Context, amount: int) -> bool:
-        """Set a pending bid from the text-only ``bid`` command."""
-
+    async def _change_bid(
+        self, user_id: int, amount: int, interaction: discord.Interaction | None
+    ) -> bool:
         if (
-            self.is_finished()
-            or self.confirmation_started
+            not self._can_update()
             or amount < DUEL_MIN_BID
-            or ctx.author.id
-            not in {
-                self.challenger.id,
-                self.opponent.id,
-            }
+            or user_id not in {self.challenger.id, self.opponent.id}
         ):
             return False
         for bid in self.bids.values():
             bid.confirmed = False
-        self.bids[ctx.author.id] = DuelBid(ctx.author.id, amount)
-        self._refresh()
-        if self.message is not None:
-            await self.message.edit(
-                view=self, allowed_mentions=discord.AllowedMentions.none()
-            )
-        return True
+        self.bids[user_id] = DuelBid(user_id, amount)
+        # Bind Match and Confirm to the amounts shown when they were clicked.
+        self._revision += 1
+        self.match.custom_id = f"match:{self.id}:{self._revision}"
+        self.confirm.custom_id = f"confirm:{self.id}:{self._revision}"
+        return await self._publish(interaction)
 
     async def set_bid_from_command(self, user_id: int, amount: int) -> bool:
-        """Update a pending bid from the text-only ``bid`` command."""
-
-        if (
-            self.is_finished()
-            or self.confirmation_started
-            or amount < DUEL_MIN_BID
-            or user_id
-            not in {
-                self.challenger.id,
-                self.opponent.id,
-            }
-        ):
-            return False
-        for bid in self.bids.values():
-            bid.confirmed = False
-        self.bids[user_id] = DuelBid(user_id, amount)
-        self._refresh()
-        if self.message is not None:
-            try:
-                await self.message.edit(
-                    view=self, allowed_mentions=discord.AllowedMentions.none()
-                )
-            except discord.HTTPException:
-                return False
-        return True
+        return await self._change_bid(user_id, amount, None)
 
     async def _place(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(DuelBidModal(self, interaction.user.id))
 
     async def _match(self, interaction: discord.Interaction) -> None:
-        challenger = self.bids.get(self.challenger.id)
-        if challenger is None:
-            await interaction.response.send_message(
-                "The challenger has not placed a bid yet.", ephemeral=True
-            )
+        if (interaction.data or {}).get("custom_id") != self.match.custom_id:
+            await interaction.response.send_message("The bids changed.", ephemeral=True)
             return
+        challenger = self.bids[self.challenger.id]
         await self.set_bid(interaction, interaction.user.id, challenger.amount)
 
     async def _confirm(self, interaction: discord.Interaction) -> None:
+        if (
+            not self._can_update()
+            or (interaction.data or {}).get("custom_id") != self.confirm.custom_id
+        ):
+            await interaction.response.send_message(
+                "Check the latest bids.", ephemeral=True
+            )
+            return
         challenger = self.bids.get(self.challenger.id)
         opponent = self.bids.get(self.opponent.id)
         bid = self.bids.get(interaction.user.id)
@@ -565,20 +638,25 @@ class DuelBidView(discord.ui.LayoutView):
                 "Both players must place a bid before confirming.", ephemeral=True
             )
             return
-        bid.confirmed = True
-        if not all(bid.confirmed for bid in self.bids.values()):
-            self._refresh()
-            await interaction.response.edit_message(
-                view=self, allowed_mentions=discord.AllowedMentions.none()
+        if challenger.amount + opponent.amount > MAX_WAGER_PAYOUT:
+            await interaction.response.send_message(
+                "The combined bids exceed the payout limit.", ephemeral=True
             )
             return
+        bid.confirmed = True
+        if not all(bid.confirmed for bid in self.bids.values()):
+            await self._publish(interaction)
+            return
         self.confirmation_started = True
-        self._active.pop(self.key, None)
         self.stop()
         await self.on_ready(interaction, (challenger.amount, opponent.amount))
 
     async def _cancel(self, interaction: discord.Interaction) -> None:
-        self._active.pop(self.key, None)
+        if not self._can_update():
+            await interaction.response.send_message(
+                "Check the latest bids.", ephemeral=True
+            )
+            return
         self.stop()
         self.place.disabled = True
         self.match.disabled = True
@@ -590,7 +668,9 @@ class DuelBidView(discord.ui.LayoutView):
         )
 
     async def on_timeout(self) -> None:
-        self._active.pop(self.key, None)
+        if self._active.get(self.key) is not self:
+            return
+        self.stop()
         self.place.disabled = True
         self.match.disabled = True
         self.confirm.disabled = True
@@ -610,3 +690,132 @@ class DuelBidView(discord.ui.LayoutView):
             if key[0] == channel_id and user_id in key[1:]:
                 return view
         return None
+
+
+async def open_board_bid(
+    challenge: ConnectFourChallengeView | TicTacToeChallengeView,
+    interaction: discord.Interaction,
+    game_name: str,
+) -> bool:
+    """Replace a wagered invitation only after Discord accepts the bid view."""
+    if challenge.challenger_bid is None:
+        return False
+
+    async def on_ready(ready: discord.Interaction, stakes: tuple[int, int]) -> None:
+        try:
+            await challenge.controller.start_user_game(
+                challenge.ctx, challenge.opponent, interaction=ready, stakes=stakes
+            )
+        except InsufficientFunds:
+            message = "Both players need enough Coins to cover their bids."
+        except (InvalidAmount, BalanceOverflow, ValueError) as exc:
+            message = str(exc)
+        except Exception:
+            challenge.controller.bot.logger.exception(
+                "Failed to start wagered %s duel", game_name
+            )
+            message = "I couldn't start that wagered game. Please try again."
+        else:
+            return
+        if ready.response.is_done():
+            await ready.followup.send(message, ephemeral=True)
+        else:
+            await ready.response.send_message(message, ephemeral=True)
+
+    bid_view = DuelBidView(
+        challenge.ctx,
+        challenge.ctx.author,
+        challenge.opponent,
+        game_name=game_name,
+        challenger_bid=challenge.challenger_bid,
+        on_ready=on_ready,
+    )
+    await bid_view.open(interaction)
+    challenge.stop()
+    return True
+
+
+@asynccontextmanager
+async def board_start[T: ConnectFourGame | TicTacToeGame](
+    game: T,
+    source: str,
+    settle: Callable[[T, int | None], Awaitable[None]],
+    remove: Callable[[T], None],
+) -> AsyncIterator[None]:
+    """Fund a registered board and return both bids if startup fails."""
+    try:
+        if game.wager_stakes:
+            game.wager_ids = await game.controller.bot.currency.open_duel(
+                game.wager_stakes, source=source
+            )
+        yield
+    except (Exception, asyncio.CancelledError):
+        if game.view is not None:
+            game.view.stop()
+            game.view = None
+        try:
+            if game.wager_ids:
+                await settle(game, None)
+        finally:
+            remove(game)
+        raise
+
+
+class DuelBoardController:
+    """Common wager validation and Discord delivery for the two board games."""
+
+    bot: Fishie
+
+    def _board_stakes(
+        self, player_ids: tuple[int, int], stakes: tuple[int, int] | None
+    ) -> tuple[dict[int, int], int]:
+        if stakes is None:
+            return {}, 0
+        if len(stakes) != 2 or any(int(stake) <= 0 for stake in stakes):
+            raise ValueError("Player wagers must be positive.")
+        checker = getattr(
+            getattr(self.bot, "db_cache", None), "user_currency_tracking_enabled", None
+        )
+        if callable(checker) and not all(checker(player) for player in player_ids):
+            raise ValueError(
+                "Both players must have currency tracking enabled to place a bid."
+            )
+        # Older boards also retain the challenger's stake as a single value.
+        return {
+            int(player_ids[0]): int(stakes[0]),
+            int(player_ids[1]): int(stakes[1]),
+        }, int(stakes[0])
+
+    async def _send_or_edit(
+        self,
+        ctx: Context,
+        game: ConnectFourGame | TicTacToeGame,
+        view: discord.ui.LayoutView,
+        interaction: discord.Interaction | None,
+    ) -> None:
+        if interaction is None:
+            game.message = await ctx.send(
+                view=view, allowed_mentions=discord.AllowedMentions.none()
+            )
+        else:
+            game.message = await self._edit_interaction_view(interaction, view)
+
+    async def _edit_interaction_view(
+        self,
+        interaction: discord.Interaction,
+        view: discord.ui.LayoutView,
+    ) -> discord.Message | None:
+        """Edit a component response whether or not it was deferred."""
+
+        if not interaction.response.is_done():
+            await interaction.response.edit_message(
+                view=view, allowed_mentions=discord.AllowedMentions.none()
+            )
+            return interaction.message
+        if interaction.message is not None:
+            return await interaction.message.edit(
+                view=view, allowed_mentions=discord.AllowedMentions.none()
+            )
+        return await interaction.edit_original_response(
+            view=view, allowed_mentions=discord.AllowedMentions.none()
+        )

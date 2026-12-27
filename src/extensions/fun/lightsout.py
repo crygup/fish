@@ -37,13 +37,7 @@ def completion_payout(duration_seconds: float) -> int:
     if duration >= PAYOUT_DURATION:
         return MIN_PAYOUT
     span = STARTING_PAYOUT - MIN_PAYOUT
-    return max(
-        MIN_PAYOUT,
-        min(
-            STARTING_PAYOUT,
-            int(round(STARTING_PAYOUT - span * duration / PAYOUT_DURATION)),
-        ),
-    )
+    return round(STARTING_PAYOUT - span * duration / PAYOUT_DURATION)
 
 
 def affected_indices(index: int) -> tuple[int, ...]:
@@ -173,6 +167,8 @@ FinishCallback = Callable[[LightsOutGame, bool], Awaitable[None]]
 class LightsOutView(discord.ui.LayoutView):
     """Author-only Components V2 view containing the full 5x5 light board."""
 
+    expire_on_delete = True
+
     def __init__(
         self,
         game: LightsOutGame,
@@ -272,17 +268,15 @@ class LightsOutView(discord.ui.LayoutView):
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                     return
-                solved = self.game.press(index)
+                if self.game.press(index):
+                    self.stop()
+                    if self.on_finish is not None:
+                        await self.on_finish(self.game, False)
                 self.refresh()
                 await interaction.response.edit_message(
                     view=self,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
-
-            if solved:
-                self.stop()
-                if self.on_finish is not None:
-                    await self.on_finish(self.game, False)
 
         return callback
 
@@ -298,22 +292,23 @@ class LightsOutView(discord.ui.LayoutView):
             self.game.finished = True
             self.game.gave_up = True
             self.game.completed_duration = self.game.duration_seconds
+            self.stop()
+            if self.on_finish is not None:
+                await self.on_finish(self.game, True)
             self.refresh()
             await interaction.response.edit_message(
                 view=self,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        self.stop()
-        if self.on_finish is not None:
-            # A give-up is not a completed puzzle, so treat it like a timeout
-            # for persistence purposes.
-            await self.on_finish(self.game, True)
 
     async def on_timeout(self) -> None:
         async with self.game.lock:
             if self.game.finished:
                 return
             self.game.timeout()
+            self.stop()
+            if self.on_finish is not None:
+                await self.on_finish(self.game, True)
             self.refresh()
             if self.message is not None:
                 try:
@@ -323,9 +318,6 @@ class LightsOutView(discord.ui.LayoutView):
                     )
                 except discord.HTTPException:
                     pass
-        self.stop()
-        if self.on_finish is not None:
-            await self.on_finish(self.game, True)
 
 
 __all__ = (

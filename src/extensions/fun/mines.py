@@ -7,10 +7,12 @@ import random
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from math import comb
 from typing import TYPE_CHECKING, Awaitable, Callable
 
 import discord
 
+from .solo_wagers import timeout_wager
 from .tictactoe import EMPTY_CELL_LABEL
 
 if TYPE_CHECKING:
@@ -28,6 +30,18 @@ MINE_EMOJI = "💣"
 HIDDEN_EMOJI = EMPTY_CELL_LABEL
 
 FinishCallback = Callable[["MinesGame", str], Awaitable[None]]
+
+
+def mines_payout(stake: int, bombs: int, picks: int) -> int:
+    """Use the same whole-Coin odds for reservation limits and actual wins."""
+    percent = round(100 * (1 - HOUSE_EDGE))
+    return max(
+        1,
+        stake
+        * percent
+        * comb(CELL_COUNT, picks)
+        // (100 * comb(CELL_COUNT - bombs, picks)),
+    )
 
 
 @dataclass(slots=True)
@@ -111,7 +125,7 @@ class MinesGame:
         # matches the supplied examples: five mines pay about 1.21x, 1.53x,
         # and 1.96x after one, two, and three safe picks.
         self.multiplier = (1.0 - HOUSE_EDGE) / probability
-        self.payout = max(1, int(self.stake * self.multiplier))
+        self.payout = mines_payout(self.stake, self.bomb_count, self.picks)
 
     def reveal(self, index: int) -> str:
         """Reveal a tile and return ``safe``, ``mine``, or ``cleared``."""
@@ -157,6 +171,8 @@ class MinesGame:
 
 class MinesView(discord.ui.LayoutView):
     """Author-only 5×5 Mines board with a cash-out action."""
+
+    expire_on_delete = True
 
     def __init__(
         self,
@@ -284,15 +300,14 @@ class MinesView(discord.ui.LayoutView):
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                     return
-                self.refresh()
-                await interaction.response.edit_message(
-                    view=self,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            if outcome in {"mine", "cleared"}:
-                self.stop()
-                if self.on_finish is not None:
-                    await self.on_finish(self.game, outcome)
+                if outcome == "safe":
+                    self.refresh()
+                    await interaction.response.edit_message(
+                        view=self,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                    return
+            await self._finish(outcome, interaction)
 
         return callback
 
@@ -313,32 +328,24 @@ class MinesView(discord.ui.LayoutView):
                 )
                 return
             self.game.cash_out()
-            self.refresh()
-            await interaction.response.edit_message(
-                view=self,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        self.stop()
-        if self.on_finish is not None:
-            await self.on_finish(self.game, "cashout")
+        await self._finish("cashout", interaction)
 
     async def on_timeout(self) -> None:
-        async with self.game.lock:
-            if self.game.finished:
-                return
-            self.game.timeout()
-            self.refresh()
-            if self.message is not None:
-                try:
-                    await self.message.edit(
-                        view=self,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                except discord.HTTPException:
-                    pass
+        await timeout_wager(self)
+
+    async def _finish(self, outcome: str, interaction: discord.Interaction) -> None:
         self.stop()
         if self.on_finish is not None:
-            await self.on_finish(self.game, "timeout")
+            try:
+                await interaction.response.defer()
+            finally:
+                # The callback settles the wager and publishes the verified result.
+                await self.on_finish(self.game, outcome)
+            return
+        self.refresh()
+        await interaction.response.edit_message(
+            view=self, allowed_mentions=discord.AllowedMentions.none()
+        )
 
 
 __all__ = (

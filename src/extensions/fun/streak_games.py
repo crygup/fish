@@ -11,7 +11,7 @@ from typing import Awaitable, Callable, Literal
 
 import discord
 
-from core.currency import MAX_WAGER_PAYOUT
+from services.economy.games import MAX_WAGER_PAYOUT
 from utils.paths import FILES_ROOT
 
 GAME_TIMEOUT = 10 * 60
@@ -142,8 +142,41 @@ class StreakGame:
     view: discord.ui.LayoutView | None = field(default=None, repr=False)
 
 
+class WageredStreakGame(StreakGame):
+    # Keep the slots on each concrete dataclass to preserve constructor order.
+    __slots__ = ()
+    wager_id: int | None
+    stake: int
+    potential_payout: int
+    payout_limit: int
+    payout_capped: bool
+    cashed_out: bool
+    cash_out_error: str | None
+    _calculate_payout = staticmethod(calculate_wager_payout)
+
+    def __post_init__(self) -> None:
+        if self.has_wager:
+            if self.stake <= 0:
+                raise ValueError("A wager stake must be positive.")
+            if self.payout_limit < self.stake:
+                raise ValueError("The payout limit cannot be lower than the stake.")
+            self.potential_payout = self.stake
+
+    @property
+    def has_wager(self) -> bool:
+        return self.wager_id is not None
+
+    def _increase_payout(self) -> None:
+        if not self.has_wager or self.payout_capped:
+            return
+        payout = self._calculate_payout(self.stake, self.streak, self.payout_limit)
+        self.potential_payout = min(payout, self.payout_limit)
+        self.payout_capped = payout >= self.payout_limit
+
+
 @dataclass(slots=True)
-class HigherOrLowerGame(StreakGame):
+class HigherOrLowerGame(WageredStreakGame):
+    _calculate_payout = staticmethod(calculate_constant_wager_payout)
     deck: tuple[PlayingCard, ...] = field(default_factory=quarter_size_cards)
     rng: random.Random | random.SystemRandom = field(
         default_factory=random.SystemRandom, repr=False
@@ -161,30 +194,7 @@ class HigherOrLowerGame(StreakGame):
 
     def __post_init__(self) -> None:
         self.current_card = self.rng.choice(self.deck)
-        if self.wager_id is not None:
-            if self.stake <= 0:
-                raise ValueError("A wager stake must be positive.")
-            if self.payout_limit < self.stake:
-                raise ValueError("The payout limit cannot be lower than the stake.")
-            self.potential_payout = self.stake
-
-    @property
-    def has_wager(self) -> bool:
-        return self.wager_id is not None
-
-    def _increase_payout(self) -> None:
-        """Apply a 1.2x multiplier for every successful prediction."""
-
-        if not self.has_wager or self.payout_capped:
-            return
-        payout = calculate_constant_wager_payout(
-            self.stake, self.streak, self.payout_limit
-        )
-        if payout >= self.payout_limit:
-            self.potential_payout = self.payout_limit
-            self.payout_capped = True
-        else:
-            self.potential_payout = payout
+        WageredStreakGame.__post_init__(self)
 
     def guess(self, choice: CardGuess) -> bool:
         """Reveal a different-rank card and return whether the guess was right."""
@@ -218,7 +228,7 @@ class HigherOrLowerGame(StreakGame):
 
 
 @dataclass(slots=True)
-class HeadsOrTailsGame(StreakGame):
+class HeadsOrTailsGame(WageredStreakGame):
     rng: random.Random | random.SystemRandom = field(
         default_factory=random.SystemRandom, repr=False
     )
@@ -231,28 +241,6 @@ class HeadsOrTailsGame(StreakGame):
     payout_capped: bool = False
     cashed_out: bool = False
     cash_out_error: str | None = None
-
-    def __post_init__(self) -> None:
-        if self.wager_id is not None:
-            if self.stake <= 0:
-                raise ValueError("A wager stake must be positive.")
-            if self.payout_limit < self.stake:
-                raise ValueError("The payout limit cannot be lower than the stake.")
-            self.potential_payout = self.stake
-
-    @property
-    def has_wager(self) -> bool:
-        return self.wager_id is not None
-
-    def _increase_payout(self) -> None:
-        if not self.has_wager or self.payout_capped:
-            return
-        payout = calculate_wager_payout(self.stake, self.streak, self.payout_limit)
-        if payout >= self.payout_limit:
-            self.potential_payout = self.payout_limit
-            self.payout_capped = True
-        else:
-            self.potential_payout = payout
 
     def restart(self) -> None:
         """Reset the game for a new streak after a loss."""
@@ -278,7 +266,7 @@ class HeadsOrTailsGame(StreakGame):
 
 
 @dataclass(slots=True)
-class RockPaperScissorsGame(StreakGame):
+class RockPaperScissorsGame(WageredStreakGame):
     always_win: bool = False
     rng: random.Random | random.SystemRandom = field(
         default_factory=random.SystemRandom, repr=False
@@ -294,28 +282,6 @@ class RockPaperScissorsGame(StreakGame):
     cashed_out: bool = False
     cash_out_error: str | None = None
 
-    def __post_init__(self) -> None:
-        if self.wager_id is not None:
-            if self.stake <= 0:
-                raise ValueError("A wager stake must be positive.")
-            if self.payout_limit < self.stake:
-                raise ValueError("The payout limit cannot be lower than the stake.")
-            self.potential_payout = self.stake
-
-    @property
-    def has_wager(self) -> bool:
-        return self.wager_id is not None
-
-    def _increase_payout(self) -> None:
-        if self.wager_id is None or self.payout_capped:
-            return
-        payout = calculate_wager_payout(self.stake, self.streak, self.payout_limit)
-        if payout >= self.payout_limit:
-            self.potential_payout = self.payout_limit
-            self.payout_capped = True
-        else:
-            self.potential_payout = payout
-
     def guess(self, choice: RPSChoice) -> RPSOutcome:
         if self.finished:
             return "loss"
@@ -325,11 +291,7 @@ class RockPaperScissorsGame(StreakGame):
             bot_choice = self.rng.choice(("rock", "paper", "scissors"))
         if choice == bot_choice:
             outcome: RPSOutcome = "draw"
-        elif (choice, bot_choice) in {
-            ("rock", "scissors"),
-            ("paper", "rock"),
-            ("scissors", "paper"),
-        }:
+        elif RPS_LOSING_CHOICE.get(choice) == bot_choice:
             outcome = "win"
             self.streak += 1
             self._increase_payout()
@@ -342,7 +304,48 @@ class RockPaperScissorsGame(StreakGame):
         return outcome
 
 
+async def _finish_streak(
+    view: HigherOrLowerView | HeadsOrTailsView | RockPaperScissorsWagerView,
+    interaction: discord.Interaction | None = None,
+) -> None:
+    """Finalize under the game lock, before rendering the terminal board."""
+    game = view.game
+    if interaction is None:
+        if game.finished:
+            return
+        game.finished = True
+        game.timed_out = True
+    if game.timed_out or game.has_wager or not isinstance(view, HeadsOrTailsView):
+        view.stop()
+    try:
+        if interaction is not None:
+            await interaction.response.defer()
+    finally:
+        if view.on_finish is not None:
+            await view.on_finish(game, game.timed_out)
+    view.refresh()
+    if interaction is not None:
+        if isinstance(view, HigherOrLowerView):
+            await interaction.edit_original_response(
+                view=view,
+                attachments=[view.card_file()],
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        else:
+            await interaction.edit_original_response(
+                view=view, allowed_mentions=discord.AllowedMentions.none()
+            )
+    elif view.message is not None:
+        try:
+            await view.message.edit(
+                view=view, allowed_mentions=discord.AllowedMentions.none()
+            )
+        except discord.HTTPException:
+            pass
+
+
 class HigherOrLowerView(discord.ui.LayoutView):
+    expire_on_delete = True
     filename = "higher-or-lower.png"
 
     def __init__(
@@ -462,18 +465,17 @@ class HigherOrLowerView(discord.ui.LayoutView):
                 )
                 return
             correct = self.game.guess(choice)
+            if not correct:
+                await _finish_streak(self, interaction)
+                return
             self.refresh()
             await interaction.response.edit_message(
                 view=self,
                 attachments=[self.card_file()],
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        if correct and self.on_progress is not None:
+        if self.on_progress is not None:
             await self.on_progress(self.game)
-        if not correct:
-            self.stop()
-            if self.on_finish is not None:
-                await self.on_finish(self.game, False)
 
     async def _higher(self, interaction: discord.Interaction) -> None:
         await self._guess(interaction, "higher")
@@ -510,35 +512,16 @@ class HigherOrLowerView(discord.ui.LayoutView):
                 return
             self.game.cashed_out = True
             self.game.finished = True
-            self.refresh()
-            await interaction.response.edit_message(
-                view=self,
-                attachments=[self.card_file()],
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        self.stop()
-        if self.on_finish is not None:
-            await self.on_finish(self.game, False)
+            await _finish_streak(self, interaction)
 
     async def on_timeout(self) -> None:
         async with self.game.lock:
-            if self.game.finished:
-                return
-            self.game.finished = True
-            self.game.timed_out = True
-            self.refresh()
-            if self.message is not None:
-                try:
-                    await self.message.edit(
-                        view=self, allowed_mentions=discord.AllowedMentions.none()
-                    )
-                except discord.HTTPException:
-                    pass
-        if self.on_finish is not None:
-            await self.on_finish(self.game, True)
+            await _finish_streak(self)
 
 
 class HeadsOrTailsView(discord.ui.LayoutView):
+    expire_on_delete = True
+
     def __init__(
         self,
         game: HeadsOrTailsGame,
@@ -629,7 +612,7 @@ class HeadsOrTailsView(discord.ui.LayoutView):
         self.heads.disabled = self.game.finished
         self.tails.disabled = self.game.finished
         self.cash_out.disabled = self.game.finished
-        self.restart.disabled = not self.game.finished
+        self.restart.disabled = self.game.timed_out or not self.game.finished
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.game.user_id:
@@ -653,15 +636,15 @@ class HeadsOrTailsView(discord.ui.LayoutView):
                 )
                 return
             correct = self.game.guess(choice)
+            if not correct:
+                await _finish_streak(self, interaction)
+                return
             self.refresh()
             await interaction.response.edit_message(
                 view=self, allowed_mentions=discord.AllowedMentions.none()
             )
-        if correct and self.on_progress is not None:
+        if self.on_progress is not None:
             await self.on_progress(self.game)
-        if not correct:
-            if self.on_finish is not None:
-                await self.on_finish(self.game, False)
 
     async def _heads(self, interaction: discord.Interaction) -> None:
         await self._guess(interaction, "heads")
@@ -690,16 +673,15 @@ class HeadsOrTailsView(discord.ui.LayoutView):
                 return
             self.game.cashed_out = True
             self.game.finished = True
-            self.refresh()
-            await interaction.response.edit_message(
-                view=self, allowed_mentions=discord.AllowedMentions.none()
-            )
-        self.stop()
-        if self.on_finish is not None:
-            await self.on_finish(self.game, False)
+            await _finish_streak(self, interaction)
 
     async def _restart(self, interaction: discord.Interaction) -> None:
         async with self.game.lock:
+            if self.game.has_wager or self.is_finished():
+                await interaction.response.send_message(
+                    "This Heads or Tails game cannot be restarted.", ephemeral=True
+                )
+                return
             if not self.game.finished:
                 await interaction.response.send_message(
                     "This Heads or Tails game is still in progress.",
@@ -723,23 +705,12 @@ class HeadsOrTailsView(discord.ui.LayoutView):
 
     async def on_timeout(self) -> None:
         async with self.game.lock:
-            if self.game.finished:
-                return
-            self.game.finished = True
-            self.game.timed_out = True
-            self.refresh()
-            if self.message is not None:
-                try:
-                    await self.message.edit(
-                        view=self, allowed_mentions=discord.AllowedMentions.none()
-                    )
-                except discord.HTTPException:
-                    pass
-        if self.on_finish is not None:
-            await self.on_finish(self.game, True)
+            await _finish_streak(self)
 
 
 class RockPaperScissorsWagerView(discord.ui.LayoutView):
+    expire_on_delete = True
+
     def __init__(
         self,
         game: RockPaperScissorsGame,
@@ -839,12 +810,9 @@ class RockPaperScissorsWagerView(discord.ui.LayoutView):
 
     def refresh(self) -> None:
         self.display.content = self._text()
-        for button in (self.rock, self.paper, self.scissors, self.cash_out):
+        for button in (self.rock, self.paper, self.scissors):
             button.disabled = self.game.finished
-        # A wager cannot be cashed out before the player has made at least
-        # one move.  A draw still counts as a move (and leaves the game
-        # active), while an untouched game must keep the cash-out action
-        # unavailable.
+        # A first-round draw counts as a move even with a zero streak.
         self.cash_out.disabled = self.game.finished or self.game.last_choice is None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -869,16 +837,15 @@ class RockPaperScissorsWagerView(discord.ui.LayoutView):
                 )
                 return
             outcome = self.game.guess(choice)
+            if outcome == "loss":
+                await _finish_streak(self, interaction)
+                return
             self.refresh()
             await interaction.response.edit_message(
                 view=self, allowed_mentions=discord.AllowedMentions.none()
             )
         if outcome == "win" and self.on_progress is not None:
             await self.on_progress(self.game)
-        if outcome == "loss":
-            self.stop()
-            if self.on_finish is not None:
-                await self.on_finish(self.game, False)
 
     async def _rock(self, interaction: discord.Interaction) -> None:
         await self._guess(interaction, "rock")
@@ -919,27 +886,8 @@ class RockPaperScissorsWagerView(discord.ui.LayoutView):
                 return
             self.game.cashed_out = True
             self.game.finished = True
-            self.refresh()
-            await interaction.response.edit_message(
-                view=self, allowed_mentions=discord.AllowedMentions.none()
-            )
-        self.stop()
-        if self.on_finish is not None:
-            await self.on_finish(self.game, False)
+            await _finish_streak(self, interaction)
 
     async def on_timeout(self) -> None:
         async with self.game.lock:
-            if self.game.finished:
-                return
-            self.game.finished = True
-            self.game.timed_out = True
-            self.refresh()
-            if self.message is not None:
-                try:
-                    await self.message.edit(
-                        view=self, allowed_mentions=discord.AllowedMentions.none()
-                    )
-                except discord.HTTPException:
-                    pass
-        if self.on_finish is not None:
-            await self.on_finish(self.game, True)
+            await _finish_streak(self)

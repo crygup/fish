@@ -112,11 +112,8 @@ USER_FLAGS: dict[object, str] = {}
 _USER_BADGES_MTIME_NS: int | None = None
 
 
-def reload_user_badges() -> dict[str, Any]:
-    """Refresh the in-memory compatibility map after a file edit."""
-
+def _publish_user_badges(document: dict[str, Any]) -> dict[str, Any]:
     global _USER_BADGES_MTIME_NS
-    document = load_user_badges_document()
     USER_BADGES_DOCUMENT.clear()
     USER_BADGES_DOCUMENT.update(document)
     USER_FLAGS.clear()
@@ -126,6 +123,11 @@ def reload_user_badges() -> dict[str, Any]:
     except OSError:
         _USER_BADGES_MTIME_NS = None
     return USER_BADGES_DOCUMENT
+
+
+def reload_user_badges() -> dict[str, Any]:
+    """Refresh the in-memory compatibility map after a file edit."""
+    return _publish_user_badges(load_user_badges_document())
 
 
 def refresh_user_badges() -> dict[str, Any]:
@@ -156,15 +158,7 @@ def save_user_badges_document(document: dict[str, Any]) -> None:
         encoding="utf-8",
     )
     temporary.replace(USER_BADGES_PATH)
-    USER_BADGES_DOCUMENT.clear()
-    USER_BADGES_DOCUMENT.update(normalized)
-    USER_FLAGS.clear()
-    USER_FLAGS.update(_flatten_user_badges(normalized))
-    global _USER_BADGES_MTIME_NS
-    try:
-        _USER_BADGES_MTIME_NS = USER_BADGES_PATH.stat().st_mtime_ns
-    except OSError:
-        _USER_BADGES_MTIME_NS = None
+    _publish_user_badges(normalized)
 
 
 def get_user_badge(user_id: int) -> dict[str, Any] | None:
@@ -273,15 +267,6 @@ lastfm_period = {
 base_header = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/111.0.0.0 Safari/537.36"
 }
-
-
-@dataclass()
-class GoogleImageData:
-    image_url: str
-    url: str
-    snippet: str
-    query: str
-    author: discord.User | discord.Member
 
 
 @dataclass()

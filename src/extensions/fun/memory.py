@@ -221,9 +221,6 @@ class MemoryView(discord.ui.View):
             button.disabled = (
                 self.game.finished or index in self.game.matched or self.game.resolving
             )
-        if self.game.finished:
-            for button in self.buttons:
-                button.disabled = True
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.game.user_id:
@@ -238,9 +235,6 @@ class MemoryView(discord.ui.View):
     def _callback(self, index: int):
         async def callback(interaction: discord.Interaction) -> None:
             async with self._lock:
-                if self.game.finished or self.game.resolving:
-                    await interaction.response.defer()
-                    return
                 previous = self.game.first
                 result = self.game.select(index)
                 if result == "ignored":

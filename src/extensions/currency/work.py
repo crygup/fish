@@ -9,18 +9,21 @@ than once.
 from __future__ import annotations
 
 import asyncio
+from functools import lru_cache
 from typing import Awaitable, Callable
 
 import discord
 
+from extensions.fun.minigames import WORD_GAME_WORD_LIST_PATH
 from extensions.fun.wordle import (
+    WORDLE_PATH,
+    WORDLE_WORDS,
     WordleBoardView,
     WordleGame,
     message_guess,
 )
-from utils.paths import FILES_ROOT
 
-WORK_WORDLE_PATH = FILES_ROOT / "data" / "wordle.txt"
+WORK_WORDLE_PATH = WORDLE_PATH
 _FALLBACK_WORDLE_WORDS = (
     "apple",
     "beach",
@@ -35,28 +38,41 @@ _FALLBACK_WORDLE_WORDS = (
     "river",
     "stone",
 )
-
-
-def _load_wordle_words() -> tuple[str, ...]:
-    try:
-        lines = WORK_WORDLE_PATH.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        lines = []
-    words = tuple(
-        dict.fromkeys(
-            word.strip().casefold()
-            for word in lines
-            if len(word.strip()) == 5 and word.strip().isalpha()
-        )
-    )
-    return words or _FALLBACK_WORDLE_WORDS
-
-
-WORK_WORDLE_WORDS = _load_wordle_words()
+WORK_WORDLE_WORDS = WORDLE_WORDS or _FALLBACK_WORDLE_WORDS
 
 
 WorkFinish = Callable[[bool], Awaitable[None]]
 WorkClick = Callable[[], Awaitable[int | None]]
+
+
+@lru_cache(maxsize=1)
+def _load_work_words(_version: tuple[int, int, int]) -> tuple[str, ...]:
+    lines = WORD_GAME_WORD_LIST_PATH.read_text(encoding="utf-8").splitlines()
+    words = (line.strip() for line in lines)
+    return tuple(
+        dict.fromkeys(word.casefold() for word in words if 5 <= len(word) <= 6 and word.isalpha())
+    )
+
+
+def work_easy_words() -> tuple[str, ...]:
+    """Reuse the 5–6 letter pool until the shared dictionary changes."""
+    try:
+        info = WORD_GAME_WORD_LIST_PATH.stat()
+        words = _load_work_words((info.st_ino, info.st_mtime_ns, info.st_size))
+    except OSError:
+        words = ()
+    return words or _FALLBACK_WORDLE_WORDS
+
+
+async def _check_work_owner(interaction: discord.Interaction, user_id: int) -> bool:
+    if interaction.user.id == user_id:
+        return True
+    await interaction.response.send_message(
+        "This work task belongs to another user.",
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+    return False
 
 
 class WorkMathModal(discord.ui.Modal, title="Solve the math task"):
@@ -113,14 +129,7 @@ class WorkMathView(discord.ui.View):
         self.add_item(self.answer_button)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.user_id:
-            return True
-        await interaction.response.send_message(
-            "This work task belongs to another user.",
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        return False
+        return await _check_work_owner(interaction, self.user_id)
 
     async def _open_modal(self, interaction: discord.Interaction) -> None:
         if self.finished:
@@ -270,14 +279,7 @@ class WorkClickView(discord.ui.LayoutView):
         return f"## Click\n**Global clicks:** {self.total:,}"
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.user_id:
-            return True
-        await interaction.response.send_message(
-            "This work task belongs to another user.",
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        return False
+        return await _check_work_owner(interaction, self.user_id)
 
     async def _click(self, interaction: discord.Interaction) -> None:
         async with self.lock:
@@ -445,6 +447,7 @@ class WorkWordleView(WordleBoardView):
 
 
 __all__ = [
+    "work_easy_words",
     "WorkClickView",
     "WorkMathView",
     "WorkWordleView",

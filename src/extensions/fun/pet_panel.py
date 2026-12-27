@@ -11,7 +11,7 @@ import asyncpg
 import discord
 from discord.ext import commands
 
-from core.currency import next_claim_reset
+from services.economy.rewards import next_claim_reset
 from utils.views import MessageCard
 
 from . import pet_bond as bond
@@ -338,10 +338,8 @@ async def rewards(ctx: Context, pair: asyncpg.Record, query: str = "") -> Messag
             )
 
             async def submit(answer: str) -> MessageCard:
-                if answer == "no":
-                    return await rewards(ctx, await refresh(ctx, pair))
                 current = await refresh(ctx, pair)
-                return await rewards(ctx, current, value)
+                return await rewards(ctx, current, "" if answer == "no" else value)
 
             confirm.buttons([("yes", "Redeem"), ("no", "Back")], submit)
             return confirm

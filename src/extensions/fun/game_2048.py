@@ -12,17 +12,13 @@ import asyncio
 import random
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from io import BytesIO
-from pathlib import Path
-from typing import TYPE_CHECKING, Awaitable, Callable, Literal
+from typing import Awaitable, Callable, Literal
 
 import cv2
 import discord
 import numpy as np
-
-if TYPE_CHECKING:
-    from extensions.context import Context
-
 
 BOARD_SIZE = 4
 MOVE_TIMEOUT = 10 * 60
@@ -317,13 +313,10 @@ def render_2048(
                 cv2.LINE_AA,
             )
 
-    output = BytesIO()
     encoded, data = cv2.imencode(".png", image)
     if not encoded:
         raise RuntimeError("Could not render the 2048 board.")
-    output.write(data.tobytes())
-    output.seek(0)
-    return output
+    return BytesIO(data.tobytes())
 
 
 FinishCallback = Callable[[Game2048, bool], Awaitable[None]]
@@ -360,10 +353,10 @@ class TwentyFortyEightView(discord.ui.LayoutView):
         self.up = discord.ui.Button(label="∧", style=discord.ButtonStyle.secondary)
         self.down = discord.ui.Button(label="∨", style=discord.ButtonStyle.secondary)
         self.right = discord.ui.Button(label=">", style=discord.ButtonStyle.secondary)
-        self.left.callback = self._left
-        self.up.callback = self._up
-        self.down.callback = self._down
-        self.right.callback = self._right
+        self.left.callback = partial(self._move, direction="left")
+        self.up.callback = partial(self._move, direction="up")
+        self.down.callback = partial(self._move, direction="down")
+        self.right.callback = partial(self._move, direction="right")
         self.give_up = discord.ui.Button(
             label="Give up", style=discord.ButtonStyle.secondary
         )
@@ -442,18 +435,6 @@ class TwentyFortyEightView(discord.ui.LayoutView):
             if self.on_finish is not None:
                 await self.on_finish(self.game, False)
 
-    async def _left(self, interaction: discord.Interaction) -> None:
-        await self._move(interaction, "left")
-
-    async def _up(self, interaction: discord.Interaction) -> None:
-        await self._move(interaction, "up")
-
-    async def _down(self, interaction: discord.Interaction) -> None:
-        await self._move(interaction, "down")
-
-    async def _right(self, interaction: discord.Interaction) -> None:
-        await self._move(interaction, "right")
-
     async def _give_up(self, interaction: discord.Interaction) -> None:
         async with self.game.lock:
             if self.game.finished:
@@ -491,6 +472,4 @@ class TwentyFortyEightView(discord.ui.LayoutView):
             await self.on_finish(self.game, True)
 
 
-# A short alias is useful for callers that do not want to spell out the game
-# name, while keeping the descriptive class available to type checkers.
 Game2048View = TwentyFortyEightView

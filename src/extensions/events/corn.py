@@ -7,8 +7,7 @@ from cachetools import TTLCache
 from discord.ext import commands
 
 from core import Cog, is_operational_guild
-from core.badges import schedule_stat_badge_refresh
-from core.handoff import is_legacy_instance
+from services.economy.badges import schedule_stat_badge_refresh
 
 if TYPE_CHECKING:
     from core import Fishie
@@ -69,15 +68,10 @@ SPECIAL_REACTION_UNICODE_EMOJIS = frozenset(
     if not emoji.startswith("<")
 )
 SPECIAL_REACTION_CUSTOM_EMOJI_IDS = frozenset(
-    {
-        860930737951997972,
-        1162178612393410641,
-        1540437439561076927,
-        1431002655706316924,
-        993455027706396712,
-        895007496568188928,
-        1448274411504271443,
-    }
+    int(emoji.rsplit(":", 1)[1].removesuffix(">"))
+    for group in SPECIAL_REACTION_GROUPS
+    for emoji in group
+    if emoji.startswith("<")
 )
 
 
@@ -111,7 +105,7 @@ class CornReacts(Cog):
 
     @commands.Cog.listener("on_raw_reaction_add")
     async def on_corn_react(self, payload: discord.RawReactionActionEvent) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(payload):
             return

@@ -10,23 +10,36 @@ from __future__ import annotations
 
 import asyncio
 import random
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
 import discord
 from discord.ext import commands
 
-from core.currency import EVERYTHING_AMOUNT, CoinAmountError, parse_coin_amount
 from extensions.fun.bot_participants import bot_names, bot_wagers
-from utils import get_or_fetch_user
+from services.economy.games import LOBBY_SEATS
+
+from .race import (
+    bids_ready,
+    change_bid,
+    credit_lobby,
+    lobby_rankings,
+    parse_bid_edit,
+    participant_name,
+    refund_lobby,
+    reserve_bid,
+    resolve_lobby_bid,
+)
 
 if TYPE_CHECKING:
     from core import Fishie
     from extensions.context import Context
 
 
-LUCKY_ROLL_MAX_PLAYERS = 6
+LUCKY_ROLL_MAX_PLAYERS = LOBBY_SEATS["luckyroll"]
 # The host is allowed to play alone; the remaining slots are filled with
 # virtual opponents when the lobby starts.
 LUCKY_ROLL_MIN_HUMANS = 1
@@ -47,12 +60,6 @@ LUCKY_ROLL_DEFAULT_BID = 100
 _DICE = ("1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣")
 
 
-def _safe_name(user: object) -> str:
-    return str(
-        getattr(user, "name", None) or getattr(user, "display_name", None) or "User"
-    )
-
-
 @dataclass(slots=True)
 class LuckyRollParticipant:
     user_id: int
@@ -64,7 +71,8 @@ class LuckyRollParticipant:
     final_roll: int | None = None
     stopped: bool = False
     eliminated: bool = False
-    winner: bool = False
+    wager_id: int | None = None
+    pending_bid: int | None = None
 
     @property
     def display_wager(self) -> int:
@@ -86,12 +94,13 @@ class LuckyRollGame:
     finished: bool = False
     cancelled: bool = False
     cancel_reason: str | None = None
-    failed: bool = False
     rolling_again: bool = False
     round_number: int = 0
     pool: int = 0
     winner: LuckyRollParticipant | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    settled: bool = False
+    payout_pending: Callable[[], Awaitable[None]] | None = None
 
 
 def _participant_lines(game: LuckyRollGame) -> list[str]:
@@ -157,12 +166,10 @@ class LuckyRollView(discord.ui.LayoutView):
             reason = self.game.cancel_reason or "The game was cancelled."
             return f"## Lucky roll\n{reason}"
         if self.game.finished:
+            if self.game.payout_pending is not None:
+                return "## Lucky Roll\nWinner payout not confirmed. Retry the game command to check it."
             if self.game.winner is None:
-                return (
-                    "## Lucky roll\n"
-                    "The rolls ended without a human winner.\n"
-                    f"Total payout: **{self.game.pool:,} Coins**"
-                )
+                return "## Lucky roll\nThe rolls ended without a human winner."
             winner = discord.utils.escape_markdown(self.game.winner.name)
             winner_roll = self.game.winner.final_roll or 1
             return (
@@ -279,29 +286,11 @@ class LuckyRollBidModal(discord.ui.Modal, title="Edit Lucky Roll bid"):
         self.bid.default = str(current_bid)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        try:
-            parsed = parse_coin_amount(str(self.bid.value))
-            if parsed == EVERYTHING_AMOUNT:
-                raise CoinAmountError(
-                    "Use a numeric bid here; use the command with `everything` "
-                    "to confirm bidding your full wallet."
-                )
-            amount = int(parsed)
-        except CoinAmountError as error:
-            await interaction.response.send_message(
-                str(error),
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        if amount < LUCKY_ROLL_MIN_BID:
-            await interaction.response.send_message(
-                "Bids must be at least 10 Coins.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        await self.cog._edit_luckyroll_bid(interaction, self.game, amount)
+        amount = await parse_bid_edit(
+            interaction, str(self.bid.value), LUCKY_ROLL_MIN_BID
+        )
+        if amount is not None:
+            await self.cog._edit_luckyroll_bid(interaction, self.game, amount)
 
 
 class LuckyRollCommands:
@@ -333,90 +322,89 @@ class LuckyRollCommands:
             (p for p in game.players if p.user_id == user_id and not p.is_bot), None
         )
 
-    async def _reserve_luckyroll_wager(self, user_id: int, amount: int) -> bool:
-        try:
-            await self.bot.currency.debit(user_id, amount, "luckyroll_wager")
-        except Exception:
-            return False
-        return True
-
-    async def _refund_luckyroll_wager(self, user_id: int, amount: int) -> bool:
-        try:
-            await self.bot.currency.credit(user_id, amount, "luckyroll_refund")
-            return True
-        except Exception:
-            self.bot.logger.exception("Failed to refund Lucky Roll wager")
-            return False
-
     async def _start_luckyroll(self, ctx: Context, amount: object | None) -> None:
         if not await cast(Any, self)._require_currency_tracking(ctx):
             return
         channel_id = int(ctx.channel.id)
         current = self._luckyroll_games.get(channel_id)
-        if current is not None and not current.finished and not current.cancelled:
+        if current is not None and (
+            (not current.finished and not current.cancelled)
+            or (current.roll_task is not None and not current.roll_task.done())
+        ):
             await ctx.send(
                 "There is already a Lucky Roll game in this channel.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        resolver = getattr(self, "_resolve_coin_amount", None)
-        if callable(resolver):
-            bid, stop = await cast(Any, resolver)(
-                ctx,
-                amount,
-                default=LUCKY_ROLL_DEFAULT_BID,
-                minimum=LUCKY_ROLL_MIN_BID,
-            )
-            if stop or bid is None:
-                return
-        else:
-            try:
-                from core.currency import CoinAmountError, parse_coin_amount
-
-                parsed = parse_coin_amount(
-                    LUCKY_ROLL_DEFAULT_BID if amount is None else amount
-                )
-                if isinstance(parsed, str):
-                    raise CoinAmountError("A wallet is required for everything.")
-                bid = int(parsed)
-            except (CoinAmountError, TypeError, ValueError):
+        if current is not None and (
+            current.payout_pending
+            or current.cancelled
+            and any(p.wager for p in current.players if not p.is_bot)
+        ):
+            if await refund_lobby(self.bot, current):
                 await ctx.send(
-                    "Enter a valid Coin wager.",
-                    allowed_mentions=discord.AllowedMentions.none(),
+                    "The previous payment is confirmed. Run the command again for a new game."
                 )
-                return
+            else:
+                await ctx.send(
+                    "The previous payment is still pending. Please try again later."
+                )
+            return
+        bid = await resolve_lobby_bid(
+            self,
+            ctx,
+            amount,
+            default=LUCKY_ROLL_DEFAULT_BID,
+            minimum=LUCKY_ROLL_MIN_BID,
+        )
+        if bid is None:
+            return
         if bid < LUCKY_ROLL_MIN_BID:
             await ctx.send(
                 f"Bids must be at least {LUCKY_ROLL_MIN_BID:,} Coins.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        if not await self._reserve_luckyroll_wager(ctx.author.id, bid):
-            await ctx.send(
-                "You do not have enough Coins for that bid.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+        # The amount prompt can yield to another lobby or a cog unload.
+        if getattr(self, "_lobbies_closed", False):
             return
-        participant = LuckyRollParticipant(ctx.author.id, _safe_name(ctx.author), bid)
+        if self._luckyroll_games.get(channel_id) is not current:
+            await ctx.send("The lobby changed. Please try again.")
+            return
+        participant = LuckyRollParticipant(
+            ctx.author.id, participant_name(ctx.author), bid
+        )
         game = LuckyRollGame(
-            ctx,
-            ctx.author.id,
-            channel_id,
-            ctx.guild.id if ctx.guild else None,
-            players=[participant],
+            ctx, ctx.author.id, channel_id, ctx.guild.id if ctx.guild else None
         )
         self._luckyroll_games[channel_id] = game
-        view = LuckyRollView(self, game)
-        game.view = view
         try:
-            game.message = await ctx.send(
-                view=view, allowed_mentions=discord.AllowedMentions.none()
-            )
-        except Exception:
-            self._luckyroll_games.pop(channel_id, None)
-            await self._refund_luckyroll_wager(ctx.author.id, bid)
+            async with game.lock:
+                error = await reserve_bid(self.bot, game, participant, "luckyroll")
+                if error:
+                    if self._luckyroll_games.get(channel_id) is game:
+                        self._luckyroll_games.pop(channel_id)
+                    await ctx.send(
+                        error,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                    return
+                game.players.append(participant)
+                if game.cancelled:
+                    return
+                game.view = LuckyRollView(self, game)
+                game.message = await ctx.send(
+                    view=game.view, allowed_mentions=discord.AllowedMentions.none()
+                )
+                if not game.cancelled:
+                    game.lobby_task = asyncio.create_task(
+                        self._luckyroll_lobby_timer(game)
+                    )
+        except (Exception, asyncio.CancelledError):
+            refunded = await refund_lobby(self.bot, game)
+            if refunded and self._luckyroll_games.get(channel_id) is game:
+                self._luckyroll_games.pop(channel_id)
             raise
-        game.lobby_task = asyncio.create_task(self._luckyroll_lobby_timer(game))
 
     async def _luckyroll_lobby_timer(self, game: LuckyRollGame) -> None:
         try:
@@ -426,6 +414,8 @@ class LuckyRollCommands:
             return
         except Exception:
             self.bot.logger.exception("Failed to start Lucky Roll lobby")
+            if not game.started:
+                await refund_lobby(self.bot, game)
 
     async def _join_luckyroll(
         self, interaction: discord.Interaction, game: LuckyRollGame
@@ -452,22 +442,20 @@ class LuckyRollCommands:
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
-            if not await self._reserve_luckyroll_wager(
-                interaction.user.id, LUCKY_ROLL_DEFAULT_BID
-            ):
+            participant = LuckyRollParticipant(
+                interaction.user.id,
+                participant_name(interaction.user),
+                LUCKY_ROLL_DEFAULT_BID,
+            )
+            error = await reserve_bid(self.bot, game, participant, "luckyroll")
+            if error:
                 await interaction.response.send_message(
-                    "You do not have enough Coins to join.",
+                    error,
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
-            game.players.append(
-                LuckyRollParticipant(
-                    interaction.user.id,
-                    _safe_name(interaction.user),
-                    LUCKY_ROLL_DEFAULT_BID,
-                )
-            )
+            game.players.append(participant)
             if game.view is not None:
                 game.view.refresh()
             await interaction.response.edit_message(
@@ -493,26 +481,10 @@ class LuckyRollCommands:
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
-            difference = amount - participant.wager
-            if difference > 0 and not await self._reserve_luckyroll_wager(
-                participant.user_id, difference
-            ):
-                await interaction.response.send_message(
-                    "You do not have enough Coins for that bid.",
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+            error = await change_bid(self.bot, participant, amount)
+            if error:
+                await interaction.response.send_message(error, ephemeral=True)
                 return
-            if difference < 0 and not await self._refund_luckyroll_wager(
-                participant.user_id, -difference
-            ):
-                await interaction.response.send_message(
-                    "I couldn't update your bid right now. Please try again.",
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            participant.wager = amount
             if game.view is not None:
                 game.view.refresh()
             await interaction.response.edit_message(
@@ -538,11 +510,17 @@ class LuckyRollCommands:
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
+            if await change_bid(self.bot, participant, 0):
+                await interaction.response.send_message(
+                    "I couldn't refund your bid. You're still in the lobby.",
+                    ephemeral=True,
+                )
+                return
             game.players.remove(participant)
-            await self._refund_luckyroll_wager(participant.user_id, participant.wager)
             if not game.players:
                 game.cancelled = True
-                self._luckyroll_games.pop(game.channel_id, None)
+                if self._luckyroll_games.get(game.channel_id) is game:
+                    self._luckyroll_games.pop(game.channel_id)
                 if game.lobby_task is not None:
                     game.lobby_task.cancel()
             if game.view is not None:
@@ -563,16 +541,18 @@ class LuckyRollCommands:
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                 return
+            if not await bids_ready(self.bot, game):
+                if interaction and not interaction.response.is_done():
+                    await interaction.response.send_message(
+                        "The lobby closed because a refund was pending.", ephemeral=True
+                    )
+                return
             human_count = sum(not p.is_bot for p in game.players)
             if human_count < LUCKY_ROLL_MIN_HUMANS:
                 game.cancelled = True
                 game.cancel_reason = "Lucky Roll needs at least 1 player."
-                for participant in game.players:
-                    if not participant.is_bot:
-                        await self._refund_luckyroll_wager(
-                            participant.user_id, participant.wager
-                        )
-                self._luckyroll_games.pop(game.channel_id, None)
+                if self._luckyroll_games.get(game.channel_id) is game:
+                    self._luckyroll_games.pop(game.channel_id)
                 if game.lobby_task is not None:
                     game.lobby_task.cancel()
                 if game.view is not None:
@@ -621,6 +601,7 @@ class LuckyRollCommands:
                 )
             game.pool = sum(p.display_wager for p in game.players)
             game.started = True
+            game.roll_task = asyncio.create_task(self._luckyroll_loop(game))
             if game.view is not None:
                 game.view.refresh()
             if interaction is not None:
@@ -636,7 +617,6 @@ class LuckyRollCommands:
                 await game.message.edit(
                     view=game.view, allowed_mentions=discord.AllowedMentions.none()
                 )
-            game.roll_task = asyncio.create_task(self._luckyroll_loop(game))
 
     async def _edit_game(self, game: LuckyRollGame) -> None:
         if game.view is not None:
@@ -664,11 +644,9 @@ class LuckyRollCommands:
         }
         while True:
             now = monotonic()
-            all_stopped = True
             for participant in contenders:
                 if participant.stopped:
                     continue
-                all_stopped = False
                 if now >= stop_at[id(participant)]:
                     participant.final_roll = random.randint(1, 6)
                     participant.current_roll = participant.final_roll
@@ -676,7 +654,7 @@ class LuckyRollCommands:
                 else:
                     participant.current_roll = random.randint(1, 6)
             await self._edit_game(game)
-            if all_stopped or all(p.stopped for p in contenders):
+            if all(p.stopped for p in contenders):
                 break
             await asyncio.sleep(LUCKY_ROLL_UPDATE_SECONDS)
 
@@ -687,7 +665,6 @@ class LuckyRollCommands:
                 game.rolling_again = game.round_number > 1
                 contenders = [p for p in game.players if not p.eliminated]
                 if not contenders:
-                    game.failed = True
                     game.finished = True
                     break
                 await self._roll_round(game, contenders)
@@ -695,7 +672,6 @@ class LuckyRollCommands:
                 tied = [p for p in contenders if p.final_roll == highest]
                 if len(tied) == 1:
                     winner = tied[0]
-                    winner.winner = True
                     game.winner = winner if not winner.is_bot else None
                     game.finished = True
                     await self._settle_luckyroll(game)
@@ -709,7 +685,6 @@ class LuckyRollCommands:
                 # A tie consisting only of bots cannot produce a human winner;
                 # do not leave a payout stranded in that case.
                 if not any(not p.is_bot for p in tied):
-                    game.failed = True
                     game.finished = True
                     await self._settle_luckyroll(game)
                     await self._edit_game(game)
@@ -720,28 +695,26 @@ class LuckyRollCommands:
             return
         except Exception:
             self.bot.logger.exception("Lucky Roll game loop failed")
+        finally:
+            if not game.finished:
+                await refund_lobby(self.bot, game)
 
     async def _settle_luckyroll(self, game: LuckyRollGame) -> None:
+        winner = game.winner
+        if game.settled:
+            return
+        game.payout_pending = partial(self._settle_luckyroll, game)
+        if not await credit_lobby(self.bot, game) or game.settled:
+            return
+        game.payout_pending = None
+        game.settled = True
         for participant in game.players:
             if participant.is_bot:
                 continue
-            won = game.winner is participant
-            if won:
-                await self._credit_luckyroll(participant.user_id, game.pool)
+            won = winner is participant
             await self._record_luckyroll_stat(
                 participant, won=won, earnings=game.pool if won else 0
             )
-        if game.view is not None:
-            game.view.join.disabled = True
-            game.view.leave.disabled = True
-            game.view.start.disabled = True
-            game.view.edit_bid.disabled = True
-
-    async def _credit_luckyroll(self, user_id: int, amount: int) -> None:
-        try:
-            await self.bot.currency.credit(user_id, amount, "luckyroll_win")
-        except Exception:
-            self.bot.logger.exception("Failed to award Lucky Roll payout")
 
     async def _record_luckyroll_stat(
         self, participant: LuckyRollParticipant, *, won: bool, earnings: int
@@ -796,7 +769,7 @@ class LuckyRollCommands:
                 int(row["user_id"]), ctx.author.id
             )
         ][:5]
-        safe = discord.utils.escape_markdown(_safe_name(target))
+        safe = discord.utils.escape_markdown(participant_name(target))
         values = selected or {
             "wins": 0,
             "losses": 0,
@@ -810,20 +783,7 @@ class LuckyRollCommands:
             "### Most wins",
         ]
         if rows:
-            for index, row in enumerate(rows, 1):
-                user_obj = self.bot.get_user(int(row["user_id"]))
-                if user_obj is None:
-                    try:
-                        user_obj = await get_or_fetch_user(
-                            self.bot, int(row["user_id"])
-                        )
-                    except (discord.HTTPException, discord.NotFound):
-                        user_obj = None
-                name = _safe_name(user_obj) if user_obj else str(row["user_id"])
-                lines.append(
-                    f"**#{index} {discord.utils.escape_markdown(name)}** · "
-                    f"{int(row['wins']):,} wins"
-                )
+            lines.extend(await lobby_rankings(self.bot, rows))
         else:
             lines.append("No Lucky Roll games have been recorded yet.")
         view = discord.ui.LayoutView(timeout=300)
