@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union, cast
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, cast
 
 import discord
 from discord import app_commands
@@ -9,35 +10,31 @@ from discord.ext import commands
 
 from core import Cog
 from core.cache import guild_category
-from core.deletions import (
+from services.history.messages import set_message_tracking
+from services.privacy.deletions import (
     RESTORE_NOTICE,
     delete_account,
     delete_statuses,
     deletion,
-    invalidate,
+    ensure_wagers_settled,
+    flush_click_history,
     restore,
 )
-from core.message_tracking import set_message_tracking
-from utils import AuthorLayoutView, interaction_only, to_image
+from services.privacy.tracking import (
+    guild_preferences,
+    save_guild_tracking,
+    save_user_tracking,
+)
+from services.privacy.visibility import (
+    HISTORY_CATEGORIES,
+    save_privacy,
+    user_preferences,
+)
+from utils import AuthorLayoutView
 from utils.formats import plural
 
 if TYPE_CHECKING:
     from extensions.context import Context, GuildContext
-
-
-format_table = {
-    "avatars": "user_id",
-    "guild_avatars": "member_id",
-    "username_logs": "user_id",
-    "display_name_logs": "user_id",
-    "stag_logs": "user_id",
-    "nickname_logs": "user_id",
-    "discrim_logs": "user_id",
-    "member_join_logs": "member_id",
-    "tags": "author_id",
-    "emoji_stats": "author_id",
-    "download_stats": "user_id",
-}
 
 
 class MessageTrackingView(AuthorLayoutView):
@@ -52,10 +49,8 @@ class MessageTrackingView(AuthorLayoutView):
         cache = self.ctx.bot.db_cache
         self.enabled = self.ctx.author.id in cache.message_tracking_users
         paused = self.ctx.author.id in cache.tracking_disabled_users
-        state = "On" if self.enabled and not paused else "Off"
+        state = "Paused" if paused and self.enabled else "On" if self.enabled else "Off"
         label = "Turn off" if self.enabled else "Turn on"
-        if paused and self.enabled:
-            label = "Remove opt-in"
         button = discord.ui.Button(
             label=label,
             style=(
@@ -67,22 +62,22 @@ class MessageTrackingView(AuthorLayoutView):
         button.callback = self._toggle
         self.add_item(
             discord.ui.Container(
-                discord.ui.TextDisplay(f"## Message tracking\n**Status:** {state}"),
+                discord.ui.TextDisplay(
+                    f"## Message tracking: {state}\nOnly you can view your message history."
+                ),
                 discord.ui.ActionRow(button),
                 accent_color=self.ctx.bot.embedcolor,
             )
         )
 
     async def _toggle(self, interaction: discord.Interaction) -> None:
-        cache = self.ctx.bot.db_cache
-        if not self.enabled and self.ctx.author.id in cache.tracking_disabled_users:
+        if not await set_message_tracking(
+            self.ctx.bot, self.ctx.author.id, enabled=not self.enabled
+        ):
             await interaction.response.send_message(
-                "Enable global tracking in `settings tracking` first.", ephemeral=True
+                "Turn on tracking in `/settings privacy` first.", ephemeral=True
             )
             return
-        await set_message_tracking(
-            self.ctx.bot, self.ctx.author.id, enabled=not self.enabled
-        )
         self._render()
         await interaction.response.edit_message(view=self)
 
@@ -98,13 +93,9 @@ class ReactionTrackingView(discord.ui.LayoutView):
 
     def _render(self) -> None:
         self.clear_items()
-        state = "Enabled" if self.enabled else "Disabled"
+        state = "On" if self.enabled else "Off"
         button = discord.ui.Button(
-            label=(
-                "Disable reaction tracking"
-                if self.enabled
-                else "Enable reaction tracking"
-            ),
+            label="Turn off" if self.enabled else "Turn on",
             style=(
                 discord.ButtonStyle.danger
                 if self.enabled
@@ -115,10 +106,8 @@ class ReactionTrackingView(discord.ui.LayoutView):
         self.add_item(
             discord.ui.Container(
                 discord.ui.TextDisplay(
-                    "## Reaction tracking\n"
-                    f"**Status:** {state}\n\n"
-                    "Track the reactions you give to others, you own reactions "
-                    "to yourself are not tracked."
+                    f"## Reaction tracking: {state}\n"
+                    "Only reactions on other people's messages count."
                 ),
                 discord.ui.ActionRow(button),
                 accent_color=self.ctx.bot.embedcolor,
@@ -136,18 +125,10 @@ class ReactionTrackingView(discord.ui.LayoutView):
         return False
 
     async def _toggle(self, interaction: discord.Interaction) -> None:
-        self.enabled = not self.enabled
-        await self.ctx.bot.pool.execute(
-            "INSERT INTO reaction_tracking (user_id, enabled) VALUES ($1, $2) "
-            "ON CONFLICT (user_id) DO UPDATE SET enabled = EXCLUDED.enabled, "
-            "updated_at = now()",
-            self.ctx.author.id,
-            self.enabled,
+        saved = await save_user_tracking(
+            self.ctx.bot, self.ctx.author.id, {"reactions": not self.enabled}
         )
-        if self.enabled:
-            self.ctx.bot.db_cache.enable_reaction_tracking(self.ctx.author.id)
-        else:
-            self.ctx.bot.db_cache.disable_reaction_tracking(self.ctx.author.id)
+        self.enabled = "reactions" not in saved["items"]
         self._render()
         await interaction.response.edit_message(
             view=self,
@@ -170,7 +151,7 @@ class Dropdown(discord.ui.Select):
             )
 
         super().__init__(
-            placeholder="Choose which tracking to opt out from",
+            placeholder="Choose what Fishie saves",
             min_values=1,
             max_values=1,
             options=options,
@@ -183,74 +164,16 @@ class Dropdown(discord.ui.Select):
                 discord.SelectOption(label=items[0], emoji=items[1], value=key)
             )
 
-    async def user_opt(self):
-        value = self.values[0]
-        ctx = self.ctx
-
-        try:
-            results = ctx.bot.db_cache.opted_out[ctx.author.id]
-        except KeyError:
-            results = []
-
-        if value in results:
-            sql = """UPDATE opted_out SET items = array_remove(opted_out.items, $1) WHERE user_id = $2"""
-
-            await ctx.bot.pool.execute(sql, value, ctx.author.id)
-            ctx.bot.db_cache.remove_opt_out(ctx.author.id, value)
-            emoji = "\U0001f7e2"
-        else:
-            sql = """
-            INSERT INTO opted_out (user_id, items) VALUES ($1, ARRAY [$2]) 
-            ON CONFLICT (user_id) DO UPDATE
-            SET items = array_append(opted_out.items, $2) 
-            WHERE opted_out.user_id = $1
-            """
-
-            await ctx.bot.pool.execute(sql, ctx.author.id, value)
-            ctx.bot.db_cache.add_opt_out(ctx.author.id, value)
-            emoji = "\U0001f534"
-
-        self.data.update({value: [self.data[value][0], emoji]})
-        self.update_options()
-
-    async def guild_opt(self):
-        value = self.values[0]
-        ctx: GuildContext = self.ctx  # type: ignore
-        if self.guild_id is None:
-            raise ValueError("Not in a guild")
-
-        try:
-            results = ctx.bot.db_cache.opted_out[self.guild_id]
-        except KeyError:
-            results = []
-
-        if value in results:
-            sql = """UPDATE guild_opted_out SET items = array_remove(guild_opted_out.items, $1) WHERE guild_id = $2"""
-
-            await ctx.bot.pool.execute(sql, value, self.guild_id)
-            ctx.bot.db_cache.remove_opt_out(self.guild_id, value)
-            emoji = "\U0001f7e2"
-        else:
-            sql = """
-            INSERT INTO guild_opted_out (guild_id, items) VALUES ($1, ARRAY [$2]) 
-            ON CONFLICT (guild_id) DO UPDATE
-            SET items = array_append(guild_opted_out.items, $2) 
-            WHERE guild_opted_out.guild_id = $1
-            """
-
-            await ctx.bot.pool.execute(sql, self.guild_id, value)
-            ctx.bot.db_cache.add_opt_out(self.guild_id, value)
-            emoji = "\U0001f534"
-
-        self.data.update({value: [self.data[value][0], emoji]})
-        self.update_options()
-
     async def callback(self, interaction: discord.Interaction):
+        key = self.values[0]
+        changes = {key: self.data[key][1] == "🔴"}
         if self.guild_id:
-            await self.guild_opt()
+            saved = await save_guild_tracking(self.ctx.bot, self.guild_id, changes)
         else:
-            await self.user_opt()
-
+            saved = await save_user_tracking(self.ctx.bot, self.ctx.author.id, changes)
+        for key, item in self.data.items():
+            item[1] = "🔴" if key in saved["items"] else "🟢"
+        self.update_options()
         await interaction.response.edit_message(
             view=self.view,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -284,7 +207,7 @@ class DropdownView(AuthorLayoutView):
         )
 
 
-_VOICE_LABEL = "Voice calls, screen sharing, mutes, deafens and music"
+_VOICE_LABEL = "Voice and music"
 
 TRACKING_CATEGORY_LABELS: dict[str, str] = {
     "avatar": "Avatars",
@@ -297,23 +220,17 @@ TRACKING_CATEGORY_LABELS: dict[str, str] = {
     "voice": _VOICE_LABEL,
     "xp": "XP and message counts",
     "commands": "Command usage",
-    "status": "Presence status",
+    "status": "Statuses",
     "activity": "Activities",
     "pokemon": "Pokémon solves",
     "corn": "Corn reactions",
     "emoji": "Emoji statistics",
     "downloads": "Download statistics",
     "reactions": "Reaction history",
-    "snipe": "Snipe history",
+    "snipe": "Deleted and edited messages (Snipe)",
     "games": "Game statistics",
-    "currency": "Currency history",
+    "currency": "Wallet and currency history",
 }
-
-_TRACKING_DB_ITEMS = tuple(
-    key
-    for key in TRACKING_CATEGORY_LABELS
-    if key not in {"games", "currency", "reactions"}
-)
 
 # Whitelisted SQL targets used by ``settings delete``.  Table and column names
 # never come from user input; the command only resolves a user-facing alias to
@@ -340,6 +257,11 @@ _DELETE_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
     "reactions": (("reaction_logs", "giver_id"), ("reaction_logs", "receiver_id")),
     "messages": (("tracked_messages", "user_id"),),
     "games": (
+        ("click_reefs", "user_id"),
+        ("click_reef_contributions", "user_id"),
+        ("click_reef_weeks", "user_id"),
+        ("click_user_totals", "user_id"),
+        ("click_user_guild_totals", "user_id"),
         ("game_2048_stats", "user_id"),
         ("game_2048_games", "user_id"),
         ("wordle_games", "user_id"),
@@ -383,9 +305,7 @@ _DELETE_ALIASES = {
     "commands": "commands",
 }
 
-# Values exposed by the slash-command autocomplete intentionally use the
-# shortest stable spelling accepted by ``_delete_category``.  Aliases remain
-# valid for text commands and manual slash input as well.
+# Slash choices use the short form; text commands also accept aliases.
 _DELETE_CATEGORY_OPTIONS: tuple[tuple[str, str], ...] = (
     ("Avatars", "avatar"),
     ("Usernames", "username"),
@@ -405,7 +325,7 @@ _DELETE_CATEGORY_OPTIONS: tuple[tuple[str, str], ...] = (
     ("Reaction history", "reactions"),
     ("Message history", "messages"),
     ("Game statistics", "games"),
-    ("Currency history", "currency"),
+    ("Wallet and currency history", "currency"),
 )
 
 _LOG_CHOICES = [
@@ -413,6 +333,58 @@ _LOG_CHOICES = [
     for label, value in _DELETE_CATEGORY_OPTIONS
 ]
 _ENTRY_CHOICES = [c for c in _LOG_CHOICES if c.value not in {"messages", "voice"}]
+
+# Only entries with a stable key can be selected individually. Fetch just the
+# preview fields, never the underlying media, message content or move history.
+_DATED_LOGS = {"command_logs", "emoji_stats"}
+_ENTRY_PREVIEWS = {
+    "avatars": ("Avatar", "created_at"),
+    "guild_avatars": ("Server avatar", "created_at"),
+    "username_logs": ("Username", "username, created_at"),
+    "display_name_logs": ("Display name", "display_name, created_at"),
+    "nickname_logs": ("Nickname", "nickname, created_at"),
+    "stag_logs": ("Server tag", "tag, created_at"),
+    "discrim_logs": ("Discriminator", "discrim, created_at"),
+    "member_join_logs": ("Server join", "time"),
+    "user_status_active": ("Current status", "status, started_at"),
+    "user_status_history": ("Status", "status, started_at"),
+    "command_logs": ("Command", "command, created_at"),
+    "message_xp": ("XP and message counts", "xp"),
+    "pokemon_solves": ("Pokémon", "pokemon_name, created_at"),
+    "corn_reacts": ("Corn reaction", "created_at"),
+    "emoji_stats": ("Emoji", "emoji_id, created_at"),
+    "download_events": ("Download", "site, downloaded_at"),
+    "reaction_logs": ("Reaction", "emoji_name, created_at"),
+    "connectfour_games": ("Connect Four", "started_at"),
+    "game_2048_games": ("2048", "started_at"),
+    "wordle_games": ("Wordle", "started_at"),
+    "lightsout_games": ("Lights Out", "started_at"),
+    "tictactoe_games": ("Tic-Tac-Toe", "started_at"),
+    "currency_transactions": ("Transaction", "source, created_at"),
+    "currency_wagers": ("Wager", "source, created_at"),
+    "lottery_tickets": ("Lottery ticket", "purchased_at"),
+}
+
+
+def _entry_specs(category: str):
+    for table, column in _DELETE_SPECS.get(category, ()):
+        if table in _ENTRY_PREVIEWS:
+            scope = f"{column} = $1"
+            if table == "currency_wagers":
+                scope += " AND status <> 'open'"
+            yield table, scope
+
+
+def _entry_label(table: str, row: Any) -> str:
+    label, fields = _ENTRY_PREVIEWS[table]
+    for field in fields.split(", "):
+        value = row[field]
+        if isinstance(value, datetime):
+            label += f" ({value:%b %d, %Y %H:%M} UTC)"
+        elif value is not None:
+            label += f": {' '.join(str(value).split())[:48]}"
+    return label[:100]
+
 
 _SERVER_DELETE_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
     "avatars": (("guild_avatars", "guild_id"),),
@@ -427,6 +399,11 @@ _SERVER_DELETE_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
     "corn": (("corn_reacts", "guild_id"),),
     "reactions": (("reaction_logs", "guild_id"),),
     "messages": (("tracked_messages", "guild_id"),),
+    "click-reef": (
+        ("click_reef_weeks", "guild_id"),
+        ("click_reef_contributions", "guild_id"),
+        ("click_reef_projects", "guild_id"),
+    ),
     "tags": (("tags", "guild_id"),),
     "mudae": (
         ("mudae_wishes", "guild_id"),
@@ -435,30 +412,10 @@ _SERVER_DELETE_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
         ("mudae_series_bundles", "guild_id"),
         ("mudae_series", "source_guild_id"),
     ),
-    "all": (
-        ("guild_avatars", "guild_id"),
-        ("guild_icons", "guild_id"),
-        ("guild_name_logs", "guild_id"),
-        ("member_join_logs", "guild_id"),
-        ("voice_sessions", "guild_id"),
-        ("voice_plays", "guild_id"),
-        ("guild_join_logs", "guild_id"),
-        ("user_status_history", "guild_id"), ("user_status_active", "guild_id"),
-        ("user_statuses", "guild_id"),
-        ("command_logs", "guild_id"),
-        ("emoji_stats", "guild_id"),
-        ("download_events", "guild_id"),
-        ("corn_reacts", "guild_id"),
-        ("reaction_logs", "guild_id"),
-        ("tracked_messages", "guild_id"),
-        ("tags", "guild_id"),
-        ("mudae_wishes", "guild_id"),
-        ("mudae_recent_claims", "guild_id"),
-        ("mudae_timers", "guild_id"),
-        ("mudae_series_bundles", "guild_id"),
-        ("mudae_series", "source_guild_id"),
-    ),
 }
+_SERVER_DELETE_SPECS["all"] = tuple(dict.fromkeys(
+    spec for group in _SERVER_DELETE_SPECS.values() for spec in group
+))
 
 _SERVER_DELETE_CATEGORY_OPTIONS: tuple[tuple[str, str], ...] = (
     ("All server data", "all"),
@@ -474,28 +431,35 @@ _SERVER_DELETE_CATEGORY_OPTIONS: tuple[tuple[str, str], ...] = (
     ("Corn reactions", "corn"),
     ("Reaction history", "reactions"),
     ("Message history", "messages"),
+    ("Click Reef", "click-reef"),
     ("Server tags", "tags"),
     ("Mudae data", "mudae"),
 )
 
 
 class TrackingCategorySelect(discord.ui.Select):
-    """Dropdown for all personal tracking categories.
-
-    The first option is an aggregate switch.  It deliberately updates every
-    category in one transaction so a partial request cannot leave the UI with
-    a misleading ``All`` state.
-    """
+    """Collection switches. Messages and reactions require individual opt-ins."""
 
     def __init__(self, parent: "TrackingSettingsView") -> None:
         self.parent_view = parent
         options: list[discord.SelectOption] = []
-        for key, label in (("all", "All"), *TRACKING_CATEGORY_LABELS.items()):
+        bulk_label = "Turn off all tracking" if parent.all_state() is True else "Turn on standard tracking"
+        hints = {
+            "all": (
+                "This also turns off message and reaction tracking."
+                if parent.all_state() is True
+                else "Messages and reactions need to be turned on separately."
+            ),
+            "snipe": "Where enabled, members can see the latest edit or deletion for up to 10 minutes.",
+            "currency": "Turning this off also disables Coin commands.",
+        }
+        for key, label in (("all", bulk_label), *TRACKING_CATEGORY_LABELS.items()):
             state = parent.all_state() if key == "all" else parent.category_enabled(key)
             options.append(
                 discord.SelectOption(
                     label=label,
                     value=key,
+                    description=hints.get(key),
                     emoji=(
                         "\u26aa"
                         if state is None
@@ -505,29 +469,14 @@ class TrackingCategorySelect(discord.ui.Select):
             )
         options.append(discord.SelectOption(
             label="Message tracking…", value="messages",
-            description="Manage message content separately from All",
+            description="Only you can view your message history.",
         ))
         super().__init__(
-            placeholder="Choose tracking to enable or disable",
+            placeholder="Choose what Fishie saves",
             min_values=1,
             max_values=1,
             options=options,
         )
-
-    def refresh_options(self) -> None:
-        for option in self.options:
-            key = option.value
-            if key == "messages":
-                continue
-            option.emoji = (
-                "\u26aa"
-                if key == "all" and self.parent_view.all_state() is None
-                else (
-                    "\U0001f7e2"
-                    if self.parent_view.category_enabled(key)
-                    else "\U0001f534"
-                )
-            )
 
     async def callback(self, interaction: discord.Interaction) -> None:
         value = self.values[0] if self.values else ""
@@ -537,11 +486,33 @@ class TrackingCategorySelect(discord.ui.Select):
             )
             return
         await self.parent_view.toggle_category(value)
-        self.refresh_options()
         await interaction.response.edit_message(
-            view=self.view,
+            view=self.parent_view,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+
+
+class HistoryVisibilitySelect(discord.ui.Select):
+    def __init__(self, parent: "TrackingSettingsView"):
+        self.panel = parent
+        options = []
+        for key, label in HISTORY_CATEGORIES.items():
+            public = parent.history_visibility.get(key, parent.history_public)
+            enabled = parent.category_enabled(key)
+            options.append(discord.SelectOption(
+                label=label, value=key,
+                description=("Public → make private" if public else "Private → make public")
+                if enabled else "Private while tracking is off",
+            ))
+        super().__init__(placeholder="Change who can see your history", options=options)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        key = self.values[0]
+        if not self.panel.category_enabled(key):
+            await interaction.response.send_message("Tracking is off for this category.", ephemeral=True)
+            return
+        public = self.panel.history_visibility.get(key, self.panel.history_public)
+        await self.panel.change_visibility(interaction, history_visibility={key: not public})
 
 
 class TrackingSettingsView(AuthorLayoutView):
@@ -558,6 +529,7 @@ class TrackingSettingsView(AuthorLayoutView):
         *,
         tracking_enabled: bool,
         history_public: bool,
+        history_visibility: dict[str, bool] | None = None,
         game_tracking_enabled: bool = True,
         game_history_public: bool = True,
         currency_tracking_enabled: bool = True,
@@ -567,13 +539,13 @@ class TrackingSettingsView(AuthorLayoutView):
         super().__init__(ctx, timeout=300)
         self.tracking_enabled = tracking_enabled
         self.history_public = history_public
+        self.history_visibility = history_visibility or {}
         self.game_tracking_enabled = game_tracking_enabled
         self.game_history_public = game_history_public
         self.currency_tracking_enabled = currency_tracking_enabled
         self.reaction_tracking_enabled = reaction_tracking_enabled
         self.opted_out = set(opted_out or ())
         self.status = discord.ui.TextDisplay("")
-        self.dropdown = TrackingCategorySelect(self)
         self._render()
 
     def category_enabled(self, key: str) -> bool:
@@ -591,30 +563,19 @@ class TrackingSettingsView(AuthorLayoutView):
         return key not in self.opted_out
 
     def all_state(self) -> bool | None:
-        states = [self.category_enabled(key) for key in TRACKING_CATEGORY_LABELS]
+        states = [self.category_enabled(key) for key in TRACKING_CATEGORY_LABELS if key != "reactions"]
         if all(states):
             return True
         if not any(states):
             return False
         return None
 
-    @property
-    def prefix(self) -> str:
-        prefix = getattr(self.ctx, "get_prefix", None)
-        if isinstance(prefix, str) and prefix:
-            return prefix
-        return "/" if getattr(self.ctx, "interaction", None) else "fish "
-
     def _render(self) -> None:
         self.clear_items()
-        # The dropdown owns all tracking enable/disable switches, including
-        # the aggregate ``All`` and the bundled ``Games`` category.  Keep
-        # only the two privacy controls as buttons so the view has one clear
-        # place for each kind of setting.
         history_label = (
-            "Make tracking history private"
+            "Make history private"
             if self.history_public
-            else "Make tracking history public"
+            else "Make history public"
         )
         history_style = (
             discord.ButtonStyle.danger
@@ -638,186 +599,61 @@ class TrackingSettingsView(AuthorLayoutView):
         history_button.callback = self._toggle_history
         game_history_button.callback = self._toggle_game_history
         self.dropdown = TrackingCategorySelect(self)
-        self.status.content = (
-            "## Tracking settings\n\n"
-            "Manage your tracking data, privacy or delete your data with the buttons below."
-        )
+        self.status.content = "## Tracking settings"
         self.add_item(
             discord.ui.Container(
                 self.status,
                 discord.ui.ActionRow(history_button, game_history_button),
+                discord.ui.ActionRow(HistoryVisibilitySelect(self)),
                 discord.ui.ActionRow(self.dropdown),
                 discord.ui.Separator(),
                 discord.ui.TextDisplay(
-                    f"-# Want to delete your saved data? Use the `{self.prefix}settings delete` command."
+                    "-# Delete data: `fish settings delete`"
                 ),
                 accent_color=self.ctx.bot.embedcolor,
             )
         )
 
-    async def _save_settings(self, **values: bool) -> None:
-        fields = {
-            key: value
-            for key, value in values.items()
-            if key
-            in {
-                "tracking_enabled",
-                "history_public",
-                "game_tracking_enabled",
-                "game_history_public",
-                "currency_tracking_enabled",
-            }
-        }
-        if not fields:
-            return
-        columns = ", ".join(fields)
-        placeholders = ", ".join(f"${index}" for index in range(1, len(fields) + 2))
-        assignments = ", ".join(f"{key} = EXCLUDED.{key}" for key in fields)
-        await self.ctx.bot.pool.execute(
-            f"INSERT INTO user_settings (user_id, {columns}) VALUES ({placeholders}) "
-            f"ON CONFLICT (user_id) DO UPDATE SET {assignments}",
-            self.ctx.author.id,
-            *fields.values(),
-        )
-
-    async def _toggle_tracking(self, interaction: discord.Interaction) -> None:
-        self.tracking_enabled = not self.tracking_enabled
-        await self._save_settings(tracking_enabled=self.tracking_enabled)
-        self.ctx.bot.db_cache.set_tracking_enabled(
-            self.ctx.author.id, self.tracking_enabled
-        )
-        if self.tracking_enabled:
-            self.ctx.bot.dispatch("voice_tracking_enabled", self.ctx.author.id, None)
+    def _apply_saved(self, saved: dict[str, Any]) -> None:
+        self.history_public = saved["history_public"]
+        self.history_visibility = saved["history_visibility"]
+        self.game_history_public = saved["game_history_public"]
+        self.tracking_enabled = saved["tracking_enabled"]
+        if "items" in saved:
+            items = set(saved["items"])
+            self.game_tracking_enabled = "games" not in items
+            self.currency_tracking_enabled = "currency" not in items
+            self.reaction_tracking_enabled = "reactions" not in items
+            self.opted_out = items - {"games", "currency", "reactions"}
         self._render()
+
+    async def change_visibility(
+        self, interaction: discord.Interaction, **changes: Any
+    ) -> None:
+        self._apply_saved(await save_privacy(self.ctx.bot, self.ctx.author.id, **changes))
         await interaction.response.edit_message(
             view=self, allowed_mentions=discord.AllowedMentions.none()
         )
 
     async def _toggle_history(self, interaction: discord.Interaction) -> None:
-        self.history_public = not self.history_public
-        await self._save_settings(history_public=self.history_public)
-        cache = self.ctx.bot.db_cache
-        cache.set_history_public(self.ctx.author.id, self.history_public)
-        if self.history_public:
-            await self.ctx.bot.pool.execute(
-                "UPDATE user_settings SET tracking_consent = TRUE WHERE user_id = $1",
-                self.ctx.author.id,
-            )
-            cache.set_tracking_consent(self.ctx.author.id)
-            self.ctx.bot.dispatch("voice_tracking_enabled", self.ctx.author.id, None)
-        self._render()
-        await interaction.response.edit_message(
-            view=self, allowed_mentions=discord.AllowedMentions.none()
-        )
-
-    async def _toggle_game_tracking(self, interaction: discord.Interaction) -> None:
-        self.game_tracking_enabled = not self.game_tracking_enabled
-        await self._save_settings(game_tracking_enabled=self.game_tracking_enabled)
-        self.ctx.bot.db_cache.set_game_tracking_enabled(
-            self.ctx.author.id, self.game_tracking_enabled
-        )
-        self._render()
-        await interaction.response.edit_message(
-            view=self, allowed_mentions=discord.AllowedMentions.none()
-        )
+        await self.change_visibility(interaction, history_public=not self.history_public)
 
     async def _toggle_game_history(self, interaction: discord.Interaction) -> None:
-        self.game_history_public = not self.game_history_public
-        await self._save_settings(game_history_public=self.game_history_public)
-        self.ctx.bot.db_cache.set_game_history_public(
-            self.ctx.author.id, self.game_history_public
-        )
-        if self.game_history_public:
-            await self.ctx.bot.pool.execute(
-                "UPDATE user_settings SET tracking_consent = TRUE WHERE user_id = $1",
-                self.ctx.author.id,
-            )
-            self.ctx.bot.db_cache.set_tracking_consent(self.ctx.author.id)
-            self.ctx.bot.dispatch("voice_tracking_enabled", self.ctx.author.id, None)
-        self._render()
-        await interaction.response.edit_message(
-            view=self, allowed_mentions=discord.AllowedMentions.none()
-        )
+        await self.change_visibility(interaction, game_history_public=not self.game_history_public)
 
     async def toggle_category(self, key: str) -> None:
+        all_enabled = None
         if key == "all":
-            target = self.all_state() is not True
-            self.tracking_enabled = target
-            self.game_tracking_enabled = target
-            self.currency_tracking_enabled = target
-            self.reaction_tracking_enabled = target
-            self.opted_out = set() if target else set(_TRACKING_DB_ITEMS)
-            if not target and self.ctx.author.id in self.ctx.bot.db_cache.message_tracking_users:
-                await set_message_tracking(self.ctx.bot, self.ctx.author.id, enabled=False)
-            await self._save_settings(
-                tracking_enabled=target,
-                game_tracking_enabled=target,
-                currency_tracking_enabled=target,
-            )
-            await self.ctx.bot.pool.execute(
-                "INSERT INTO reaction_tracking (user_id, enabled) VALUES ($1, $2) "
-                "ON CONFLICT (user_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()",
-                self.ctx.author.id,
-                target,
-            )
-            if target:
-                await self.ctx.bot.pool.execute(
-                    "DELETE FROM opted_out WHERE user_id = $1", self.ctx.author.id
-                )
-            else:
-                await self.ctx.bot.pool.execute(
-                    "INSERT INTO opted_out (user_id, items) VALUES ($1, $2) "
-                    "ON CONFLICT (user_id) DO UPDATE SET items = EXCLUDED.items",
-                    self.ctx.author.id,
-                    list(_TRACKING_DB_ITEMS),
-                )
+            all_enabled = self.all_state() is not True
+            changes = {k: all_enabled for k in TRACKING_CATEGORY_LABELS if k != "reactions"}
         elif key in TRACKING_CATEGORY_LABELS:
-            target = not self.category_enabled(key)
-            if key == "games":
-                self.game_tracking_enabled = target
-                await self._save_settings(game_tracking_enabled=target)
-            elif key == "currency":
-                self.currency_tracking_enabled = target
-                await self._save_settings(currency_tracking_enabled=target)
-            elif key == "reactions":
-                self.reaction_tracking_enabled = target
-                await self.ctx.bot.pool.execute(
-                    "INSERT INTO reaction_tracking (user_id, enabled) VALUES ($1, $2) "
-                    "ON CONFLICT (user_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()",
-                    self.ctx.author.id,
-                    target,
-                )
-            else:
-                if target:
-                    self.opted_out.discard(key)
-                    await self.ctx.bot.pool.execute(
-                        "UPDATE opted_out SET items = array_remove(items, $1) WHERE user_id = $2",
-                        key,
-                        self.ctx.author.id,
-                    )
-                else:
-                    self.opted_out.add(key)
-                    await self.ctx.bot.pool.execute(
-                        "INSERT INTO opted_out (user_id, items) VALUES ($1, ARRAY[$2]) "
-                        "ON CONFLICT (user_id) DO UPDATE SET items = array_append(opted_out.items, $2)",
-                        self.ctx.author.id,
-                        key,
-                    )
-
-        cache = self.ctx.bot.db_cache
-        cache.set_tracking_enabled(self.ctx.author.id, self.tracking_enabled)
-        cache.set_game_tracking_enabled(self.ctx.author.id, self.game_tracking_enabled)
-        cache.set_currency_tracking_enabled(
-            self.ctx.author.id, self.currency_tracking_enabled
-        )
-        if self.reaction_tracking_enabled:
-            cache.enable_reaction_tracking(self.ctx.author.id)
+            changes = {key: not self.category_enabled(key)}
         else:
-            cache.disable_reaction_tracking(self.ctx.author.id)
-        cache.opted_out[self.ctx.author.id] = sorted(self.opted_out)
-        if key in {"all", "voice"} and self.category_enabled("voice"):
-            self.ctx.bot.dispatch("voice_tracking_enabled", self.ctx.author.id, None)
-        self._render()
+            return
+        saved = await save_user_tracking(
+            self.ctx.bot, self.ctx.author.id, changes, all_enabled=all_enabled
+        )
+        self._apply_saved(saved)
 
 
 SERVER_TRACKING_CATEGORY_LABELS: dict[str, str] = {
@@ -858,7 +694,7 @@ class GuildTrackingCategorySelect(discord.ui.Select):
                 )
             )
         super().__init__(
-            placeholder="Choose server tracking to enable or disable",
+            placeholder="Choose what Fishie saves for this server",
             min_values=1,
             max_values=1,
             options=options,
@@ -869,7 +705,7 @@ class GuildTrackingCategorySelect(discord.ui.Select):
         key = self.values[0] if self.values else ""
         await self.parent_view.toggle_category(key)
         await interaction.response.edit_message(
-            view=self.view,
+            view=self.parent_view,
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -959,10 +795,7 @@ class GuildTrackingSettingsView(AuthorLayoutView):
         tracking.callback = self._toggle_tracking
         history.callback = self._toggle_history
         dropdown = GuildTrackingCategorySelect(self)
-        self.status.content = (
-            f"## Server tracking settings · {self.guild_ctx.guild.name}\n\n"
-            "Manage server tracking, privacy, or delete saved server data."
-        )
+        self.status.content = f"## Server tracking: {self.guild_ctx.guild.name}"
         self.add_item(
             discord.ui.Container(
                 self.status,
@@ -970,7 +803,7 @@ class GuildTrackingSettingsView(AuthorLayoutView):
                 discord.ui.ActionRow(dropdown),
                 discord.ui.Separator(),
                 discord.ui.TextDisplay(
-                    "-# Want to delete saved server data? Use `settings server delete`."
+                    "-# Delete server data: `/config data delete`"
                 ),
                 accent_color=self.ctx.bot.embedcolor,
             )
@@ -992,75 +825,33 @@ class GuildTrackingSettingsView(AuthorLayoutView):
             return False
         return None
 
+    async def _save(self, changes: dict[str, bool], **flags: bool) -> None:
+        saved = await save_guild_tracking(
+            self.guild_ctx.bot, self.guild_ctx.guild.id, changes, **flags
+        )
+        self.tracking_enabled = saved["tracking_enabled"]
+        self.history_public = saved["history_public"]
+        self.opted_out = set(saved["items"])
+        self._render()
+
     async def toggle_category(self, key: str) -> None:
         if key == "all":
             target = self.all_state() is not True
-            self.tracking_enabled = target
-            self.opted_out = set() if target else set(SERVER_TRACKING_CATEGORY_LABELS)
-            await self.guild_ctx.bot.pool.execute(
-                "INSERT INTO guild_settings (guild_id, tracking_enabled) VALUES ($1, $2) "
-                "ON CONFLICT (guild_id) DO UPDATE SET tracking_enabled = EXCLUDED.tracking_enabled",
-                self.guild_ctx.guild.id,
-                target,
-            )
-            await self.guild_ctx.bot.pool.execute(
-                "INSERT INTO guild_opted_out (guild_id, items) VALUES ($1, $2) "
-                "ON CONFLICT (guild_id) DO UPDATE SET items = EXCLUDED.items",
-                self.guild_ctx.guild.id,
-                sorted(self.opted_out),
+            await self._save(
+                dict.fromkeys(SERVER_TRACKING_CATEGORY_LABELS, target),
+                tracking_enabled=target,
             )
         elif key in SERVER_TRACKING_CATEGORY_LABELS:
-            target = key in self.opted_out
-            if target:
-                self.opted_out.discard(key)
-            else:
-                self.opted_out.add(key)
-            await self.guild_ctx.bot.pool.execute(
-                "INSERT INTO guild_opted_out (guild_id, items) VALUES ($1, $2) "
-                "ON CONFLICT (guild_id) DO UPDATE SET items = EXCLUDED.items",
-                self.guild_ctx.guild.id,
-                sorted(self.opted_out),
-            )
-        self.guild_ctx.bot.db_cache.opted_out[self.guild_ctx.guild.id] = sorted(
-            self.opted_out
-        )
-        self.guild_ctx.bot.db_cache.set_guild_tracking_enabled(
-            self.guild_ctx.guild.id, self.tracking_enabled
-        )
-        if key in {"all", "voice"} and self.category_enabled("voice"):
-            self.guild_ctx.bot.dispatch("voice_tracking_enabled", None, self.guild_ctx.guild.id)
-        self._render()
+            await self._save({key: key in self.opted_out})
 
     async def _toggle_tracking(self, interaction: discord.Interaction) -> None:
-        self.tracking_enabled = not self.tracking_enabled
-        await self.guild_ctx.bot.pool.execute(
-            "INSERT INTO guild_settings (guild_id, tracking_enabled) VALUES ($1, $2) "
-            "ON CONFLICT (guild_id) DO UPDATE SET tracking_enabled = EXCLUDED.tracking_enabled",
-            self.guild_ctx.guild.id,
-            self.tracking_enabled,
-        )
-        self.guild_ctx.bot.db_cache.set_guild_tracking_enabled(
-            self.guild_ctx.guild.id, self.tracking_enabled
-        )
-        if self.tracking_enabled:
-            self.guild_ctx.bot.dispatch("voice_tracking_enabled", None, self.guild_ctx.guild.id)
-        self._render()
+        await self._save({}, tracking_enabled=not self.tracking_enabled)
         await interaction.response.edit_message(
             view=self, allowed_mentions=discord.AllowedMentions.none()
         )
 
     async def _toggle_history(self, interaction: discord.Interaction) -> None:
-        self.history_public = not self.history_public
-        await self.guild_ctx.bot.pool.execute(
-            "INSERT INTO guild_settings (guild_id, history_public) VALUES ($1, $2) "
-            "ON CONFLICT (guild_id) DO UPDATE SET history_public = EXCLUDED.history_public",
-            self.guild_ctx.guild.id,
-            self.history_public,
-        )
-        self.guild_ctx.bot.db_cache.set_guild_history_public(
-            self.guild_ctx.guild.id, self.history_public
-        )
-        self._render()
+        await self._save({}, history_public=not self.history_public)
         await interaction.response.edit_message(
             view=self, allowed_mentions=discord.AllowedMentions.none()
         )
@@ -1068,31 +859,17 @@ class GuildTrackingSettingsView(AuthorLayoutView):
 
 class Logging(Cog):
     async def privacy_settings_view(self, ctx: Context) -> TrackingSettingsView:
-        row = await self.bot.pool.fetchrow(
-            """
-            SELECT tracking_enabled, history_public,
-                   game_tracking_enabled, game_history_public,
-                   currency_tracking_enabled
-            FROM user_settings
-            WHERE user_id = $1
-            """,
-            ctx.author.id,
-        )
-        opted_out = await self.bot.pool.fetchval(
-            "SELECT items FROM opted_out WHERE user_id = $1", ctx.author.id
-        )
-        reaction_enabled = self.bot.db_cache.reaction_tracking_enabled(ctx.author.id)
+        saved = await user_preferences(self.bot.pool, ctx.author.id)
         return TrackingSettingsView(
             ctx,
-            tracking_enabled=bool(row["tracking_enabled"]) if row else True,
-            history_public=bool(row["history_public"]) if row else False,
-            game_tracking_enabled=(bool(row["game_tracking_enabled"]) if row else True),
-            game_history_public=(bool(row["game_history_public"]) if row else True),
-            currency_tracking_enabled=(
-                bool(row["currency_tracking_enabled"]) if row else True
-            ),
-            opted_out=list(opted_out or ()),
-            reaction_tracking_enabled=reaction_enabled,
+            tracking_enabled=saved["tracking_enabled"],
+            history_public=saved["history_public"],
+            history_visibility=saved["history_visibility"],
+            game_tracking_enabled=saved["game_tracking_enabled"],
+            game_history_public=saved["game_history_public"],
+            currency_tracking_enabled=saved["currency_tracking_enabled"],
+            opted_out=saved["items"],
+            reaction_tracking_enabled=saved["reactions"],
         )
 
     async def send_privacy_settings_interaction(
@@ -1108,10 +885,11 @@ class Logging(Cog):
         )
 
     @cast(Any, commands.hybrid_group)(
-        name="settings", fallback="user", invoke_without_command=True
+        name="settings", fallback="user", invoke_without_command=True,
+        extras={"disable_exempt": "server"},
     )
     async def settings(self, ctx: Context) -> None:
-        """Manage your Fishie privacy and tracking settings."""
+        """Choose what Fishie saves and who can see it."""
         view = await self.privacy_settings_view(ctx)
         view.message = await ctx.send(
             view=view,
@@ -1178,7 +956,7 @@ class Logging(Cog):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def settings_tracking(self, ctx: Context) -> None:
-        """Manage tracking, saved-history, and game-history privacy."""
+        """Choose what Fishie saves and who can see it."""
         view = await self.privacy_settings_view(ctx)
         await ctx.send(
             view=view,
@@ -1186,40 +964,35 @@ class Logging(Cog):
             ephemeral=ctx.interaction is not None,
         )
 
-    @settings.command(name="restore")
+    @settings.command(name="restore", extras={"usage": "", "hide_params": ("server",)})
     @app_commands.describe(server="Restore this server's data instead of your own (Manage Server required).")
     async def settings_restore(self, ctx: Context, server: bool = False) -> None:
-        """Restore pending deletions from the last 31 days."""
+        """Restore data you deleted in the last 31 days."""
         if server:
             if ctx.guild is None or not isinstance(ctx.author, discord.Member) or not ctx.author.guild_permissions.manage_guild:
                 raise commands.BadArgument("You need Manage Server in this server to restore its data.")
             subject, scope = ctx.guild.id, "guild"
         else:
             subject, scope = ctx.author.id, "user"
-        result = await restore(self.bot.pool, subject, scope=scope)
-        await invalidate(self.bot, {"scope": scope, "id": subject, "full": True, "restored": True})
-        text = f"Restored {result['restored']:,} {plural(result['restored'], return_count=False):record}."
+        result = await restore(self.bot.pool, subject, scope=scope, bot=self.bot)
+        text = f"Restored {plural(result['restored']):entry|entries}." if result["restored"] else "Nothing restored."
         if result["skipped"]:
-            text += f" Kept newer data for {result['skipped']:,} {plural(result['skipped'], return_count=False):record}."
+            text += f" Kept {plural(result['skipped']):newer entry|newer entries}."
         if result["pending"]:
-            text += f" Still pending: {result['pending']:,} {plural(result['pending'], return_count=False):record}, due to expired tasks, current data conflicts or another deletion request."
+            text += f" Still pending: {result['pending']:,}."
         await ctx.send(text, ephemeral=ctx.interaction is not None, allowed_mentions=discord.AllowedMentions.none())
 
     @settings.group(name="delete", fallback="info", invoke_without_command=True)
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def settings_delete(self, ctx: Context) -> None:
-        """Explain the 31-day deletion and restore window."""
+        """See how to delete or restore your data."""
         text = (
-            "## Delete saved data\n\n"
-            "Use `settings delete all` to delete your entire Fishie account "
-            "(including wallet, inventory, linked accounts and settings), or choose a category such as `avatar`, `username`, `joins`, "
-            "`voice`, `downloads`, `reactions`, `messages`, `games`, or `currency`.\n\n"
-            "Deleted data is hidden immediately and can be restored for 31 days with `settings restore`.\n\n"
-            "Individual records can be removed with `settings delete avatar <id>` "
-            "or the matching category command. Every deletion requires confirmation.\n\n"
-            "An expiring, pseudonymous birthday reward cooldown is retained after "
-            "account deletion to prevent repeat claims. It expires one year after the reward."
+            "## Delete saved data\n"
+            "One entry: `/settings delete entry`\n"
+            "One category: `/settings delete log`\n"
+            "Your account: `/settings delete account`\n\n"
+            f"{RESTORE_NOTICE}"
         )
         view = discord.ui.LayoutView(timeout=300)
         view.add_item(
@@ -1242,88 +1015,59 @@ class Logging(Cog):
         normalized = _DELETE_ALIASES.get(normalized, normalized)
         return normalized if normalized in _DELETE_SPECS else None
 
-    @staticmethod
-    def _category_choices(
-        current: str,
-        options: tuple[tuple[str, str], ...],
-    ) -> list[app_commands.Choice[str]]:
-        query = current.casefold().strip()
-        return [
-            app_commands.Choice(name=label, value=value)
-            for label, value in options
-            if not query or query in label.casefold() or query in value.casefold()
-        ][:25]
-
     async def _delete_id_choices(
         self,
         interaction: discord.Interaction,
         current: str,
         category: str,
     ) -> list[app_commands.Choice[int]]:
-        """Return saved record IDs for a ``settings delete`` item command."""
-
-        query = current.casefold().strip()
-        seen: set[int] = set()
+        query = str(current or "").strip().casefold()
         choices: list[app_commands.Choice[int]] = []
-        specs = _DELETE_SPECS.get(category, ())
-        for table, column in specs:
-            if table == "user_statuses":
-                continue  # Last-seen cache entries do not have history IDs.
-            try:
-                rows = await self.bot.pool.fetch(
-                    f"SELECT id FROM {table} WHERE {column} = $1 "
-                    "ORDER BY id DESC LIMIT 100",
-                    interaction.user.id,
-                )
-            except Exception:
-                # A category can span tables that are not present in older
-                # installations.  Do not make autocomplete fail because one
-                # optional history table is unavailable.
-                continue
+        seen = set()
+        for table, scope in _entry_specs(category):
+            # Two append-only logs have no id. Microseconds fit Discord's
+            # integer range and allow indexed timestamp lookups on selection.
+            dated = table in _DATED_LOGS
+            key = "created_at" if dated else "id"
+            identifier = "(extract(epoch FROM created_at)*1000000)::bigint" if dated else "id"
+            rows = await self.bot.pool.fetch(
+                f"SELECT {_ENTRY_PREVIEWS[table][1]}, {identifier} AS entry_id FROM {table} "
+                f"WHERE {scope} AND {key} IS NOT NULL ORDER BY {key} DESC LIMIT 100",
+                interaction.user.id,
+            )
             for row in rows:
-                try:
-                    record_id = int(row["id"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if record_id in seen:
-                    continue
-                label = f"{category.replace('_', ' ').title()} record · ID {record_id}"
-                if (
-                    query
-                    and query not in str(record_id)
-                    and query not in label.casefold()
+                record_id = row["entry_id"]
+                label = _entry_label(table, row)
+                if record_id in seen or (
+                    query and query not in str(record_id) and query not in label.casefold()
                 ):
                     continue
                 seen.add(record_id)
-                choices.append(app_commands.Choice(name=label[:100], value=record_id))
+                choices.append(app_commands.Choice(name=label, value=record_id))
                 if len(choices) >= 25:
                     return choices
         return choices
 
-    async def _delete_counts(
-        self, user_id: int, category: str | None
-    ) -> dict[str, int]:
-        categories = (category,) if category else tuple(_DELETE_SPECS)
-        counts: dict[str, int] = {}
-        for name in categories:
-            if name is None:
-                continue
-            total = 0
-            for table, column in _DELETE_SPECS[name]:
-                total += int(
-                    await self.bot.pool.fetchval(
-                        f"SELECT COUNT(*) FROM {table} WHERE {column} = $1", user_id
-                    )
-                    or 0
-                )
-            counts[name] = total
-        return counts
+    async def _has_delete_data(
+        self, subject_id: int, targets: tuple[tuple[str, str], ...]
+    ) -> bool:
+        # Only the live user/server allowlists supply these identifiers.
+        predicates = " OR ".join(
+            f"EXISTS (SELECT FROM {table} WHERE {column} = $1)"
+            for table, column in targets
+        )
+        return await self.bot.pool.fetchval(f"SELECT {predicates}", subject_id)
 
-    async def _delete_user_category(self, user_id: int, category: str) -> int:
-        async with deletion(self.bot.pool, user_id) as conn:
+    async def _delete_user_category(self, user_id: int, category: str) -> None:
+        if category == "games":
+            await flush_click_history(self.bot, user_id)
+        async with deletion(self.bot.pool, user_id, bot=self.bot) as conn:
             if category == "status":
-                return await delete_statuses(conn, user_id)
-            deleted = 0
+                await delete_statuses(conn, user_id)
+                return
+            if category == "currency":
+                await self.bot.currency._locked_wallet(conn, user_id)
+                await ensure_wagers_settled(conn, user_id)
             seen: set[tuple[str, str]] = set()
             for table, column in _DELETE_SPECS[category]:
                 # Some game/reaction tables identify a user through two columns;
@@ -1333,13 +1077,9 @@ class Logging(Cog):
                 if key in seen:
                     continue
                 seen.add(key)
-                result = await conn.execute(
+                await conn.execute(
                     f"DELETE FROM {table} WHERE {column} = $1", user_id
                 )
-                try:
-                    deleted += int(str(result).rsplit(" ", 1)[-1])
-                except (TypeError, ValueError):
-                    continue
             if category == "reactions":
                 await conn.execute(
                     "DELETE FROM reaction_tracking WHERE user_id = $1", user_id
@@ -1348,62 +1088,74 @@ class Logging(Cog):
                 await conn.execute(
                     "DELETE FROM message_tracking WHERE user_id = $1", user_id
                 )
-        if category == "messages":
-            self.bot.db_cache.message_tracking_users.pop(user_id, None)
-        return deleted
 
-    async def _confirm_delete_categories(
-        self, ctx: Context, categories: dict[str, int], *, scope: str = "your"
-    ) -> None:
-        nonzero = {key: count for key, count in categories.items() if count}
-        if not nonzero:
+    async def _confirm_delete_category(self, ctx: Context, category: str) -> None:
+        if category == "currency":
+            try:
+                await ensure_wagers_settled(self.bot.pool, ctx.author.id)
+            except ValueError as error:
+                raise commands.BadArgument(str(error)) from error
+        elif category == "games":
+            await flush_click_history(self.bot, ctx.author.id)
+        if not await self._has_delete_data(ctx.author.id, _DELETE_SPECS[category]):
             await ctx.send(
-                "There is no saved data to delete.",
+                "Nothing to delete.",
                 ephemeral=ctx.interaction is not None,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        lines = [
-            f"**{TRACKING_CATEGORY_LABELS.get(key, key.title())}:** {count:,}"
-            for key, count in nonzero.items()
-        ]
+        questions = {
+            "games": "Delete your game history, click totals and Click Reef progress?",
+            "currency": "Delete your wallet balance, lottery tickets and currency history?",
+            "messages": "Delete your saved messages and turn off message tracking?",
+            "reactions": "Delete your reaction history and turn off reaction tracking?",
+            "xp": "Delete your XP and message counts?",
+        }
+        labels = {_DELETE_ALIASES.get(key, key): label for label, key in _DELETE_CATEGORY_OPTIONS}
+        label = labels.get(category, TRACKING_CATEGORY_LABELS.get(category, category))
+        question = questions.get(category, f"Delete all your saved data for **{label}**?")
         prompt = await ctx.prompt(
-            "This hides the following saved data for "
-            f"{scope}. You have 31 days to restore it.\n\n" + "\n".join(lines),
+            f"{question}\n{RESTORE_NOTICE}",
+            confirm_label="Delete",
             ephemeral=ctx.interaction is not None,
             delete_after=False,
         )
         if not prompt:
-            await ctx.send("No data was deleted.", ephemeral=True)
+            await ctx.send("Cancelled.", ephemeral=True)
             return
-        await prompt.edit(content="Deleting your saved data…", view=None)
-        removed = 0
-        for category in nonzero:
-            removed += await self._delete_user_category(ctx.author.id, category)
-        await prompt.edit(content=f"Deleted {removed:,} saved record(s). {RESTORE_NOTICE}")
+        await prompt.edit(content="Deleting…", view=None)
+        try:
+            await self._delete_user_category(ctx.author.id, category)
+        except ValueError as error:
+            if category != "currency":
+                raise
+            # A wager may have started while the confirmation was open.
+            await prompt.edit(content=str(error))
+            return
+        await prompt.edit(content=f"Deleted. {RESTORE_NOTICE}")
 
     @settings_delete.command(name="account")
     async def settings_delete_account(self, ctx: Context) -> None:
-        """Delete your entire Fishie account after confirmation. Restorable for 31 days."""
+        """Delete your Fishie account. You have 31 days to restore it."""
         await self.settings_delete_all(ctx)
 
     @settings_delete.command(name="log")
-    @app_commands.describe(category="Which history to delete after confirmation.")
+    @app_commands.describe(category="What to delete.")
     @app_commands.choices(category=_LOG_CHOICES)
     async def settings_delete_log(self, ctx: Context, category: str) -> None:
-        """Delete one category of saved data. Restorable for 31 days."""
+        """Delete one category of saved data."""
         if not self._delete_category(category):
-            raise commands.BadArgument("Select a log category.")
+            raise commands.BadArgument("Choose a category in `/settings delete log`.")
         await self.settings_delete_all(ctx, category)
 
     @settings_delete.command(name="entry")
-    @app_commands.describe(category="Log containing the entry.", id="Your saved record ID.")
+    @app_commands.describe(category="Type of history.", id="Choose a saved entry.")
     @app_commands.choices(category=_ENTRY_CHOICES)
     async def settings_delete_entry(self, ctx: Context, category: str, id: int) -> None:
-        """Review and delete a single entry from your saved history."""
+        """Delete one saved entry."""
         selected = self._delete_category(category)
         if not selected or selected in {"messages", "voice"}:
-            raise commands.BadArgument("Select a log with individual entries.")
+            raise commands.BadArgument("Choose a category in `/settings delete entry`.")
         await self._delete_single_record(ctx, selected, id)
 
     @settings_delete_entry.autocomplete("id")
@@ -1422,365 +1174,215 @@ class Logging(Cog):
     async def settings_delete_all(
         self, ctx: Context, category: str | None = None
     ) -> None:
-        """Delete your entire Fishie account, or one category, with a 31-day restore window."""
+        """Delete a category, or your whole account if you leave it blank."""
         selected = self._delete_category(category)
         if category and selected is None:
             raise commands.BadArgument(
-                "Unknown category. Use avatar, username, display-name, nickname, "
-                "servertag, discrim, joins, voice, status, commands, xp, pokemon, corn, "
-                "emoji, downloads, reactions, messages, games, or currency."
+                "Unknown category. Choose one in `/settings delete log`."
             )
         if selected is None:
             prompt = await ctx.prompt(
-                "Delete your entire Fishie account, including your wallet, inventory, linked accounts, "
-                "settings and history? Data is hidden immediately and permanently deleted after 31 days. "
-                "You can restore it during that time. You will need to log into the website again.",
+                "Delete your Fishie account, wallet, inventory, account links, settings and history?\n"
+                "You'll be signed out. Your data is hidden now and deleted permanently after 31 days.\n"
+                "To prevent repeat claims, we keep a birthday reward check for one year after you claim it.",
+                confirm_label="Delete account",
                 ephemeral=ctx.interaction is not None, delete_after=False,
             )
             if not prompt:
                 return
             try:
-                removed = await delete_account(self.bot, ctx.author.id)
+                await delete_account(self.bot, ctx.author.id)
             except ValueError as error:
                 raise commands.BadArgument(str(error)) from error
-            await prompt.edit(content=f"Deleted {removed:,} records. {RESTORE_NOTICE}", view=None)
+            await prompt.edit(content=f"Account hidden. {RESTORE_NOTICE}", view=None)
             return
-        counts = await self._delete_counts(ctx.author.id, selected)
-        await self._confirm_delete_categories(ctx, counts)
-
-    @settings_delete_all.autocomplete("category")
-    async def settings_delete_category_autocomplete(
-        self, _interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return self._category_choices(current, _DELETE_CATEGORY_OPTIONS)
+        await self._confirm_delete_category(ctx, selected)
 
     async def _delete_single_record(
         self, ctx: Context, category: str, record_id: int
     ) -> None:
-        specs = _DELETE_SPECS[category]
-        rows: list[Any] = []
-        for table, column in specs:
-            if table == "user_statuses":
-                continue
-            # Every individual command currently exposed by this group uses a
-            # serial/identity ``id`` column.  A missing table/column is handled
-            # as an absent record rather than leaking a database error.
-            try:
-                rows.extend(
-                    await self.bot.pool.fetch(
-                        f"SELECT * FROM {table} WHERE {column} = $1 AND id = $2",
-                        ctx.author.id,
-                        record_id,
-                    )
-                )
-            except Exception:
-                continue
-        if not rows:
-            await ctx.send(
-                f"No {TRACKING_CATEGORY_LABELS.get(category, category)} record found with ID `{record_id}`.",
-                ephemeral=ctx.interaction is not None,
-                allowed_mentions=discord.AllowedMentions.none(),
+        if not 0 < record_id < 2**63:
+            raise commands.BadArgument("Choose a saved entry in `/settings delete entry`.")
+        matches = {}
+        for table, scope in _entry_specs(category):
+            if table in _DATED_LOGS:
+                try:
+                    key = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=record_id)
+                except OverflowError:
+                    continue
+                predicate = "created_at = $2"
+            else:
+                key = record_id
+                predicate = "id = $2::bigint"
+            rows = await self.bot.pool.fetch(
+                f"SELECT {_ENTRY_PREVIEWS[table][1]}, ctid::text AS location, xmin::text AS version FROM {table} "
+                f"WHERE {scope} AND {predicate} LIMIT 26",
+                ctx.author.id, key,
             )
+            for row in rows:
+                matches[table, row["location"]] = (table, scope, predicate, key, row)
+        if not matches:
+            await ctx.send("Entry not found.", ephemeral=True)
             return
-        row = rows[0]
-        value = next(
-            (
-                str(row[key])
-                for key in (
-                    "username",
-                    "display_name",
-                    "nickname",
-                    "tag",
-                    "discrim",
-                    "avatar",
-                    "status",
-                    "emoji_id",
-                    "site",
-                    "command",
-                )
-                if row.get(key) is not None
-            ),
-            category.title(),
+        if len(matches) > 25:
+            raise commands.BadArgument("Too many matching entries. Nothing was deleted.")
+
+        def label(match):
+            return _entry_label(match[0], match[-1])
+
+        match = await ctx.disambiguate(
+            list(matches.values()), label, ephemeral=ctx.interaction is not None
         )
-        created = row.get("created_at") or row.get("time") or row.get("started_at")
-        when = discord.utils.format_dt(created, "R") if created else "an unknown time"
+        table, scope, predicate, key, row = match
+        name = discord.utils.escape_markdown(label(match))
         prompt = await ctx.prompt(
-            f"Delete this saved {TRACKING_CATEGORY_LABELS.get(category, category)} record?\n"
-            f"**Value:** `{value}`\n**Saved:** {when}\n**ID:** `{record_id}`\n{RESTORE_NOTICE}",
+            f"Delete **{name}**?\n{RESTORE_NOTICE}",
+            confirm_label="Delete",
             ephemeral=ctx.interaction is not None,
+            allowed_mentions=discord.AllowedMentions.none(),
             delete_after=False,
         )
         if not prompt:
-            await ctx.send("No data was deleted.", ephemeral=True)
+            await ctx.send("Cancelled.", ephemeral=True)
             return
-        await prompt.edit(content="Deleting the selected record…", view=None)
-        removed = 0
-        async with deletion(self.bot.pool, ctx.author.id) as conn:
+        # The same id can exist in several tables. Match the exact previewed
+        # row and version as well as its owner, even if it changed mid-prompt.
+        async with deletion(self.bot.pool, ctx.author.id, bot=self.bot) as conn:
+            where = f"{scope} AND {predicate} AND ctid::text = $3 AND xmin::text = $4"
+            args = (ctx.author.id, key, row["location"], row["version"])
             if category == "status":
-                removed = await delete_statuses(conn, ctx.author.id, record_id)
-                specs = ()
-            for table, column in specs:
-                result = await conn.execute(
-                    f"DELETE FROM {table} WHERE {column} = $1 AND id = $2",
-                    ctx.author.id, record_id,
+                locked = await conn.fetchval(
+                    f"SELECT 1 FROM {table} WHERE {where} FOR UPDATE", *args
                 )
-                removed += int(result.rsplit(" ", 1)[-1])
-        await prompt.edit(content=f"Deleted {removed:,} record(s). {RESTORE_NOTICE}")
-
-    async def _delete_item_command(
-        self, ctx: Context, category: str, record_id: int
-    ) -> None:
-        await self._delete_single_record(ctx, category, record_id)
+                removed = locked and await delete_statuses(
+                    conn, ctx.author.id, record_id, source=table
+                )
+            else:
+                removed = await conn.fetchval(
+                    f"DELETE FROM {table} WHERE {where} RETURNING 1", *args
+                )
+        result = f"Deleted. {RESTORE_NOTICE}" if removed else "That entry changed. Nothing was deleted."
+        await prompt.edit(content=result, view=None)
 
     @settings_delete.command(name="avatar")
     @app_commands.describe(id="ID of the saved avatar to remove.")
     async def settings_delete_avatar(self, ctx: Context, id: int) -> None:
-        """Delete one saved avatar record after confirmation."""
-        await self._delete_item_command(ctx, "avatar", id)
+        """Delete one avatar entry."""
+        await self._delete_single_record(ctx, "avatar", id)
 
     @settings_delete.command(name="username")
-    @app_commands.describe(id="ID of the saved username record to delete.")
+    @app_commands.describe(id="Choose a saved username entry.")
     async def settings_delete_username(self, ctx: Context, id: int) -> None:
-        """Delete one saved username record after confirmation."""
-        await self._delete_item_command(ctx, "username", id)
+        """Delete one username entry."""
+        await self._delete_single_record(ctx, "username", id)
 
     @settings_delete.command(name="display-name", aliases=("display",))
-    @app_commands.describe(id="ID of the saved display-name record to delete.")
+    @app_commands.describe(id="Choose a saved display name entry.")
     async def settings_delete_display(self, ctx: Context, id: int) -> None:
-        """Delete one saved display-name record after confirmation."""
-        await self._delete_item_command(ctx, "display_name", id)
+        """Delete one display name entry."""
+        await self._delete_single_record(ctx, "display_name", id)
 
     @settings_delete.command(name="nickname")
-    @app_commands.describe(id="ID of the saved nickname record to delete.")
+    @app_commands.describe(id="Choose a saved nickname entry.")
     async def settings_delete_nickname(self, ctx: Context, id: int) -> None:
-        """Delete one saved nickname record after confirmation."""
-        await self._delete_item_command(ctx, "nickname", id)
+        """Delete one nickname entry."""
+        await self._delete_single_record(ctx, "nickname", id)
 
     @settings_delete.command(name="servertag", aliases=("stag", "tag"))
-    @app_commands.describe(id="ID of the saved server-tag record to delete.")
+    @app_commands.describe(id="Choose a saved server tag entry.")
     async def settings_delete_servertag(self, ctx: Context, id: int) -> None:
-        """Delete one saved server-tag record after confirmation."""
-        await self._delete_item_command(ctx, "servertag", id)
+        """Delete one server tag entry."""
+        await self._delete_single_record(ctx, "servertag", id)
 
     @settings_delete.command(name="discriminator", aliases=("discrim",))
-    @app_commands.describe(id="ID of the saved discriminator record to delete.")
+    @app_commands.describe(id="Choose a saved discriminator entry.")
     async def settings_delete_discriminator(self, ctx: Context, id: int) -> None:
-        """Delete one saved discriminator record after confirmation."""
-        await self._delete_item_command(ctx, "discriminators", id)
+        """Delete one discriminator entry."""
+        await self._delete_single_record(ctx, "discriminators", id)
 
     @settings_delete.command(name="joins", aliases=("join",))
-    @app_commands.describe(id="ID of the saved server-join record to delete.")
+    @app_commands.describe(id="Choose a saved server join entry.")
     async def settings_delete_joins(self, ctx: Context, id: int) -> None:
-        """Delete one saved server-join record after confirmation."""
-        await self._delete_item_command(ctx, "joins", id)
+        """Delete one server join entry."""
+        await self._delete_single_record(ctx, "joins", id)
 
     @settings_delete.command(name="status")
-    @app_commands.describe(id="ID of the saved status record to delete.")
+    @app_commands.describe(id="Choose a saved status entry.")
     async def settings_delete_status(self, ctx: Context, id: int) -> None:
-        """Delete one saved status record after confirmation."""
-        await self._delete_item_command(ctx, "status", id)
+        """Delete one status entry."""
+        await self._delete_single_record(ctx, "status", id)
 
     @settings_delete.command(name="pokemon")
-    @app_commands.describe(id="ID of the saved Pokémon record to delete.")
+    @app_commands.describe(id="Choose a saved Pokémon entry.")
     async def settings_delete_pokemon(self, ctx: Context, id: int) -> None:
-        """Delete one saved Pokémon record after confirmation."""
-        await self._delete_item_command(ctx, "pokemon", id)
+        """Delete one Pokémon solve entry."""
+        await self._delete_single_record(ctx, "pokemon", id)
 
     @settings_delete.command(name="corn")
-    @app_commands.describe(id="ID of the saved corn-reaction record to delete.")
+    @app_commands.describe(id="Choose a saved corn reaction entry.")
     async def settings_delete_corn(self, ctx: Context, id: int) -> None:
-        """Delete one saved corn-reaction record after confirmation."""
-        await self._delete_item_command(ctx, "corn", id)
+        """Delete one corn reaction entry."""
+        await self._delete_single_record(ctx, "corn", id)
 
     @settings_delete.command(name="reaction", aliases=("reactions",))
-    @app_commands.describe(id="ID of the saved reaction record to delete.")
+    @app_commands.describe(id="Choose a saved reaction entry.")
     async def settings_delete_reaction(self, ctx: Context, id: int) -> None:
-        """Delete one saved reaction record after confirmation."""
-        await self._delete_item_command(ctx, "reactions", id)
+        """Delete one reaction entry."""
+        await self._delete_single_record(ctx, "reactions", id)
 
     @settings_delete.command(name="game", aliases=("games",))
-    @app_commands.describe(id="ID of the saved game record to delete.")
+    @app_commands.describe(id="Choose a saved game entry.")
     async def settings_delete_game(self, ctx: Context, id: int) -> None:
-        """Delete saved game records after confirmation."""
-        await self._delete_item_command(ctx, "games", id)
+        """Delete one saved game."""
+        await self._delete_single_record(ctx, "games", id)
 
     @settings_delete.command(name="xp")
-    @app_commands.describe(id="ID of the saved XP record to delete.")
+    @app_commands.describe(id="Choose a saved XP entry.")
     async def settings_delete_xp(self, ctx: Context, id: int) -> None:
-        """Delete one saved XP/message record after confirmation."""
-        await self._delete_item_command(ctx, "xp", id)
+        """Delete one XP entry."""
+        await self._delete_single_record(ctx, "xp", id)
 
     @settings_delete.command(name="commands", aliases=("command",))
-    @app_commands.describe(id="ID of the saved command-log record to delete.")
+    @app_commands.describe(id="Choose a saved command log entry.")
     async def settings_delete_commands(self, ctx: Context, id: int) -> None:
-        """Delete one saved command-log record after confirmation."""
-        await self._delete_item_command(ctx, "commands", id)
+        """Delete one command entry."""
+        await self._delete_single_record(ctx, "commands", id)
 
     @settings_delete.command(name="emoji")
-    @app_commands.describe(id="ID of the saved emoji-statistics record to delete.")
+    @app_commands.describe(id="Choose a saved emoji statistics entry.")
     async def settings_delete_emoji(self, ctx: Context, id: int) -> None:
-        """Delete one saved emoji-statistics record after confirmation."""
-        await self._delete_item_command(ctx, "emoji", id)
+        """Delete one emoji entry."""
+        await self._delete_single_record(ctx, "emoji", id)
 
     @settings_delete.command(name="downloads", aliases=("download",))
-    @app_commands.describe(id="ID of the saved download record to delete.")
+    @app_commands.describe(id="Choose a saved download entry.")
     async def settings_delete_downloads(self, ctx: Context, id: int) -> None:
-        """Delete one saved download record after confirmation."""
-        await self._delete_item_command(ctx, "downloads", id)
+        """Delete one download entry."""
+        await self._delete_single_record(ctx, "downloads", id)
 
     @settings_delete.command(name="currency")
-    @app_commands.describe(id="ID of the saved currency record to delete.")
+    @app_commands.describe(id="Choose a saved currency entry.")
     async def settings_delete_currency(self, ctx: Context, id: int) -> None:
-        """Delete one saved currency record after confirmation."""
-        await self._delete_item_command(ctx, "currency", id)
-
-    @settings_delete_avatar.autocomplete("id")
-    async def settings_delete_avatar_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "avatar")
-
-    @settings_delete_username.autocomplete("id")
-    async def settings_delete_username_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "username")
-
-    @settings_delete_display.autocomplete("id")
-    async def settings_delete_display_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "display_name")
-
-    @settings_delete_nickname.autocomplete("id")
-    async def settings_delete_nickname_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "nickname")
-
-    @settings_delete_servertag.autocomplete("id")
-    async def settings_delete_servertag_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "servertag")
-
-    @settings_delete_discriminator.autocomplete("id")
-    async def settings_delete_discriminator_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "discriminators")
-
-    @settings_delete_joins.autocomplete("id")
-    async def settings_delete_joins_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "joins")
-
-    @settings_delete_status.autocomplete("id")
-    async def settings_delete_status_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "status")
-
-    @settings_delete_pokemon.autocomplete("id")
-    async def settings_delete_pokemon_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "pokemon")
-
-    @settings_delete_corn.autocomplete("id")
-    async def settings_delete_corn_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "corn")
-
-    @settings_delete_reaction.autocomplete("id")
-    async def settings_delete_reaction_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "reactions")
-
-    @settings_delete_game.autocomplete("id")
-    async def settings_delete_game_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "games")
-
-    @settings_delete_xp.autocomplete("id")
-    async def settings_delete_xp_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "xp")
-
-    @settings_delete_commands.autocomplete("id")
-    async def settings_delete_commands_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "commands")
-
-    @settings_delete_emoji.autocomplete("id")
-    async def settings_delete_emoji_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "emoji")
-
-    @settings_delete_downloads.autocomplete("id")
-    async def settings_delete_downloads_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "downloads")
-
-    @settings_delete_currency.autocomplete("id")
-    async def settings_delete_currency_id_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[int]]:
-        return await self._delete_id_choices(interaction, current, "currency")
+        """Delete one currency entry."""
+        await self._delete_single_record(ctx, "currency", id)
 
     @settings.command(name="accounts")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def settings_accounts(self, ctx: Context) -> None:
         """Connect or manage your external accounts."""
-        # Keep this view shared with the legacy ``fish accounts`` command so
-        # both entry points always expose the same account actions.
-        from extensions.settings import ManageAccountsView
+        from extensions.settings import send_accounts
 
-        row = await self.bot.pool.fetchrow(
-            "SELECT lastfm, steam, roblox, letterboxd, anilist FROM accounts "
-            "WHERE user_id = $1",
-            ctx.author.id,
-        )
-        view = ManageAccountsView(
-            ctx,
-            row=row,
-            lastfm_connected=bool(row and row["lastfm"]),
-            steam_connected=bool(row and row["steam"]),
-            anilist_connected=bool(row and row["anilist"]),
-        )
-        await ctx.send(
-            view=view,
-            allowed_mentions=discord.AllowedMentions.none(),
-            ephemeral=ctx.interaction is not None,
-        )
+        await send_accounts(ctx)
 
     @settings.command(name="anilist")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def settings_anilist(self, ctx: Context) -> None:
         """Choose whether AniList profiles open on anime, manga, or characters."""
-        from extensions.anime import AniListSettingsView
+        from extensions.anime import send_anilist_settings
 
-        default_media = await self.bot.pool.fetchval(
-            "SELECT anilist_default_media FROM user_settings WHERE user_id = $1",
-            ctx.author.id,
-        )
-        if default_media not in {"anime", "manga", "characters"}:
-            default_media = "anime"
-        await ctx.send(
-            view=AniListSettingsView(ctx, default_media),
-            allowed_mentions=discord.AllowedMentions.none(),
-            ephemeral=ctx.interaction is not None,
-        )
+        await send_anilist_settings(ctx, ephemeral=ctx.interaction is not None)
 
     @settings.group(name="server", fallback="view", invoke_without_command=True)
     @commands.guild_only()
@@ -1791,20 +1393,13 @@ class Logging(Cog):
         """Manage server tracking and automation channels."""
         if ctx.invoked_subcommand is not None:
             return
-        from .server import ServerSettingsView
-
-        view = await ServerSettingsView.create(ctx)
-        view.message = await ctx.send(
-            view=view,
-            allowed_mentions=discord.AllowedMentions.none(),
-            ephemeral=ctx.interaction is not None,
-        )
+        await self._send_server_settings_panel(ctx)
 
     @settings_server.command(name="restore")
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     async def settings_server_restore(self, ctx: GuildContext) -> None:
-        """Restore server data pending deletion from the last 31 days."""
+        """Restore server data deleted in the last 31 days."""
         await self.settings_restore(ctx, server=True)
 
     @settings_server.command(name="auto-download")
@@ -2018,54 +1613,20 @@ class Logging(Cog):
             "hourly-posts, auto-reactions, or poketwo."
         )
 
-    @settings_server_manage.autocomplete("feature")
-    async def settings_server_manage_feature_autocomplete(
-        self, _interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        features = (
-            ("Clownboard", "clownboard"),
-            ("Pinboard", "pinboard"),
-            ("Dehoist", "dehoist"),
-            ("Custom role", "custom-role"),
-            ("Snipe", "snipe"),
-            ("Edit snipe", "editsnipe"),
-            ("Honeypot", "honeypot"),
-            ("Auto-downloads", "auto-downloads"),
-            ("Auto-upload", "auto-upload"),
-            ("Hourly posts", "hourly-posts"),
-            ("Auto-reactions", "auto-reactions"),
-            ("Pokétwo", "poketwo"),
-        )
-        current = current.casefold()
-        return [
-            app_commands.Choice(name=label, value=value)
-            for label, value in features
-            if not current or current in label.casefold()
-        ][:25]
-
     @settings_server.command(name="tracking")
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     @app_commands.allowed_installs(guilds=True)
     @app_commands.allowed_contexts(guilds=True)
     async def settings_server_tracking(self, ctx: GuildContext) -> None:
-        """Manage tracking categories collected for this server."""
-        row = await self.bot.pool.fetchrow(
-            "SELECT tracking_enabled, history_public FROM guild_settings WHERE guild_id = $1",
-            ctx.guild.id,
-        )
-        records = await self.bot.pool.fetchrow(
-            "SELECT items FROM guild_opted_out WHERE guild_id = $1", ctx.guild.id
-        )
-        opted: set[str] = (
-            {str(item) for item in (records["items"] or ())} if records else set()
-        )
+        """Choose what Fishie saves for this server."""
+        saved = await guild_preferences(self.bot.pool, ctx.guild.id)
         await ctx.send(
             view=GuildTrackingSettingsView(
                 ctx,
-                tracking_enabled=bool(row["tracking_enabled"]) if row else True,
-                history_public=bool(row["history_public"]) if row else True,
-                opted_out=opted,
+                tracking_enabled=saved["tracking_enabled"],
+                history_public=saved["history_public"],
+                opted_out=set(saved["items"]),
             ),
             allowed_mentions=discord.AllowedMentions.none(),
             ephemeral=ctx.interaction is not None,
@@ -2089,11 +1650,9 @@ class Logging(Cog):
             await self.settings_server_delete_all(ctx, category)
             return
         text = (
-            "## Delete server data\n\n"
-            "Use `settings server delete all` to review all saved server records, "
-            "or specify a category such as `avatars`, `icons`, `names`, `joins`, "
-            "`voice`, `status`, `commands`, `emoji`, `downloads`, `corn`, `reactions`, "
-            "`tags`, or `mudae`. Every deletion requires confirmation."
+            "## Delete server data\n"
+            "Choose a category or all server data in `/config data delete`.\n"
+            "Restore within 31 days with `/config data restore`."
         )
         view = discord.ui.LayoutView(timeout=300)
         view.add_item(
@@ -2108,38 +1667,14 @@ class Logging(Cog):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    async def _server_delete_counts(
-        self, guild_id: int, category: str | None
-    ) -> dict[str, int]:
-        categories = (
-            (category,)
-            if category
-            else tuple(key for key in _SERVER_DELETE_SPECS if key != "all")
-        )
-        counts: dict[str, int] = {}
-        for name in categories:
-            total = 0
-            for table, column in _SERVER_DELETE_SPECS[name]:
-                total += int(
-                    await self.bot.pool.fetchval(
-                        f"SELECT COUNT(*) FROM {table} WHERE {column} = $1", guild_id
-                    )
-                    or 0
-                )
-            counts[name] = total
-        return counts
-
-    async def _delete_server_category(self, guild_id: int, category: str) -> int:
-        async with deletion(self.bot.pool, guild_id, scope="guild", full=category == "all") as conn:
-            deleted = 0
+    async def _delete_server_category(self, guild_id: int, category: str) -> None:
+        async with deletion(
+            self.bot.pool, guild_id, scope="guild", full=category == "all", bot=self.bot
+        ) as conn:
             for table, column in _SERVER_DELETE_SPECS[category]:
-                result = await conn.execute(
+                await conn.execute(
                     f"DELETE FROM {table} WHERE {column} = $1", guild_id
                 )
-                try:
-                    deleted += int(str(result).rsplit(" ", 1)[-1])
-                except (TypeError, ValueError):
-                    continue
             if category == "all":
                 # Settings are configuration rather than history, but removing
                 # them here leaves the server in a clean state and matches the
@@ -2152,17 +1687,9 @@ class Logging(Cog):
                     "honeypot_channels",
                     "guild_log_channels",
                 ):
-                    try:
-                        await conn.execute(
-                            f"DELETE FROM {table} WHERE guild_id = $1", guild_id
-                        )
-                    except Exception:
-                        continue
-                self.bot.db_cache.set_guild_history_public(guild_id, True)
-                self.bot.db_cache.guild_tracking_disabled.discard(guild_id)
-        if category == "all":
-            self.bot.cached_honeypots.pop(guild_id, None)
-        return deleted
+                    await conn.execute(
+                        f"DELETE FROM {table} WHERE guild_id = $1", guild_id
+                    )
 
     async def settings_server_delete_all(
         self, ctx: GuildContext, category: str | None = None
@@ -2171,30 +1698,32 @@ class Logging(Cog):
         normalized = (category or "all").strip().casefold().replace("_", "-")
         if normalized not in _SERVER_DELETE_SPECS:
             raise commands.BadArgument(
-                "Unknown server-data category. Use avatars, icons, names, joins, "
-                "voice, status, commands, emoji, downloads, corn, reactions, messages, tags, or mudae."
+                "Unknown category. Choose one in `/config data delete`."
             )
-        if normalized == "all":
-            counts = await self._server_delete_counts(ctx.guild.id, None)
-        else:
-            counts = await self._server_delete_counts(ctx.guild.id, normalized)
-        nonzero = {key: count for key, count in counts.items() if count}
-        if not nonzero:
+        if not await self._has_delete_data(ctx.guild.id, _SERVER_DELETE_SPECS[normalized]):
             await ctx.send(
-                "There is no saved server data to delete.",
+                "Nothing to delete.",
                 ephemeral=ctx.interaction is not None,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        lines = [f"**{key.title()}:** {count:,}" for key, count in nonzero.items()]
+        server = discord.utils.escape_markdown(ctx.guild.name)
+        labels = {key: label for label, key in _SERVER_DELETE_CATEGORY_OPTIONS}
+        question = (
+            f"Delete all saved data for **{server}**? This also resets Fishie's settings, automations and log channels."
+            if normalized == "all"
+            else f"Delete **{labels.get(normalized, normalized.title())}** for **{server}**?"
+        )
+        notice = "Restore within 31 days with `/config data restore`."
         prompt = await ctx.prompt(
-            f"This hides saved data for **{ctx.guild.name}**. "
-            "You have 31 days to restore it with `settings restore true`.\n\n" + "\n".join(lines),
+            f"{question}\n{notice}",
+            confirm_label="Delete",
+            allowed_mentions=discord.AllowedMentions.none(),
             ephemeral=ctx.interaction is not None,
             delete_after=False,
         )
         if not prompt:
-            await ctx.send("No server data was deleted.", ephemeral=True)
+            await ctx.send("Cancelled.", ephemeral=True)
             return
         # The confirmation view can stay open while the administrator's
         # permissions change. Re-check the live member before any destructive
@@ -2214,15 +1743,8 @@ class Logging(Cog):
             )
             return
         await prompt.edit(content="Deleting saved server data…", view=None)
-        removed = 0
-        if normalized == "all":
-            for key in _SERVER_DELETE_SPECS:
-                if key != "all":
-                    removed += await self._delete_server_category(ctx.guild.id, key)
-            removed += await self._delete_server_category(ctx.guild.id, "all")
-        else:
-            removed = await self._delete_server_category(ctx.guild.id, normalized)
-        await prompt.edit(content=f"Deleted {removed:,} saved server record(s).")
+        await self._delete_server_category(ctx.guild.id, normalized)
+        await prompt.edit(content=f"Deleted. {notice}")
 
     @settings.command(
         name="hourly-posts",
@@ -2379,10 +1901,11 @@ class Logging(Cog):
     @commands.hybrid_group(
         name="tracking",
         aliases=("logging",),
+        extras={"disable_exempt": "server"},
         fallback="user",
     )
     async def logging(self, ctx: Context):
-        """Manage your personal tracking settings for the bot."""
+        """Choose what Fishie saves and who can see it."""
         await ctx.send(
             view=await self.privacy_settings_view(ctx),
             allowed_mentions=discord.AllowedMentions.none(),
@@ -2391,7 +1914,7 @@ class Logging(Cog):
 
     @logging.command(name="messages", aliases=("message",))
     async def logging_messages(self, ctx: Context) -> None:
-        """Turn message tracking on or off, including manual imports of past messages."""
+        """Manage your private message history."""
         await ctx.send(
             view=MessageTrackingView(ctx),
             allowed_mentions=discord.AllowedMentions.none(),
@@ -2400,7 +1923,7 @@ class Logging(Cog):
 
     @logging.command(name="reactions", aliases=("reaction",))
     async def logging_reactions(self, ctx: Context) -> None:
-        """Enable or disable opt-in reaction history tracking."""
+        """Manage reaction tracking."""
         enabled = self.bot.db_cache.reaction_tracking_enabled(ctx.author.id)
         await ctx.send(
             view=ReactionTrackingView(ctx, enabled),
@@ -2442,6 +1965,7 @@ class Logging(Cog):
     @commands.hybrid_group(
         name="tracking-delete",
         aliases=("logging-delete",),
+        extras={"disable_exempt": "server"},
         fallback="info",
         hidden=True,
         with_app_command=False,
@@ -2454,7 +1978,7 @@ class Logging(Cog):
         is no duplicate top-level slash command.
         """
         await ctx.send(
-            "Please use `settings delete` to manage or delete saved tracking data.",
+            "Use `fish settings delete` to manage your data.",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -2487,15 +2011,15 @@ class Logging(Cog):
 
         label = emoji_name or str(emoji_id)
         msg = await ctx.prompt(
-            f"Delete all of your saved reaction logs for {label}? {RESTORE_NOTICE}",
+            f"Delete your reaction history for {label}? {RESTORE_NOTICE}",
             ephemeral=True,
             delete_after=False,
         )
         if not msg:
-            await ctx.send("Good choice.", ephemeral=True)
+            await ctx.send("Cancelled.", ephemeral=True)
             return
 
-        await msg.edit(content="Okay, deleting those reaction logs.", view=None)
+        await msg.edit(content="Deleting…", view=None)
         async with deletion(self.bot.pool, ctx.author.id) as conn:
             if emoji_id is None:
                 deleted = await conn.execute(
@@ -2513,325 +2037,33 @@ class Logging(Cog):
                     emoji_id,
                 )
         count = deleted.rsplit(" ", 1)[-1]
-        await msg.edit(content=f"Deleted {count} reaction log(s) for {label}.")
+        await msg.edit(content=f"Deleted {plural(int(count)):reaction} for {label}.")
 
-    async def easy_delete(
-        self,
-        message: discord.Message,
-        prompt: Union[
-            Literal["avatars"],
-            Literal["guild_avatars"],
-            Literal["username_logs"],
-            Literal["display_name_logs"],
-            Literal["stag_logs"],
-            Literal["nickname_logs"],
-            Literal["discrim_logs"],
-            Literal["member_join_logs"],
-            Literal["tags"],
-            Literal["emoji_stats"],
-        ],
-        id: int,
-        author_id: int,
-    ):
-        await message.edit(content=f"Deleting ID `{id}`", attachments=[], view=None)
-
-        sql = f"""DELETE FROM {prompt} WHERE id = $1 AND {format_table[prompt]} = $2 RETURNING *"""
-        async with deletion(self.bot.pool, author_id) as conn:
-            results = await conn.fetch(sql, id, author_id)
-
-        if not bool(results):
-            return await message.edit(
-                content="Nothing was deleted. Maybe try a different ID."
-            )
-
-        await message.edit(content=f"Deleted ID `{id}`. {RESTORE_NOTICE}")
-
+    # Keep old prefix routes (including disabled-command names) notice-only.
     @logging_delete.command(name="avatar", hidden=True)
-    @interaction_only()
-    async def ldelete_avatar(self, ctx: GuildContext, id: int, guild: bool = False):
-        """Delete a saved avatar."""
-
-        table = ["avatars", "guild_avatars"][guild]
-        user = ["user_id", "member_id"][guild]
-        avatar = await self.bot.pool.fetchval(
-            f"SELECT avatar FROM {table} WHERE {user} = $1 AND id = $2",
-            ctx.author.id,
-            id,
-        )
-
-        message = await ctx.prompt(
-            f"This is your avatar with the ID `{id}`. Are you sure you want to delete this?",
-            ephemeral=True,
-            delete_after=False,
-            file=discord.File(await to_image(ctx.session, avatar), "avatar.png"),
-        )
-
-        if not message:
-            return await ctx.send("Good choice.", ephemeral=True)
-
-        await self.easy_delete(
-            message, "guild_avatars" if guild else "avatars", id, ctx.author.id
-        )
+    async def ldelete_avatar(self, ctx: Context) -> None:
+        await self.logging_delete(ctx)
 
     @logging_delete.command(name="username", hidden=True)
-    @interaction_only()
-    async def ldelete_username(
-        self, ctx: GuildContext, id: int = commands.param(displayed_name="username")
-    ):
-        """Delete a saved username."""
-
-        name = await self.bot.pool.fetchval(
-            "SELECT username FROM username_logs WHERE user_id = $1 AND id = $2",
-            ctx.author.id,
-            id,
-        )
-
-        message = await ctx.prompt(
-            f"`{name}` is the named saved with the ID `{id}`. Are you sure you want to delete this?",
-            ephemeral=True,
-            delete_after=False,
-        )
-
-        if not message:
-            return await ctx.send("Good choice.", ephemeral=True)
-
-        await self.easy_delete(message, "username_logs", id, ctx.author.id)
-
-    @ldelete_username.autocomplete("id")
-    async def ldu_ac(
-        self, interaction: discord.Interaction, current: str
-    ) -> List[app_commands.Choice[int]]:
-        usernames = await self.bot.pool.fetch(
-            "SELECT * FROM username_logs WHERE user_id = $1", interaction.user.id
-        )
-
-        return [
-            app_commands.Choice(name=username["username"], value=username["id"])
-            for username in usernames
-            if current.lower() in str(username["username"]).lower()
-        ]
+    async def ldelete_username(self, ctx: Context) -> None:
+        await self.logging_delete(ctx)
 
     @logging_delete.command(name="nickname", hidden=True)
-    @interaction_only()
-    async def ldelete_nickname(
-        self, ctx: GuildContext, id: int = commands.param(displayed_name="nickname")
-    ):
-        """Delete a saved nickname."""
-
-        name = await self.bot.pool.fetchval(
-            "SELECT nickname FROM nickname_logs WHERE user_id = $1 AND id = $2",
-            ctx.author.id,
-            id,
-        )
-
-        message = await ctx.prompt(
-            f"`{name}` is the nickname saved with the ID `{id}`. Are you sure you want to delete this?",
-            ephemeral=True,
-            delete_after=False,
-        )
-
-        if not message:
-            return await ctx.send("Good choice.", ephemeral=True)
-
-        await self.easy_delete(message, "nickname_logs", id, ctx.author.id)
-
-    @ldelete_nickname.autocomplete("id")
-    async def ldn_ac(
-        self, interaction: discord.Interaction, current: str
-    ) -> List[app_commands.Choice[int]]:
-        nicknames = await self.bot.pool.fetch(
-            "SELECT * FROM nickname_logs WHERE user_id = $1", interaction.user.id
-        )
-
-        return [
-            app_commands.Choice(
-                name=f"{nick['nickname']} - {nick['id']}", value=nick["id"]
-            )
-            for nick in nicknames
-            if current.lower() in str(nick["nickname"]).lower()
-        ]
+    async def ldelete_nickname(self, ctx: Context) -> None:
+        await self.logging_delete(ctx)
 
     @logging_delete.command(name="display_name", hidden=True)
-    @interaction_only()
-    async def ldelete_display(
-        self, ctx: GuildContext, id: int = commands.param(displayed_name="display_name")
-    ):
-        """Delete a saved display name."""
-
-        name = await self.bot.pool.fetchval(
-            "SELECT display_name FROM display_name_logs WHERE user_id = $1 AND id = $2",
-            ctx.author.id,
-            id,
-        )
-
-        message = await ctx.prompt(
-            f"`{name}` is the display name saved with the ID `{id}`. Are you sure you want to delete this?",
-            ephemeral=True,
-            delete_after=False,
-        )
-
-        if not message:
-            return await ctx.send("Good choice.", ephemeral=True)
-
-        await self.easy_delete(message, "display_name_logs", id, ctx.author.id)
-
-    @ldelete_display.autocomplete("id")
-    async def lddn_ac(
-        self, interaction: discord.Interaction, current: str
-    ) -> List[app_commands.Choice[int]]:
-        display_names = await self.bot.pool.fetch(
-            "SELECT * FROM display_name_logs WHERE user_id = $1", interaction.user.id
-        )
-
-        return [
-            app_commands.Choice(
-                name=f"{dname['display_name']} - {dname['id']}", value=dname["id"]
-            )
-            for dname in display_names
-            if current.lower() in str(dname["display_name"]).lower()
-        ]
+    async def ldelete_display(self, ctx: Context) -> None:
+        await self.logging_delete(ctx)
 
     @logging_delete.command(name="servertag", aliases=("stag", "tag"), hidden=True)
-    @interaction_only()
-    async def ldelete_server_tag(
-        self,
-        ctx: GuildContext,
-        id: int = commands.param(displayed_name="server_tag"),
-    ):
-        """Delete a saved primary server tag."""
-
-        record = await self.bot.pool.fetchrow(
-            "SELECT tag FROM stag_logs WHERE user_id = $1 AND id = $2",
-            ctx.author.id,
-            id,
-        )
-        if record is None:
-            return await ctx.send(
-                "No server tag record found with that ID.", ephemeral=True
-            )
-
-        tag = record["tag"] or "No server tag"
-        message = await ctx.prompt(
-            f"`{tag}` is the server tag saved with the ID `{id}`. "
-            "Are you sure you want to delete it?",
-            ephemeral=True,
-            delete_after=False,
-        )
-
-        if not message:
-            return await ctx.send("Good choice.", ephemeral=True)
-
-        await self.easy_delete(message, "stag_logs", id, ctx.author.id)
-
-    @ldelete_server_tag.autocomplete("id")
-    async def ldst_ac(
-        self, interaction: discord.Interaction, current: str
-    ) -> List[app_commands.Choice[int]]:
-        tags = await self.bot.pool.fetch(
-            "SELECT id, tag FROM stag_logs "
-            "WHERE user_id = $1 ORDER BY created_at DESC LIMIT 25",
-            interaction.user.id,
-        )
-
-        return [
-            app_commands.Choice(
-                name=f"{tag['tag'] or 'No server tag'} - {tag['id']}"[:100],
-                value=tag["id"],
-            )
-            for tag in tags
-            if current.lower() in str(tag["tag"] or "No server tag").lower()
-        ]
+    async def ldelete_server_tag(self, ctx: Context) -> None:
+        await self.logging_delete(ctx)
 
     @logging_delete.command(name="discriminators", hidden=True)
-    @interaction_only()
-    async def ldelete_discrim(
-        self,
-        ctx: GuildContext,
-        id: int = commands.param(displayed_name="discriminator"),
-    ):
-        """Delete a saved discriminator."""
-
-        discrim = await self.bot.pool.fetchval(
-            "SELECT discrim FROM discrim_logs WHERE user_id = $1 AND id = $2",
-            ctx.author.id,
-            id,
-        )
-
-        message = await ctx.prompt(
-            f"`{discrim}` is the discriminator saved with the ID `{id}`. Are you sure you want to delete this?",
-            ephemeral=True,
-            delete_after=False,
-        )
-
-        if not message:
-            return await ctx.send("Good choice.", ephemeral=True)
-
-        await self.easy_delete(message, "discrim_logs", id, ctx.author.id)
-
-    @ldelete_discrim.autocomplete("id")
-    async def ldd_ac(
-        self, interaction: discord.Interaction, current: str
-    ) -> List[app_commands.Choice[int]]:
-        discrims = await self.bot.pool.fetch(
-            "SELECT * FROM discrim_logs WHERE user_id = $1", interaction.user.id
-        )
-
-        return [
-            app_commands.Choice(
-                name=f"#{discrim['discrim']} | {discrim['id']}", value=discrim["id"]
-            )
-            for discrim in discrims
-            if current.lower() in str(discrim["discrim"]).lower()
-        ]
+    async def ldelete_discrim(self, ctx: Context) -> None:
+        await self.logging_delete(ctx)
 
     @logging_delete.command(name="joins", hidden=True)
-    @interaction_only()
-    async def ldelete_join(
-        self,
-        ctx: GuildContext,
-        id: int = commands.param(displayed_name="join"),
-    ):
-        """Delete a saved join record."""
-
-        record = await self.bot.pool.fetchrow(
-            "SELECT guild_id, time FROM member_join_logs WHERE member_id = $1 AND id = $2",
-            ctx.author.id,
-            id,
-        )
-
-        if not record:
-            return await ctx.send("No join record found with that ID.", ephemeral=True)
-
-        guild = self.bot.get_guild(record["guild_id"])
-        guild_name = guild.name if guild else f"guild {record['guild_id']}"
-        joined = discord.utils.format_dt(record["time"], "R")
-
-        message = await ctx.prompt(
-            f"You joined **{guild_name}** {joined}. Are you sure you want to delete this record? (ID `{id}`)",
-            ephemeral=True,
-            delete_after=False,
-        )
-
-        if not message:
-            return await ctx.send("Good choice.", ephemeral=True)
-
-        await self.easy_delete(message, "member_join_logs", id, ctx.author.id)
-
-    @ldelete_join.autocomplete("id")
-    async def ldj_ac(
-        self, interaction: discord.Interaction, current: str
-    ) -> List[app_commands.Choice[int]]:
-        joins = await self.bot.pool.fetch(
-            "SELECT * FROM member_join_logs WHERE member_id = $1 ORDER BY time DESC LIMIT 25",
-            interaction.user.id,
-        )
-
-        choices: List[app_commands.Choice[int]] = []
-        for join in joins:
-            guild = self.bot.get_guild(join["guild_id"])
-            guild_label = guild.name if guild else str(join["guild_id"])
-            label = f"{guild_label} • {discord.utils.format_dt(join['time'], 'R')}"
-            if current.lower() in label.lower():
-                choices.append(app_commands.Choice(name=label[:100], value=join["id"]))
-
-        return choices
+    async def ldelete_join(self, ctx: Context) -> None:
+        await self.logging_delete(ctx)

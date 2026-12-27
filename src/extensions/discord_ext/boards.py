@@ -10,8 +10,10 @@ from discord.ext import commands
 
 from core import Cog
 from core.cache import DEFAULT_BOARD_EMOJIS, BoardConfig
+from services.boards import refresh_board, repair_board_emoji
 from utils import AuthorLayoutView
 from utils.converters import TwemojiConverter
+from utils.views import ChannelPages
 
 if TYPE_CHECKING:
     from extensions.context import Context, GuildContext
@@ -31,14 +33,6 @@ CUSTOM_EMOJI_RE = re.compile(
     r"^<(?P<animated>a?):(?P<name>[A-Za-z0-9_~]{1,32}):(?P<id>\d{1,20})>$"
 )
 CHANNEL_ID_RE = re.compile(r"(?:<#)?(?P<id>\d{15,25})>?")
-
-
-def _board_label(board_type: BoardType) -> str:
-    return BOARD_LABELS[board_type]
-
-
-def _board_default(board_type: BoardType) -> str:
-    return DEFAULT_BOARD_EMOJIS[board_type]
 
 
 def _board_manager_only():
@@ -96,8 +90,14 @@ async def _authorize_board_interaction(
 class _BoardView(AuthorLayoutView):
     """Author-only board view which also keeps its permission boundary live."""
 
+    ctx: GuildContext
+
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await _authorize_board_interaction(interaction, self.ctx)
+
+    async def _quit(self, interaction: discord.Interaction) -> None:
+        self.stop()
+        await interaction.response.edit_message(view=None)
 
 
 class BoardChannelModal(discord.ui.Modal, title="Board channel"):
@@ -151,13 +151,11 @@ class BoardChannelPicker(_BoardView):
     ) -> None:
         super().__init__(ctx, timeout=300)
         self.cog = cog
-        self.ctx = ctx
         self.board_type: BoardType = board_type
         self.configured = configured
         self._render()
 
     def _render(self) -> None:
-        self.clear_items()
         enter = discord.ui.Button(
             label="Enter channel", style=discord.ButtonStyle.secondary
         )
@@ -183,7 +181,7 @@ class BoardChannelPicker(_BoardView):
         self.add_item(
             discord.ui.Container(
                 discord.ui.TextDisplay(
-                    f"## Configure {_board_label(self.board_type)} channel"
+                    f"## Configure {BOARD_LABELS[self.board_type]} channel"
                 ),
                 discord.ui.TextDisplay(
                     "Enter a channel name, ID, or mention, choose from the paginated "
@@ -232,7 +230,7 @@ class BoardChannelPicker(_BoardView):
         try:
             channel = await guild.create_text_channel(
                 self.board_type,
-                reason=f"{_board_label(self.board_type)} created by {interaction.user}",
+                reason=f"{BOARD_LABELS[self.board_type]} created by {interaction.user}",
             )
             await self.cog._set_board_channel(self.ctx, self.board_type, channel)
         except (discord.Forbidden, discord.HTTPException, commands.CommandError) as exc:
@@ -257,78 +255,28 @@ class BoardChannelPicker(_BoardView):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    async def _quit(self, interaction: discord.Interaction) -> None:
-        self.stop()
-        await interaction.response.edit_message(view=None)
 
-
-class BoardChannelPages(_BoardView):
+class BoardChannelPages(_BoardView, ChannelPages):
     """Three-select, 75-channel pages matching logger/server settings UX."""
 
     def __init__(self, picker: BoardChannelPicker) -> None:
         super().__init__(picker.ctx, timeout=300)
         self.picker = picker
         self.cog = picker.cog
-        self.ctx = picker.ctx
         self.board_type: BoardType = picker.board_type
         self.channels = sorted(
             self.ctx.guild.text_channels, key=lambda channel: channel.position
         )
-        self.page = 0
-        self.page_count = max(1, (len(self.channels) + 74) // 75)
         self._render()
 
     def _render(self) -> None:
-        self.clear_items()
-        channels = self.channels[self.page * 75 : (self.page + 1) * 75]
-        rows: list[discord.ui.Item[Any]] = []
-        for offset in range(0, len(channels), 25):
-            options = [
-                discord.SelectOption(
-                    label=channel.name[:100],
-                    value=str(channel.id),
-                    description=f"Position {channel.position}",
-                )
-                for channel in channels[offset : offset + 25]
-            ]
-            if not options:
-                continue
-            select = discord.ui.Select(
-                placeholder="Choose a text channel",
-                min_values=1,
-                max_values=1,
-                options=options,
-            )
-            select.callback = self._select_channel  # type: ignore[assignment]
-            rows.append(discord.ui.ActionRow(select))
-
-        previous = discord.ui.Button(label="<", style=discord.ButtonStyle.secondary)
-        previous.callback = self._previous
-        next_button = discord.ui.Button(label=">", style=discord.ButtonStyle.secondary)
-        next_button.callback = self._next
-        current = discord.ui.Button(
-            label="Set current channel", style=discord.ButtonStyle.secondary
-        )
-        current.callback = self._set_current
-        back = discord.ui.Button(label="Back", style=discord.ButtonStyle.secondary)
-        back.callback = self._back
-        quit_button = discord.ui.Button(
-            label="Quit", style=discord.ButtonStyle.secondary
-        )
-        quit_button.callback = self._quit
-        rows.append(
-            discord.ui.ActionRow(previous, next_button, current, back, quit_button)
-        )
-        self.add_item(
-            discord.ui.Container(
-                discord.ui.TextDisplay(
-                    f"## Choose {_board_label(self.board_type)} channel\n"
-                    f"Page {self.page + 1}/{self.page_count} · "
-                    f"{len(self.channels)} channels"
-                ),
-                *rows,
-                accent_color=self.ctx.bot.embedcolor,
-            )
+        self._render_channels(
+            BOARD_LABELS[self.board_type],
+            select=self._select_channel,
+            current=self.picker._set_current,
+            back=self._back,
+            quit=self._quit,
+            accent=self.ctx.bot.embedcolor,
         )
 
     async def _select_channel(self, interaction: discord.Interaction) -> None:
@@ -356,31 +304,10 @@ class BoardChannelPages(_BoardView):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    async def _previous(self, interaction: discord.Interaction) -> None:
-        self.page = (self.page - 1) % self.page_count
-        self._render()
-        await interaction.response.edit_message(
-            view=self, allowed_mentions=discord.AllowedMentions.none()
-        )
-
-    async def _next(self, interaction: discord.Interaction) -> None:
-        self.page = (self.page + 1) % self.page_count
-        self._render()
-        await interaction.response.edit_message(
-            view=self, allowed_mentions=discord.AllowedMentions.none()
-        )
-
-    async def _set_current(self, interaction: discord.Interaction) -> None:
-        await self.picker._set_current(interaction)
-
     async def _back(self, interaction: discord.Interaction) -> None:
         await interaction.response.edit_message(
             view=self.picker, allowed_mentions=discord.AllowedMentions.none()
         )
-
-    async def _quit(self, interaction: discord.Interaction) -> None:
-        self.stop()
-        await interaction.response.edit_message(view=None)
 
 
 class BoardThresholdModal(discord.ui.Modal, title="Required reactions"):
@@ -469,7 +396,6 @@ class BoardSettingsView(_BoardView):
     ) -> None:
         super().__init__(ctx, timeout=300)
         self.cog = cog
-        self.ctx = ctx
         self.board_type: BoardType = board_type
         self.config = config
         self.block_counts = block_counts
@@ -481,7 +407,7 @@ class BoardSettingsView(_BoardView):
     ) -> BoardSettingsView:
         config = await cog._get_board(ctx, board_type, normalize=True)
         if config is None:
-            raise commands.BadArgument(f"{_board_label(board_type)} is not configured.")
+            raise commands.BadArgument(f"{BOARD_LABELS[board_type]} is not configured.")
         rows = await ctx.bot.pool.fetch(
             """
             SELECT target_type, COUNT(*) AS count
@@ -502,7 +428,6 @@ class BoardSettingsView(_BoardView):
         )
 
     def _render(self) -> None:
-        self.clear_items()
         status = "Enabled" if self.config.enabled else "Disabled"
         nsfw = "Allowed" if self.config.allow_nsfw else "Blocked"
         setter = (
@@ -544,7 +469,7 @@ class BoardSettingsView(_BoardView):
         self.add_item(
             discord.ui.Container(
                 discord.ui.TextDisplay(
-                    f"## {_board_label(self.board_type)} settings · {self.ctx.guild.name}"
+                    f"## {BOARD_LABELS[self.board_type]} settings · {self.ctx.guild.name}"
                 ),
                 discord.ui.TextDisplay(f"**Status:** {status}"),
                 discord.ui.Separator(),
@@ -630,7 +555,7 @@ class BoardBlocksView(_BoardView):
         channels = [
             f"<#{row['target_id']}>" for row in rows if row["target_type"] == "channel"
         ]
-        lines = [f"## {_board_label(board_type)} blocks"]
+        lines = [f"## {BOARD_LABELS[board_type]} blocks"]
         if users:
             suffix = f"\n-# And {len(users) - 50:,} more." if len(users) > 50 else ""
             lines.append("### Users\n" + ", ".join(users[:50]) + suffix)
@@ -653,37 +578,6 @@ class BoardBlocksView(_BoardView):
 class Boards(Cog):
     """Starboard and clownboard configuration commands."""
 
-    async def _refresh_board_cache(
-        self, guild_id: int, board_type: BoardType
-    ) -> BoardConfig | None:
-        row = await self.bot.pool.fetchrow(
-            """
-            SELECT guild_id, board_type, channel_id, enabled, threshold, allow_nsfw,
-                   emoji_name, emoji_id, emoji_animated, emoji_set_by
-            FROM guild_boards
-            WHERE guild_id = $1 AND board_type = $2
-            """,
-            guild_id,
-            board_type,
-        )
-        if row is None:
-            self.bot.db_cache.remove_board(guild_id, board_type)
-            return None
-        return self.bot.db_cache.set_board(
-            int(row["guild_id"]),
-            str(row["board_type"]),
-            int(row["channel_id"]),
-            enabled=bool(row["enabled"]),
-            threshold=int(row["threshold"]),
-            allow_nsfw=bool(row["allow_nsfw"]),
-            emoji_name=str(row["emoji_name"] or _board_default(board_type)),
-            emoji_id=int(row["emoji_id"]) if row["emoji_id"] is not None else None,
-            emoji_animated=bool(row["emoji_animated"]),
-            emoji_set_by=(
-                int(row["emoji_set_by"]) if row["emoji_set_by"] is not None else None
-            ),
-        )
-
     async def _get_board(
         self,
         ctx: GuildContext,
@@ -691,35 +585,10 @@ class Boards(Cog):
         *,
         normalize: bool = False,
     ) -> BoardConfig | None:
-        config = await self._refresh_board_cache(ctx.guild.id, board_type)
-        if config is None or not normalize or config.emoji_id is None:
-            return config
-        if ctx.guild.get_emoji(config.emoji_id) is not None:
-            return config
-
-        if self.bot.db_cache.board_default_emoji_is_available(ctx.guild.id, board_type):
-            await self.bot.pool.execute(
-                """
-                UPDATE guild_boards
-                SET emoji_name = $3, emoji_id = NULL, emoji_animated = FALSE,
-                    emoji_set_by = NULL, updated_at = NOW()
-                WHERE guild_id = $1 AND board_type = $2
-                """,
-                ctx.guild.id,
-                board_type,
-                _board_default(board_type),
-            )
-        else:
-            await self.bot.pool.execute(
-                """
-                UPDATE guild_boards
-                SET enabled = FALSE, updated_at = NOW()
-                WHERE guild_id = $1 AND board_type = $2
-                """,
-                ctx.guild.id,
-                board_type,
-            )
-        return await self._refresh_board_cache(ctx.guild.id, board_type)
+        config = await refresh_board(self.bot, ctx.guild.id, board_type)
+        if normalize and config is not None:
+            return await repair_board_emoji(self.bot, ctx.guild, config)
+        return config
 
     async def _resolve_board_channel(
         self, ctx: GuildContext, value: str
@@ -769,9 +638,9 @@ class Boards(Cog):
         if current is None and not self.bot.db_cache.board_default_emoji_is_available(
             ctx.guild.id, board_type
         ):
-            other = _board_label(OTHER_BOARD[board_type])
+            other = BOARD_LABELS[OTHER_BOARD[board_type]]
             raise commands.BadArgument(
-                f"{_board_label(board_type)} cannot use its default emoji because "
+                f"{BOARD_LABELS[board_type]} cannot use its default emoji because "
                 f"{other} already uses it. Change or remove the {other} emoji first."
             )
         await self.bot.pool.execute(
@@ -787,9 +656,9 @@ class Boards(Cog):
             ctx.guild.id,
             board_type,
             channel.id,
-            _board_default(board_type),
+            DEFAULT_BOARD_EMOJIS[board_type],
         )
-        await self._refresh_board_cache(ctx.guild.id, board_type)
+        await refresh_board(self.bot, ctx.guild.id, board_type)
 
     async def _require_board(
         self, ctx: GuildContext, board_type: BoardType
@@ -797,7 +666,7 @@ class Boards(Cog):
         config = await self._get_board(ctx, board_type, normalize=True)
         if config is None:
             raise commands.BadArgument(
-                f"Set up {_board_label(board_type)} first with `{ctx.clean_prefix}{board_type}`."
+                f"Set up {BOARD_LABELS[board_type]} first with `{ctx.clean_prefix}{board_type}`."
             )
         return config
 
@@ -820,9 +689,9 @@ class Boards(Cog):
                 )
             )
             if not available:
-                other = _board_label(OTHER_BOARD[board_type])
+                other = BOARD_LABELS[OTHER_BOARD[board_type]]
                 raise commands.BadArgument(
-                    f"{_board_label(board_type)} cannot be enabled because {other} "
+                    f"{BOARD_LABELS[board_type]} cannot be enabled because {other} "
                     "uses the emoji it requires. Change or remove the other board's "
                     "emoji first."
                 )
@@ -835,7 +704,7 @@ class Boards(Cog):
             board_type,
             enabled,
         )
-        await self._refresh_board_cache(ctx.guild.id, board_type)
+        await refresh_board(self.bot, ctx.guild.id, board_type)
 
     async def _set_board_threshold(
         self, ctx: GuildContext, board_type: BoardType, count: int
@@ -854,7 +723,7 @@ class Boards(Cog):
             board_type,
             count,
         )
-        await self._refresh_board_cache(ctx.guild.id, board_type)
+        await refresh_board(self.bot, ctx.guild.id, board_type)
 
     def _parse_board_emoji(
         self, ctx: GuildContext, value: str
@@ -894,7 +763,7 @@ class Boards(Cog):
             ctx.guild.id, board_type, name, emoji_id
         ):
             raise commands.BadArgument(
-                f"{_board_label(OTHER_BOARD[board_type])} already uses that emoji. "
+                f"{BOARD_LABELS[OTHER_BOARD[board_type]]} already uses that emoji. "
                 "Each board must use a different emoji."
             )
         await self.bot.pool.execute(
@@ -911,7 +780,7 @@ class Boards(Cog):
             animated,
             setter_id,
         )
-        await self._refresh_board_cache(ctx.guild.id, board_type)
+        await refresh_board(self.bot, ctx.guild.id, board_type)
 
     async def _set_board_nsfw(
         self, ctx: GuildContext, board_type: BoardType, allowed: bool
@@ -926,7 +795,7 @@ class Boards(Cog):
             board_type,
             allowed,
         )
-        await self._refresh_board_cache(ctx.guild.id, board_type)
+        await refresh_board(self.bot, ctx.guild.id, board_type)
 
     async def _send_board(self, ctx: GuildContext, board_type: BoardType) -> None:
         config = await self._get_board(ctx, board_type, normalize=True)
@@ -949,7 +818,7 @@ class Boards(Cog):
             view=discord.ui.LayoutView().add_item(
                 discord.ui.Container(
                     discord.ui.TextDisplay(
-                        f"## {_board_label(board_type)} settings\n{value}"
+                        f"## {BOARD_LABELS[board_type]} settings\n{value}"
                     ),
                     accent_color=ctx.bot.embedcolor,
                 )
@@ -1038,6 +907,69 @@ class Boards(Cog):
         label = f"<@{target_id}>" if target_type == "user" else f"<#{target_id}>"
         await self._send_board_value(ctx, board_type, f"Unblocked {label}.")
 
+    async def _board_edit_stars(
+        self, ctx: GuildContext, board_type: BoardType, count: int | None
+    ) -> None:
+        if count is None:
+            config = await self._require_board(ctx, board_type)
+            await self._send_board_value(
+                ctx, board_type, f"Required reactions: **{config.threshold:,}**"
+            )
+            return
+        await self._set_board_threshold(ctx, board_type, count)
+        await self._send_board(ctx, board_type)
+
+    async def _board_edit_emoji(
+        self, ctx: GuildContext, board_type: BoardType, emoji: str | None
+    ) -> None:
+        if emoji is None:
+            config = await self._require_board(ctx, board_type)
+            setter = (
+                f" · Set by <@{config.emoji_set_by}>"
+                if config.emoji_set_by
+                else " · Set by default"
+            )
+            await self._send_board_value(
+                ctx, board_type, f"Emoji: {config.emoji_display}{setter}"
+            )
+            return
+        await self._set_board_emoji(ctx, board_type, emoji, ctx.author.id)
+        await self._send_board(ctx, board_type)
+
+    async def _board_edit_nsfw(
+        self, ctx: GuildContext, board_type: BoardType, allowed: bool | None
+    ) -> None:
+        if allowed is None:
+            config = await self._require_board(ctx, board_type)
+            await self._send_board_value(
+                ctx,
+                board_type,
+                f"NSFW channels: **{'Allowed' if config.allow_nsfw else 'Blocked'}**",
+            )
+            return
+        await self._set_board_nsfw(ctx, board_type, allowed)
+        await self._send_board(ctx, board_type)
+
+    async def _board_edit_channel(
+        self,
+        ctx: GuildContext,
+        board_type: BoardType,
+        channel: discord.TextChannel | None,
+    ) -> None:
+        config = await self._require_board(ctx, board_type)
+        if channel is None:
+            view = BoardChannelPicker(self, ctx, board_type, configured=True)
+            view.message = await ctx.send(
+                view=view,
+                ephemeral=ctx.interaction is not None,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await self._set_board_channel(ctx, board_type, channel)
+        await self._send_board_value(
+            ctx, board_type, f"Channel: <#{config.channel_id}> → {channel.mention}"
+        )
+
     @commands.hybrid_group(name="starboard", fallback="info")
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
@@ -1062,14 +994,7 @@ class Boards(Cog):
         self, ctx: GuildContext, count: int | None = None
     ) -> None:
         """View or change the reactions required for starboard."""
-        config = await self._require_board(ctx, "starboard")
-        if count is None:
-            await self._send_board_value(
-                ctx, "starboard", f"Required reactions: **{config.threshold:,}**"
-            )
-            return
-        await self._set_board_threshold(ctx, "starboard", count)
-        await self._send_board(ctx, "starboard")
+        await self._board_edit_stars(ctx, "starboard", count)
 
     @starboard_edit.command(name="emoji")
     @_board_manager_only()
@@ -1077,19 +1002,7 @@ class Boards(Cog):
         self, ctx: GuildContext, *, emoji: str | None = None
     ) -> None:
         """View or change the starboard emoji."""
-        config = await self._require_board(ctx, "starboard")
-        if emoji is None:
-            setter = (
-                f" · Set by <@{config.emoji_set_by}>"
-                if config.emoji_set_by
-                else " · Set by default"
-            )
-            await self._send_board_value(
-                ctx, "starboard", f"Emoji: {config.emoji_display}{setter}"
-            )
-            return
-        await self._set_board_emoji(ctx, "starboard", emoji, ctx.author.id)
-        await self._send_board(ctx, "starboard")
+        await self._board_edit_emoji(ctx, "starboard", emoji)
 
     @starboard_edit.command(name="nsfw")
     @_board_manager_only()
@@ -1097,16 +1010,7 @@ class Boards(Cog):
         self, ctx: GuildContext, allowed: bool | None = None
     ) -> None:
         """View or change whether NSFW messages may appear on starboard."""
-        config = await self._require_board(ctx, "starboard")
-        if allowed is None:
-            await self._send_board_value(
-                ctx,
-                "starboard",
-                f"NSFW channels: **{'Allowed' if config.allow_nsfw else 'Blocked'}**",
-            )
-            return
-        await self._set_board_nsfw(ctx, "starboard", allowed)
-        await self._send_board(ctx, "starboard")
+        await self._board_edit_nsfw(ctx, "starboard", allowed)
 
     @starboard_edit.command(name="channel")
     @_board_manager_only()
@@ -1114,19 +1018,7 @@ class Boards(Cog):
         self, ctx: GuildContext, channel: discord.TextChannel | None = None
     ) -> None:
         """View or change the starboard channel."""
-        config = await self._require_board(ctx, "starboard")
-        if channel is None:
-            view = BoardChannelPicker(self, ctx, "starboard", configured=True)
-            view.message = await ctx.send(
-                view=view,
-                ephemeral=ctx.interaction is not None,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        await self._set_board_channel(ctx, "starboard", channel)
-        await self._send_board_value(
-            ctx, "starboard", f"Channel: <#{config.channel_id}> → {channel.mention}"
-        )
+        await self._board_edit_channel(ctx, "starboard", channel)
 
     @starboard.command(name="block")
     @_board_manager_only()
@@ -1169,14 +1061,7 @@ class Boards(Cog):
         self, ctx: GuildContext, count: int | None = None
     ) -> None:
         """View or change the reactions required for clownboard."""
-        config = await self._require_board(ctx, "clownboard")
-        if count is None:
-            await self._send_board_value(
-                ctx, "clownboard", f"Required reactions: **{config.threshold:,}**"
-            )
-            return
-        await self._set_board_threshold(ctx, "clownboard", count)
-        await self._send_board(ctx, "clownboard")
+        await self._board_edit_stars(ctx, "clownboard", count)
 
     @clownboard_edit.command(name="emoji", with_app_command=False)
     @_board_manager_only()
@@ -1184,19 +1069,7 @@ class Boards(Cog):
         self, ctx: GuildContext, *, emoji: str | None = None
     ) -> None:
         """View or change the clownboard emoji."""
-        config = await self._require_board(ctx, "clownboard")
-        if emoji is None:
-            setter = (
-                f" · Set by <@{config.emoji_set_by}>"
-                if config.emoji_set_by
-                else " · Set by default"
-            )
-            await self._send_board_value(
-                ctx, "clownboard", f"Emoji: {config.emoji_display}{setter}"
-            )
-            return
-        await self._set_board_emoji(ctx, "clownboard", emoji, ctx.author.id)
-        await self._send_board(ctx, "clownboard")
+        await self._board_edit_emoji(ctx, "clownboard", emoji)
 
     @clownboard_edit.command(name="nsfw", with_app_command=False)
     @_board_manager_only()
@@ -1204,16 +1077,7 @@ class Boards(Cog):
         self, ctx: GuildContext, allowed: bool | None = None
     ) -> None:
         """View or change whether NSFW messages may appear on clownboard."""
-        config = await self._require_board(ctx, "clownboard")
-        if allowed is None:
-            await self._send_board_value(
-                ctx,
-                "clownboard",
-                f"NSFW channels: **{'Allowed' if config.allow_nsfw else 'Blocked'}**",
-            )
-            return
-        await self._set_board_nsfw(ctx, "clownboard", allowed)
-        await self._send_board(ctx, "clownboard")
+        await self._board_edit_nsfw(ctx, "clownboard", allowed)
 
     @clownboard_edit.command(name="channel", with_app_command=False)
     @_board_manager_only()
@@ -1221,19 +1085,7 @@ class Boards(Cog):
         self, ctx: GuildContext, channel: discord.TextChannel | None = None
     ) -> None:
         """View or change the clownboard channel."""
-        config = await self._require_board(ctx, "clownboard")
-        if channel is None:
-            view = BoardChannelPicker(self, ctx, "clownboard", configured=True)
-            view.message = await ctx.send(
-                view=view,
-                ephemeral=ctx.interaction is not None,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        await self._set_board_channel(ctx, "clownboard", channel)
-        await self._send_board_value(
-            ctx, "clownboard", f"Channel: <#{config.channel_id}> → {channel.mention}"
-        )
+        await self._board_edit_channel(ctx, "clownboard", channel)
 
     @clownboard.command(name="block", with_app_command=False)
     @_board_manager_only()

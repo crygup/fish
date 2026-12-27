@@ -4,7 +4,6 @@ import re
 from typing import (
     TYPE_CHECKING,
     Any,
-    Awaitable,
     Callable,
     Literal,
     Optional,
@@ -44,8 +43,8 @@ class PurgeFlags(commands.FlagConverter, delimiter=" ", prefix="-"):
     ends: Optional[str] = commands.flag(description="Remove messages that end with this string (case sensitive)",default=None,)
     after: int = commands.flag(description="Remove messages that come after this message ID", default=None)
     before: int = commands.flag(description="Remove messages that come before this message ID", default=None)
-    bot: bool = commands.flag(description="Remove messages from bots (not webhooks!)", default=False)
-    webhooks: bool = commands.flag(description="Remove messages from webhooks", default=False)
+    bot: bool = commands.flag(description="Remove bot messages, including interaction replies", default=False)
+    webhooks: bool = commands.flag(description="Remove webhook messages. With bot and require=all, only webhook-backed bot interaction replies", default=False)
     embeds: bool = commands.flag(description="Remove messages that have embeds", default=False)
     files: bool = commands.flag(description="Remove messages that have attachments", default=False)
     emoji: bool = commands.flag(description="Remove messages that have custom emoji", default=False)
@@ -126,20 +125,65 @@ def _reaction_matches(
     return True
 
 
+def _purge_scope(amount: int | None, flags: PurgeFlags) -> tuple[int, bool]:
+    limit = amount if amount is not None else (2000 if flags.after else 100)
+    filtered = any(
+        value for name, value in flags if name not in {"channel", "require", "skip"}
+    )
+    confirm = not flags.skip and (limit > 100 or (amount is None and not filtered))
+    return limit, confirm
+
+
+async def _prepare_purge(
+    ctx: GuildContext, amount: int | None, flags: PurgeFlags, action: str
+) -> tuple[PurgeChannels, int, discord.Message | None] | None:
+    limit, confirm = _purge_scope(amount, flags)
+    channel: PurgeChannels = flags.channel or ctx.channel  # type: ignore
+    require_channel_access(ctx.author, channel, "read_message_history", "manage_messages")
+    confirmation = None
+    if confirm:
+        confirmation = await ctx.prompt(
+            f"This will {action} up to {limit} messages in {channel.mention}. Continue?",
+            confirm_label="Yes",
+            cancel_label="No",
+        )
+        if not confirmation:
+            return None
+        require_channel_access(ctx.author, channel, "read_message_history", "manage_messages")
+    return channel, limit, confirmation
+
+
+async def _purge_bounds(
+    ctx: GuildContext, flags: PurgeFlags, confirmation: discord.Message | None
+) -> tuple[discord.abc.Snowflake | None, discord.Object | None]:
+    if ctx.interaction is None or not ctx.interaction.response.is_done():
+        await ctx.defer()
+    before = discord.Object(id=flags.before) if flags.before else None
+    after = discord.Object(id=flags.after) if flags.after else None
+    if before is None and ctx.interaction is not None:
+        # Keep the interaction response out of the scan, including a prompt
+        # that was already deleted when the user confirmed it.
+        before = confirmation or await ctx.interaction.original_response()
+    return before, after
+
+
 def _message_predicate(
     ctx: GuildContext,
     flags: PurgeFlags,
 ) -> Callable[[discord.Message], bool]:
     predicates: list[Callable[[discord.Message], Any]] = []
     if flags.bot:
-        if flags.webhooks:
-            predicates.append(lambda m: m.author.bot)
-        else:
-            predicates.append(
-                lambda m: (m.webhook_id is None or m.interaction is not None)
-                and m.author.bot
+        predicates.append(
+            lambda m: (
+                m.author.bot
+                and (
+                    m.webhook_id is None
+                    or getattr(m, "interaction_metadata", None) is not None
+                    or getattr(m, "interaction", None) is not None
+                )
             )
-    elif flags.webhooks:
+        )
+    if flags.webhooks:
         predicates.append(lambda m: m.webhook_id is not None)
 
     if flags.embeds:
@@ -195,34 +239,11 @@ def _message_predicate(
     return lambda message: op(predicate(message) for predicate in predicates)
 
 
-"""
--user          Messages from a specific user
--channel       Messages from a specific channel
--contains      Messages that contains this text (case sensitive)
--starts        Messages that start with this text (case sensitive)
--ends          Messages that end with this text (case sensitive)
--after         Messages that come after this message ID
--before        Messages that come before this message ID
--bot           Messages from bots (not webhooks!)
--webhooks      Messages from webhooks
--embeds        Messages that have embeds
--files         Messages that have attachments
--emoji         Messages that have custom emojis
--reactions     Messages that have reactions
--left          Messages from users who have left the server
--online        Messages from users who are online
--offline       Messages from users who are offline
--idle          Messages from users who are idle
--require       Whether any or all of the flags should be met before deleting messages. Defaults to "all"
--skip          Skip the purge confirmation
-"""
-
-
 class PurgeCog(Cog):
     @commands.hybrid_group(
         name="purge",
         fallback="start",
-        extras={"usage": "[amount] [flags...]"},
+        extras={"usage": "[amount] [flags...]", "help_category": "Moderation"},
     )
     @commands.bot_has_permissions(manage_messages=True)
     @commands.has_guild_permissions(manage_messages=True)
@@ -247,8 +268,8 @@ class PurgeCog(Cog):
         -# -ends          Messages that end with this text (case sensitive)
         -# -after         Messages that come after this message ID
         -# -before        Messages that come before this message ID
-        -# -bot           Messages from bots (not webhooks!)
-        -# -webhooks      Messages from webhooks
+        -# -bot           Bot messages, including interaction replies
+        -# -webhooks      Webhook messages (with -bot and -require all: bot interaction replies only)
         -# -embeds        Messages that have embeds
         -# -files         Messages that have attachments
         -# -emoji         Messages that have custom emojis
@@ -260,66 +281,13 @@ class PurgeCog(Cog):
         -# -require       Whether any or all of the flags should be met before deleting messages.
         -# -skip          Skip the purge confirmation.
         """
-        amount_was_given = amount is not None
-        has_filter_flags = any(
-            (
-                flags.user,
-                flags.channel,
-                flags.contains,
-                flags.starts,
-                flags.ends,
-                flags.after,
-                flags.before,
-                flags.bot,
-                flags.webhooks,
-                flags.embeds,
-                flags.files,
-                flags.emoji,
-                flags.reactions,
-                flags.left,
-                flags.online,
-                flags.offline,
-                flags.idle,
-            )
-        )
-
-        if flags.after and amount is None:
-            amount = 2000
-
-        if amount is None:
-            amount = 100
-
-        channel: PurgeChannels = flags.channel if flags.channel else ctx.channel  # type: ignore
-        require_channel_access(ctx.author, channel, "read_message_history", "manage_messages")
-        confirmation_message: Optional[discord.Message] = None
-        needs_confirmation = not flags.skip and (
-            amount > 100 or (not amount_was_given and not has_filter_flags)
-        )
-        if needs_confirmation:
-            confirmation_message = await ctx.prompt(
-                f"This will delete up to {amount} messages in {channel.mention}. Continue?",
-                confirm_label="Yes",
-                cancel_label="No",
-            )
-            if not confirmation_message:
-                return await ctx.send("Purge cancelled.")
-            require_channel_access(ctx.author, channel, "read_message_history", "manage_messages")
-
+        prepared = await _prepare_purge(ctx, amount, flags, "delete")
+        if prepared is None:
+            return await ctx.send("Purge cancelled.")
+        channel, amount, confirmation = prepared
         async with ctx.typing():
             predicate = _message_predicate(ctx, flags)
-
-            before = discord.Object(id=flags.before) if flags.before else None
-            after = discord.Object(id=flags.after) if flags.after else None
-            if ctx.interaction is None or not ctx.interaction.response.is_done():
-                await ctx.defer()
-
-            if before is None and ctx.interaction is not None:
-                # Keep the interaction response out of the purge. A confirmation
-                # prompt may already have deleted the original response, so reuse
-                # its returned message object when available.
-                before = (
-                    confirmation_message or await ctx.interaction.original_response()
-                )
+            before, after = await _purge_bounds(ctx, flags, confirmation)
 
             ctx.bot.dispatch("logger_purge_start", ctx.guild.id, channel.id)
             try:
@@ -379,8 +347,8 @@ class PurgeCog(Cog):
         -# -ends          Messages that end with this text (case sensitive)
         -# -after         Messages that come after this message ID
         -# -before        Messages that come before this message ID
-        -# -bot           Messages from bots (not webhooks!)
-        -# -webhooks      Messages from webhooks
+        -# -bot           Bot messages, including interaction replies
+        -# -webhooks      Webhook messages (with -bot and -require all: bot interaction replies only)
         -# -embeds        Messages that have embeds
         -# -files         Messages that have attachments
         -# -emoji         Messages that have custom emoji
@@ -394,64 +362,13 @@ class PurgeCog(Cog):
         -# -require       Whether any or all message filters should be met.
         -# -skip          Skip the purge confirmation.
         """
-        amount_was_given = amount is not None
-        has_filter_flags = any(
-            (
-                flags.user,
-                flags.channel,
-                flags.contains,
-                flags.starts,
-                flags.ends,
-                flags.after,
-                flags.before,
-                flags.bot,
-                flags.webhooks,
-                flags.embeds,
-                flags.files,
-                flags.emoji,
-                flags.reactions,
-                flags.left,
-                flags.online,
-                flags.offline,
-                flags.idle,
-                flags.reaction,
-                flags.reaction_id,
-            )
-        )
-
-        if flags.after and amount is None:
-            amount = 2000
-        if amount is None:
-            amount = 100
-
-        channel: PurgeChannels = flags.channel if flags.channel else ctx.channel  # type: ignore
-        require_channel_access(ctx.author, channel, "read_message_history", "manage_messages")
-        confirmation_message: Optional[discord.Message] = None
-        needs_confirmation = not flags.skip and (
-            amount > 100 or (not amount_was_given and not has_filter_flags)
-        )
-        if needs_confirmation:
-            confirmation_message = await ctx.prompt(
-                f"This will clear reactions from up to {amount} messages in {channel.mention}. Continue?",
-                confirm_label="Yes",
-                cancel_label="No",
-            )
-            if not confirmation_message:
-                await ctx.send("Reaction purge cancelled.")
-                return
-            require_channel_access(ctx.author, channel, "read_message_history", "manage_messages")
-
+        prepared = await _prepare_purge(ctx, amount, flags, "clear reactions from")
+        if prepared is None:
+            await ctx.send("Reaction purge cancelled.")
+            return
+        channel, amount, confirmation = prepared
         async with ctx.typing():
-            if ctx.interaction is None or not ctx.interaction.response.is_done():
-                await ctx.defer()
-
-            before = discord.Object(id=flags.before) if flags.before else None
-            after = discord.Object(id=flags.after) if flags.after else None
-            if before is None and ctx.interaction is not None:
-                before = (
-                    confirmation_message or await ctx.interaction.original_response()
-                )
-
+            before, after = await _purge_bounds(ctx, flags, confirmation)
             message_check = _message_predicate(ctx, flags)
             scanned = matched_messages = cleared = failed = 0
             try:
@@ -470,11 +387,7 @@ class PurgeCog(Cog):
                         message_had_match = True
                         try:
                             await reaction.clear()
-                        except (
-                            discord.Forbidden,
-                            discord.NotFound,
-                            discord.HTTPException,
-                        ):
+                        except discord.HTTPException:
                             failed += 1
                         else:
                             cleared += 1
@@ -510,56 +423,17 @@ class PurgeCog(Cog):
             )
             await ctx.send(result, delete_after=7)
 
-    async def purge_guild_invites(
-        self, ctx: GuildContext, guild: discord.Guild, amount: Optional[int] = None
-    ):
-        invites = await guild.invites()
-
-        completed = 0
-        failed = 0
-        for invite in invites:
-            try:
-                await invite.delete(
-                    reason=f"Purge invites command invoked by {ctx.author} (ID: {ctx.author.id})"
-                )
-            except (discord.NotFound, discord.HTTPException):
-                failed += 1
-            completed += 1
-            if amount and completed >= amount:
-                break
-
-        await ctx.send(f"Deleted {completed - failed}/{completed} invites.")
-
-    async def purge_channel_invites(
-        self, ctx: GuildContext, channel: InviteChannels, amount: Optional[int] = None
-    ):
-        invites = await channel.invites()
-
-        completed = 0
-        failed = 0
-        for invite in invites:
-            try:
-                await invite.delete(
-                    reason=f"Purge invites command invoked by {ctx.author} (ID: {ctx.author.id})"
-                )
-            except (discord.NotFound, discord.HTTPException):
-                failed += 1
-            completed += 1
-            if amount and completed >= amount:
-                break
-
-        await ctx.send(f"Deleted {completed - failed}/{completed} invites.")
-
     @purge.command(
         name="invites",
         aliases=("purge-invites",),
+        ignore_extra=False,
         description="Purge invites for a channel or the entire server.",
     )
     @commands.has_guild_permissions(manage_guild=True, manage_channels=True)
     @commands.bot_has_permissions(manage_guild=True, manage_channels=True)
     @commands.guild_only()
     @app_commands.describe(
-        limit="Maximum number of invites to delete.",
+        limit="Maximum number of invites to delete (at least 1). Omit to delete all.",
         channel="Optional channel whose invites should be deleted.",
     )
     async def purge_invites(
@@ -572,13 +446,18 @@ class PurgeCog(Cog):
         """
         Purge invites for a channel or server
         """
-        amount = None if not limit else limit
+        if limit is not None and limit < 1:
+            raise commands.BadArgument("The invite limit must be at least 1.")
 
-        function: Awaitable = (
-            self.purge_channel_invites(ctx, channel, amount)
-            if channel
-            else self.purge_guild_invites(ctx, ctx.guild, amount)
-        )
-
+        target = channel if channel is not None else ctx.guild
         async with ctx.typing():
-            await function
+            invites = (await target.invites())[:limit]
+            failed = 0
+            for invite in invites:
+                try:
+                    await invite.delete(
+                        reason=f"Purge invites command invoked by {ctx.author} (ID: {ctx.author.id})"
+                    )
+                except discord.HTTPException:
+                    failed += 1
+            await ctx.send(f"Deleted {len(invites) - failed}/{len(invites)} invites.")

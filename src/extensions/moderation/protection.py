@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import re
 import time
 from collections import deque
@@ -13,8 +12,11 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import Cog, is_operational_guild
-from core.handoff import is_legacy_instance
 from utils import AuthorLayoutView
+from utils.formats import plural
+from utils.views import ChannelPages
+
+from .logger import _channel_error
 
 if TYPE_CHECKING:
     from extensions.context import GuildContext
@@ -50,35 +52,26 @@ TRIGGER_ALIASES: dict[str, str] = {
     "ban": "mass_bans",
     "bans": "mass_bans",
     "mass_ban": "mass_bans",
-    "mass_bans": "mass_bans",
     "kick": "mass_kicks",
     "kicks": "mass_kicks",
     "mass_kick": "mass_kicks",
-    "mass_kicks": "mass_kicks",
     "channel": "channel_changes",
     "channels": "channel_changes",
     "channel_change": "channel_changes",
-    "channel_changes": "channel_changes",
     "role": "role_changes",
     "roles": "role_changes",
     "role_change": "role_changes",
-    "role_changes": "role_changes",
     "timeout": "member_timeouts",
     "timeouts": "member_timeouts",
     "member_timeout": "member_timeouts",
-    "member_timeouts": "member_timeouts",
     "security": "security_level",
-    "security_level": "security_level",
     "verification": "security_level",
     "verification_level": "security_level",
     "vanity": "vanity_url",
-    "vanity_url": "vanity_url",
     "admin_role": "administrator_role",
     "admin_roles": "administrator_role",
-    "administrator_role": "administrator_role",
     "administrator_roles": "administrator_role",
     "invite": "invites",
-    "invites": "invites",
     "all": "all",
 }
 
@@ -111,9 +104,27 @@ class ProtectionConfig:
     allowed_vanity_code: str | None
     enabled_triggers: frozenset[str]
 
+    @classmethod
+    def from_row(cls, row: Any, enabled: set[str]) -> ProtectionConfig:
+        return cls(
+            guild_id=int(row["guild_id"]),
+            channel_id=int(row["channel_id"]),
+            protection_role_id=(
+                int(row["protection_role_id"])
+                if row["protection_role_id"] is not None
+                else None
+            ),
+            enabled=bool(row["enabled"]),
+            response_mode=str(row["response_mode"]),
+            allowed_vanity_code=row["allowed_vanity_code"],
+            enabled_triggers=frozenset(enabled),
+        )
+
 
 def _normalize_trigger(value: str) -> str:
     normalized = value.strip().casefold().replace("-", "_").replace(" ", "_")
+    if normalized in TRIGGER_LABELS:
+        return normalized
     trigger = TRIGGER_ALIASES.get(normalized)
     if trigger is None:
         choices = ", ".join(TRIGGER_LABELS)
@@ -192,6 +203,17 @@ class _ProtectionView(AuthorLayoutView):
         )
         return False
 
+    async def _quit(self, interaction: discord.Interaction) -> None:
+        self.stop()
+        await interaction.response.edit_message(view=None)
+
+    async def _show_settings(self, interaction: discord.Interaction) -> None:
+        config = self.cog._require_protection_config(self.ctx.guild.id)
+        await interaction.response.edit_message(
+            view=ProtectionSettingsView(self.cog, self.ctx, config),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
 
 class ProtectionChannelModal(discord.ui.Modal, title="Protection logs channel"):
     channel_input = discord.ui.TextInput(
@@ -206,21 +228,10 @@ class ProtectionChannelModal(discord.ui.Modal, title="Protection logs channel"):
         self.picker = picker
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        member = interaction.user
-        config = self.picker.cog._protection_configs.get(self.picker.ctx.guild.id)
-        if not isinstance(
-            member, discord.Member
-        ) or not self.picker.cog._can_manage_protection(
-            member, config, allow_role=True
-        ):
-            await interaction.response.send_message(
-                "You no longer have permission to manage protection.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+        if not await self.picker.interaction_check(interaction):
             return
         try:
-            channel = await self.picker.cog._resolve_protection_channel(
+            channel = await commands.TextChannelConverter().convert(
                 self.picker.ctx, str(self.channel_input.value)
             )
             await self.picker.cog._set_protection_channel(
@@ -228,16 +239,12 @@ class ProtectionChannelModal(discord.ui.Modal, title="Protection logs channel"):
             )
         except (commands.CommandError, discord.HTTPException) as exc:
             await interaction.response.send_message(
-                str(exc),
+                _channel_error(exc),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        config = self.picker.cog._require_protection_config(self.picker.ctx.guild.id)
-        await interaction.response.edit_message(
-            view=ProtectionSettingsView(self.picker.cog, self.picker.ctx, config),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self.picker._show_settings(interaction)
 
 
 class ProtectionChannelPicker(_ProtectionView):
@@ -318,7 +325,7 @@ class ProtectionChannelPicker(_ProtectionView):
             await self._finish(interaction, channel)
         except (commands.CommandError, discord.HTTPException) as exc:
             await interaction.followup.send(
-                str(exc),
+                _channel_error(exc),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -333,89 +340,35 @@ class ProtectionChannelPicker(_ProtectionView):
             await self._finish(interaction, channel)
         except (discord.HTTPException, commands.CommandError) as exc:
             await interaction.followup.send(
-                str(exc) or "I could not create the protection logs channel.",
+                _channel_error(exc),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
 
     async def _back(self, interaction: discord.Interaction) -> None:
         if not self.configured:
-            self.stop()
-            await interaction.response.edit_message(view=None)
+            await self._quit(interaction)
             return
-        config = self.cog._require_protection_config(self.ctx.guild.id)
-        await interaction.response.edit_message(
-            view=ProtectionSettingsView(self.cog, self.ctx, config),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
-    async def _quit(self, interaction: discord.Interaction) -> None:
-        self.stop()
-        await interaction.response.edit_message(view=None)
+        await self._show_settings(interaction)
 
 
-class ProtectionChannelPages(_ProtectionView):
+class ProtectionChannelPages(_ProtectionView, ChannelPages):
     def __init__(self, picker: ProtectionChannelPicker) -> None:
         super().__init__(picker.cog, picker.ctx)
         self.picker = picker
         self.channels = sorted(
             self.ctx.guild.text_channels, key=lambda channel: channel.position
         )
-        self.page = 0
-        self.page_count = max(1, (len(self.channels) + 74) // 75)
         self._render()
 
     def _render(self) -> None:
-        self.clear_items()
-        channels = self.channels[self.page * 75 : (self.page + 1) * 75]
-        rows: list[discord.ui.Item[Any]] = []
-        for offset in range(0, len(channels), 25):
-            options = [
-                discord.SelectOption(
-                    label=channel.name[:100],
-                    value=str(channel.id),
-                    description=f"Position {channel.position}",
-                )
-                for channel in channels[offset : offset + 25]
-            ]
-            if not options:
-                continue
-            select = discord.ui.Select(
-                placeholder="Choose a text channel",
-                min_values=1,
-                max_values=1,
-                options=options,
-            )
-            select.callback = self._select_channel  # type: ignore[assignment]
-            rows.append(discord.ui.ActionRow(select))
-
-        previous = discord.ui.Button(label="<", style=discord.ButtonStyle.secondary)
-        previous.callback = self._previous
-        next_button = discord.ui.Button(label=">", style=discord.ButtonStyle.secondary)
-        next_button.callback = self._next
-        current = discord.ui.Button(
-            label="Set current channel", style=discord.ButtonStyle.secondary
-        )
-        current.callback = self._set_current
-        back = discord.ui.Button(label="Back", style=discord.ButtonStyle.secondary)
-        back.callback = self._back
-        quit_button = discord.ui.Button(
-            label="Quit", style=discord.ButtonStyle.secondary
-        )
-        quit_button.callback = self._quit
-        rows.append(
-            discord.ui.ActionRow(previous, next_button, current, back, quit_button)
-        )
-        self.add_item(
-            discord.ui.Container(
-                discord.ui.TextDisplay(
-                    "## Choose protection logs channel\n"
-                    f"Page {self.page + 1}/{self.page_count} · "
-                    f"{len(self.channels)} channels"
-                ),
-                *rows,
-                accent_color=self.ctx.bot.embedcolor,
-            )
+        self._render_channels(
+            "protection logs",
+            select=self._select_channel,
+            current=self.picker._set_current,
+            back=self._back,
+            quit=self._quit,
+            accent=self.ctx.bot.embedcolor,
         )
 
     async def _select_channel(self, interaction: discord.Interaction) -> None:
@@ -438,39 +391,14 @@ class ProtectionChannelPages(_ProtectionView):
                 self.ctx, channel, interaction.user.id
             )
         except (commands.CommandError, discord.HTTPException) as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
+            await interaction.response.send_message(_channel_error(exc), ephemeral=True)
             return
-        config = self.cog._require_protection_config(self.ctx.guild.id)
-        await interaction.response.edit_message(
-            view=ProtectionSettingsView(self.cog, self.ctx, config),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
-    async def _previous(self, interaction: discord.Interaction) -> None:
-        self.page = (self.page - 1) % self.page_count
-        self._render()
-        await interaction.response.edit_message(
-            view=self, allowed_mentions=discord.AllowedMentions.none()
-        )
-
-    async def _next(self, interaction: discord.Interaction) -> None:
-        self.page = (self.page + 1) % self.page_count
-        self._render()
-        await interaction.response.edit_message(
-            view=self, allowed_mentions=discord.AllowedMentions.none()
-        )
-
-    async def _set_current(self, interaction: discord.Interaction) -> None:
-        await self.picker._set_current(interaction)
+        await self._show_settings(interaction)
 
     async def _back(self, interaction: discord.Interaction) -> None:
         await interaction.response.edit_message(
             view=self.picker, allowed_mentions=discord.AllowedMentions.none()
         )
-
-    async def _quit(self, interaction: discord.Interaction) -> None:
-        self.stop()
-        await interaction.response.edit_message(view=None)
 
 
 class ProtectionSettingsView(_ProtectionView):
@@ -511,11 +439,7 @@ class ProtectionSettingsView(_ProtectionView):
                     selected not in current.enabled_triggers,
                     interaction.user.id,
                 )
-                config = self.cog._require_protection_config(self.ctx.guild.id)
-                await interaction.response.edit_message(
-                    view=ProtectionSettingsView(self.cog, self.ctx, config),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+                await self._show_settings(interaction)
 
             button.callback = toggle
             trigger_buttons.append(button)
@@ -542,11 +466,7 @@ class ProtectionSettingsView(_ProtectionView):
                 await self.cog._set_protection_mode(
                     self.ctx.guild.id, selected, interaction.user.id
                 )
-                config = self.cog._require_protection_config(self.ctx.guild.id)
-                await interaction.response.edit_message(
-                    view=ProtectionSettingsView(self.cog, self.ctx, config),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+                await self._show_settings(interaction)
 
             button.callback = set_mode
             mode_buttons.append(button)
@@ -595,10 +515,6 @@ class ProtectionSettingsView(_ProtectionView):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    async def _quit(self, interaction: discord.Interaction) -> None:
-        self.stop()
-        await interaction.response.edit_message(view=None)
-
 
 class Protection(Cog):
     """Anti-nuke and anti-raid protection for moderation."""
@@ -623,28 +539,12 @@ class Protection(Cog):
         }
         for row in triggers:
             guild_id = int(row["guild_id"])
-            trigger = str(row["trigger"])
-            if trigger not in TRIGGER_LABELS:
-                continue
-            enabled_by_guild.setdefault(guild_id, set(TRIGGER_LABELS))
-            if row["enabled"]:
-                enabled_by_guild[guild_id].add(trigger)
-            else:
-                enabled_by_guild[guild_id].discard(trigger)
+            if guild_id in enabled_by_guild and not row["enabled"]:
+                enabled_by_guild[guild_id].discard(str(row["trigger"]))
         for row in settings:
             guild_id = int(row["guild_id"])
-            self._protection_configs[guild_id] = ProtectionConfig(
-                guild_id=guild_id,
-                channel_id=int(row["channel_id"]),
-                protection_role_id=(
-                    int(row["protection_role_id"])
-                    if row["protection_role_id"] is not None
-                    else None
-                ),
-                enabled=bool(row["enabled"]),
-                response_mode=str(row["response_mode"]),
-                allowed_vanity_code=row["allowed_vanity_code"],
-                enabled_triggers=frozenset(enabled_by_guild[guild_id]),
+            self._protection_configs[guild_id] = ProtectionConfig.from_row(
+                row, enabled_by_guild[guild_id]
             )
 
     async def _refresh_protection_config(
@@ -666,26 +566,9 @@ class Protection(Cog):
         )
         enabled = set(TRIGGER_LABELS)
         for trigger_row in trigger_rows:
-            trigger = str(trigger_row["trigger"])
-            if trigger not in TRIGGER_LABELS:
-                continue
-            if trigger_row["enabled"]:
-                enabled.add(trigger)
-            else:
-                enabled.discard(trigger)
-        config = ProtectionConfig(
-            guild_id=guild_id,
-            channel_id=int(row["channel_id"]),
-            protection_role_id=(
-                int(row["protection_role_id"])
-                if row["protection_role_id"] is not None
-                else None
-            ),
-            enabled=bool(row["enabled"]),
-            response_mode=str(row["response_mode"]),
-            allowed_vanity_code=row["allowed_vanity_code"],
-            enabled_triggers=frozenset(enabled),
-        )
+            if not trigger_row["enabled"]:
+                enabled.discard(str(trigger_row["trigger"]))
+        config = ProtectionConfig.from_row(row, enabled)
         self._protection_configs[guild_id] = config
         return config
 
@@ -760,14 +643,6 @@ class Protection(Cog):
                 missing.append(permission)
         if missing:
             raise commands.BotMissingPermissions(missing)
-
-    async def _resolve_protection_channel(
-        self, ctx: GuildContext, value: str
-    ) -> discord.TextChannel:
-        channel = await commands.TextChannelConverter().convert(ctx, value)
-        if channel.guild.id != ctx.guild.id:
-            raise commands.BadArgument("The channel must belong to this server.")
-        return channel
 
     async def _set_protection_channel(
         self,
@@ -1049,39 +924,36 @@ class Protection(Cog):
                 "to yours."
             )
 
+    async def _log_manual_protection(
+        self, ctx: GuildContext, config: ProtectionConfig, member: discord.Member,
+        trigger: str, complete: bool, details: str, response: str,
+    ) -> None:
+        await self._record_protection_incident(
+            guild_id=ctx.guild.id, actor_id=ctx.author.id, target_id=member.id,
+            trigger=trigger, audit_entry_id=None, mode="lock", contained=complete,
+            details=details,
+        )
+        await self._send_protection_log(
+            ctx.guild, config, actor_id=ctx.author.id, target_id=member.id,
+            trigger=trigger, count=1, contained=complete, details=details, response=response,
+        )
+
     @protection.command(name="lock")
     @app_commands.describe(member="Member whose roles protection should lock.")
     @protection_manager_only
     async def protection_lock(self, ctx: GuildContext, member: discord.Member) -> None:
-        """Strip a member's roles and lock them until protection unlocks them."""
+        """Remove a member's roles and time them out."""
         config = self._require_protection_config(ctx.guild.id)
         self._validate_manual_lock_target(ctx, member)
         contained, details = await self._lock_protection_member(
             ctx.guild, member, "manual_lock"
         )
-        await self._record_protection_incident(
-            guild_id=ctx.guild.id,
-            actor_id=ctx.author.id,
-            target_id=member.id,
-            trigger="manual_lock",
-            audit_entry_id=None,
-            mode="lock",
-            contained=contained,
-            details=details,
-        )
-        await self._send_protection_log(
-            ctx.guild,
-            config,
-            actor_id=ctx.author.id,
-            target_id=member.id,
-            trigger="manual_lock",
-            count=1,
-            contained=contained,
-            details=details,
-            response="Locked" if contained else "Lock incomplete",
+        await self._log_manual_protection(
+            ctx, config, member, "manual_lock", contained, details,
+            "Locked" if contained else "Lock incomplete",
         )
         await ctx.send(
-            f"{'Locked' if contained else 'Partially locked'} **{member}**. {details}"
+            f"{'Locked' if contained else 'Lock incomplete for'} **{member}**. {details}"
         )
 
     @protection.command(name="unlock")
@@ -1096,29 +968,12 @@ class Protection(Cog):
         complete, details = await self._unlock_protection_member(
             ctx.guild, member, ctx.author
         )
-        await self._record_protection_incident(
-            guild_id=ctx.guild.id,
-            actor_id=ctx.author.id,
-            target_id=member.id,
-            trigger="manual_unlock",
-            audit_entry_id=None,
-            mode="lock",
-            contained=complete,
-            details=details,
-        )
-        await self._send_protection_log(
-            ctx.guild,
-            config,
-            actor_id=ctx.author.id,
-            target_id=member.id,
-            trigger="manual_unlock",
-            count=1,
-            contained=complete,
-            details=details,
-            response="Unlocked" if complete else "Unlock incomplete",
+        await self._log_manual_protection(
+            ctx, config, member, "manual_unlock", complete, details,
+            "Unlocked" if complete else "Unlock incomplete",
         )
         await ctx.send(
-            f"{'Unlocked' if complete else 'Partially unlocked'} **{member}**. "
+            f"{'Unlocked' if complete else 'Unlock incomplete for'} **{member}**. "
             f"{details}"
         )
 
@@ -1229,15 +1084,13 @@ class Protection(Cog):
                 "mfa_level",
             ):
                 before, after = cls._change_value(entry, attribute)
-                if before != after and (before is not None or after is not None):
+                if before != after:
                     triggers.append("security_level")
                     break
             before_vanity, after_vanity = cls._change_value(entry, "vanity_url_code")
-            if before_vanity != after_vanity and (
-                before_vanity is not None or after_vanity is not None
-            ):
+            if before_vanity != after_vanity:
                 triggers.append("vanity_url")
-        return tuple(dict.fromkeys(triggers))
+        return tuple(triggers)
 
     def _mark_protection_entry_seen(self, entry_id: int) -> bool:
         now = time.monotonic()
@@ -1325,16 +1178,17 @@ class Protection(Cog):
         role_details: str
         if roles and not me.guild_permissions.manage_roles:
             roles_ok = False
-            role_details = "Fishie is missing Manage Roles, so roles were not stripped."
+            role_details = "Couldn't remove roles without Manage Roles."
         elif roles:
             try:
                 await member.remove_roles(*roles, reason=reason, atomic=False)
-                role_details = f"Stripped {len(roles):,} role(s)."
-            except (discord.Forbidden, discord.HTTPException) as exc:
+                role_details = f"Removed {plural(len(roles)):role}."
+            except discord.HTTPException:
+                self.bot.logger.warning("Could not remove roles for %s", member.id, exc_info=True)
                 roles_ok = False
-                role_details = f"Discord rejected the role removal: {exc}"
+                role_details = "Couldn't remove roles."
         else:
-            role_details = "The member had no removable roles."
+            role_details = "No removable roles."
 
         timeout_ok = True
         if member.bot:
@@ -1349,9 +1203,10 @@ class Protection(Cog):
                 timeout_details = (
                     f"Timed out until {discord.utils.format_dt(until, 'F')}."
                 )
-            except (discord.Forbidden, discord.HTTPException) as exc:
+            except discord.HTTPException:
+                self.bot.logger.warning("Could not time out %s", member.id, exc_info=True)
                 timeout_ok = False
-                timeout_details = f"Discord rejected the timeout: {exc}"
+                timeout_details = "Couldn't apply the timeout."
 
         return roles_ok and timeout_ok, f"{role_details} {timeout_details}"
 
@@ -1362,8 +1217,11 @@ class Protection(Cog):
         if member is None:
             try:
                 member = await guild.fetch_member(actor_id)
+            except discord.NotFound:
+                return False, "Member left the server."
             except discord.HTTPException:
-                return False, "The actor is no longer in the server."
+                self.bot.logger.warning("Could not fetch member %s", actor_id, exc_info=True)
+                return False, "Couldn't check server membership."
         return await self._lock_protection_member(guild, member, trigger)
 
     async def _unlock_protection_member(
@@ -1411,19 +1269,22 @@ class Protection(Cog):
                     reason=f"Protection unlocked by {manager} ({manager.id})",
                     atomic=False,
                 )
-                role_details = f"Restored {len(restorable):,} role(s)."
-            except (discord.Forbidden, discord.HTTPException) as exc:
+                role_details = f"Restored {plural(len(restorable)):role}."
+                if deferred_ids:
+                    role_details += f" Couldn't restore {plural(len(deferred_ids)):role} at or above Fishie's role."
+            except discord.HTTPException:
+                self.bot.logger.warning("Could not restore roles for %s", member.id, exc_info=True)
                 roles_ok = False
                 deferred_ids.update(role.id for role in restorable)
-                role_details = f"Discord rejected the role restoration: {exc}"
+                role_details = "Couldn't restore roles."
         elif deferred_ids:
             role_details = (
-                f"Could not restore {len(deferred_ids):,} role(s) above Fishie."
+                f"Couldn't restore {plural(len(deferred_ids)):role} at or above Fishie's role."
             )
         elif row is None:
-            role_details = "There were no saved protection roles."
+            role_details = "No saved roles."
         else:
-            role_details = "There were no roles to restore."
+            role_details = "No roles to restore."
 
         timeout_ok = True
         if member.bot:
@@ -1437,10 +1298,11 @@ class Protection(Cog):
                     None,
                     reason=f"Protection unlocked by {manager} ({manager.id})",
                 )
-                timeout_details = "Removed the protection timeout."
-            except (discord.Forbidden, discord.HTTPException) as exc:
+                timeout_details = "Timeout removed."
+            except discord.HTTPException:
+                self.bot.logger.warning("Could not remove timeout for %s", member.id, exc_info=True)
                 timeout_ok = False
-                timeout_details = f"Discord rejected the timeout removal: {exc}"
+                timeout_details = "Couldn't remove the timeout."
 
         if roles_ok and timeout_ok:
             await self.bot.pool.execute(
@@ -1506,29 +1368,26 @@ class Protection(Cog):
         channel = guild.get_channel(config.channel_id)
         if not isinstance(channel, discord.TextChannel):
             return
-        actor = guild.get_member(actor_id) or self.bot.get_user(actor_id)
-        actor_name = discord.utils.escape_mentions(
-            discord.utils.escape_markdown(getattr(actor, "name", str(actor_id)))
-        )
-        target = f"`{target_id}`" if target_id is not None else "Not available"
+        title = _trigger_label(trigger)
+        if count > 1 and trigger in TRIGGER_LIMITS:
+            title += f": {count:,} in {TRIGGER_LIMITS[trigger][1]}s"
         response = response or (
             "Locked"
             if contained
-            else "Warning only" if config.response_mode == "warn" else "Lock failed"
+            else "Warning only" if config.response_mode == "warn" else "Lock incomplete"
         )
+        lines = [f"**By:** <@{actor_id}>"]
+        if target_id is not None:
+            label = "Last target" if count > 1 else "Target"
+            lines.append(f"**{label}:** `{target_id}`")
+        lines.append(f"**Response:** {response}")
+        if details:
+            lines.append(discord.utils.escape_mentions(details)[:2000])
         view = discord.ui.LayoutView(timeout=None)
         view.add_item(
             discord.ui.Container(
-                discord.ui.TextDisplay("## Protection triggered"),
-                discord.ui.TextDisplay(
-                    f"**Trigger:** {_trigger_label(trigger)}\n"
-                    f"**Actor:** {actor_name} (`{actor_id}`)\n"
-                    f"**Target:** {target}\n"
-                    f"**Events in window:** {count:,}\n"
-                    f"**Response:** {response}"
-                ),
-                discord.ui.Separator(),
-                discord.ui.TextDisplay(discord.utils.escape_mentions(details)[:3900]),
+                discord.ui.TextDisplay(f"## {title}"),
+                discord.ui.TextDisplay("\n".join(lines)),
                 discord.ui.TextDisplay(
                     f"-# {discord.utils.format_dt(discord.utils.utcnow(), 'F')}"
                 ),
@@ -1555,9 +1414,10 @@ class Protection(Cog):
                 vanity_code=expected or "",
                 reason="Fishie protection restored the configured vanity URL",
             )
-        except (discord.Forbidden, discord.HTTPException) as exc:
-            return f"Vanity rollback failed: {exc}"
-        return "The previous vanity URL was restored."
+        except discord.HTTPException:
+            self.bot.logger.warning("Could not restore vanity URL in %s", guild.id, exc_info=True)
+            return "Couldn't restore the vanity URL."
+        return "Vanity URL restored."
 
     async def _handle_protection_trigger(
         self,
@@ -1574,12 +1434,12 @@ class Protection(Cog):
         if not reached:
             return
         contained = False
-        details = extra_details or f"Detected {TRIGGER_LABELS[trigger].lower()}."
+        details = extra_details or ""
         if config.response_mode in {"lock", "both"}:
             contained, containment_details = await self._contain_protection_actor(
                 guild, actor_id, trigger
             )
-            details = f"{details}\n{containment_details}"
+            details = f"{details}\n{containment_details}".strip()
         await self._record_protection_incident(
             guild_id=guild.id,
             actor_id=actor_id,
@@ -1588,7 +1448,7 @@ class Protection(Cog):
             audit_entry_id=audit_entry_id,
             mode=config.response_mode,
             contained=contained,
-            details=details,
+            details=details or _trigger_label(trigger),
         )
         if config.response_mode in {"warn", "both"} or not contained:
             await self._send_protection_log(
@@ -1606,7 +1466,7 @@ class Protection(Cog):
     async def protection_audit_log_entry_create(
         self, entry: discord.AuditLogEntry
     ) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         guild = getattr(entry, "guild", None)
         if not isinstance(guild, discord.Guild):
@@ -1652,7 +1512,7 @@ class Protection(Cog):
 
     @commands.Cog.listener("on_message")
     async def protection_invite_message(self, message: discord.Message) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         guild = message.guild
         if (
@@ -1672,9 +1532,10 @@ class Protection(Cog):
             return
         try:
             await message.delete()
-            deletion = "The Discord invite was deleted."
-        except (discord.Forbidden, discord.HTTPException) as exc:
-            deletion = f"Fishie could not delete the Discord invite: {exc}"
+            deletion = "Invite deleted."
+        except discord.HTTPException:
+            self.bot.logger.warning("Could not delete invite message %s", message.id, exc_info=True)
+            deletion = "Couldn't delete the invite."
         await self._handle_protection_trigger(
             guild,
             config,

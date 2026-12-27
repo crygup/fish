@@ -4,7 +4,7 @@ import re
 import shlex
 import zipfile
 from io import BytesIO
-from typing import TYPE_CHECKING, Any, List, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Union, cast
 
 import discord
 import emoji as emoji_lib
@@ -12,7 +12,6 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import Cog, is_operational_guild
-from core.handoff import is_legacy_instance
 from extensions.media_effects.processing import animated_emoji
 from utils import (
     EMOJI_RE,
@@ -68,7 +67,7 @@ class Emojis(Cog):
     @commands.Cog.listener("on_message")
     async def _record_emoji_stats(self, message: discord.Message) -> None:
         """Record emoji identifiers without retaining message content."""
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(message):
             return
@@ -164,14 +163,12 @@ class Emojis(Cog):
             except (commands.CommandError, commands.BadArgument):
                 raise commands.BadArgument("No emoji found.")
 
-        if isinstance(emoji, TwemojiConverter):
-            raise commands.BadArgument("No emoji found.")
+        emoji = cast(discord.Emoji | discord.PartialEmoji, emoji)
 
         embed = discord.Embed(
             timestamp=emoji.created_at,
             title=emoji.name,
             color=self.bot.embedcolor,
-            description="**Raw text**: `<:{emoji.name}\u200b:{emoji.id}>`",
         )
         embed.description = f"**Raw text**: `<:{emoji.name}\u200b:{emoji.id}>`"
 
@@ -275,14 +272,10 @@ class Emojis(Cog):
                 pending_emoji = False
                 continue
             if pending_user:
-                if user is not None:
-                    raise commands.BadArgument("Please provide only one user.")
                 user = await self._resolve_stats_user(ctx, token)
                 pending_user = False
                 continue
             if pending_guild:
-                if guild is not None:
-                    raise commands.BadArgument("Please provide only one server.")
                 try:
                     guild = await commands.GuildConverter().convert(ctx, token)
                 except commands.CommandError as exc:
@@ -527,9 +520,7 @@ class Emojis(Cog):
             url = url.strip("<>")
             gif_page = is_gif_page(url)
             url = await resolve_gif_page(ctx, url)
-            image = await to_image(ctx.session, url, bytes=True)
-            if isinstance(image, BytesIO):
-                raise commands.BadArgument("Invalid image.")
+            image = cast(bytes, await to_image(ctx.session, url, bytes=True))
             if gif_page:
                 try:
                     async with ctx.bot.media_semaphore:
@@ -621,6 +612,12 @@ class Emojis(Cog):
         ),
     ):
         """Get the server emojis."""
+        await self.send_server_emojis(ctx, guild, name, ids)
+
+    @staticmethod
+    async def send_server_emojis(
+        ctx: Context, guild: discord.Guild, name: bool | None, ids: bool | None
+    ) -> None:
         if not guild.emojis:
             raise commands.GuildNotFound("Guild has no emojis")
 
@@ -646,7 +643,10 @@ class Emojis(Cog):
         ),
     ):
         """Download all server emojis as a zip file."""
+        await self.download_server_emojis(ctx, disabled)
 
+    @staticmethod
+    async def download_server_emojis(ctx: GuildContext, disabled: bool | None) -> None:
         async with ctx.typing():
             emojis = [e for e in ctx.guild.emojis if disabled or e.available]
 

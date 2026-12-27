@@ -20,8 +20,8 @@ class RequestBodyTooLarge(ValueError):
     """Raised when a streamed request exceeds its endpoint body limit."""
 
 
-async def read_bounded_body(request: Request, limit: int) -> bytes:
-    """Read and cache a request body without trusting Content-Length."""
+async def read_bounded_body(request: Request, limit: int, *, cache: bool = True) -> bytes:
+    """Read a bounded body, caching it when another handler needs to read it again."""
 
     cached = getattr(request, "_body", None)
     if isinstance(cached, bytes):
@@ -37,7 +37,8 @@ async def read_bounded_body(request: Request, limit: int) -> bytes:
             raise RequestBodyTooLarge
         chunks.append(chunk)
     body = b"".join(chunks)
-    setattr(request, "_body", body)
+    if cache:
+        setattr(request, "_body", body)
     return body
 
 

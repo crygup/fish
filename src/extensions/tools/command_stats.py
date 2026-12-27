@@ -9,7 +9,8 @@ from discord import app_commands
 from discord.ext import commands, menus
 
 from core import Cog
-from core.privacy import ensure_guild_history_visible
+from services.history.stats import send_word_game_stats, voice_companions
+from services.privacy.privacy import ensure_guild_history_visible
 from utils import Pager, get_or_fetch_user, plural
 from utils.formats import VOICE_ACTIVITIES, voice_duration
 
@@ -20,6 +21,14 @@ if TYPE_CHECKING:
     from extensions.context import Context
 
 
+_PUBLIC_COMMAND_USERS = """
+    user_id NOT IN (
+        SELECT user_id FROM user_settings
+        WHERE NOT tracking_enabled OR NOT coalesce((history_visibility->>'commands')::boolean, history_public)
+        UNION ALL SELECT user_id FROM opted_out WHERE 'commands'=ANY(items)
+    )
+"""
+
 _VISIBLE_VOICE_GUILDS = """
     ($2 OR (guild_id NOT IN (
         SELECT guild_id FROM guild_settings WHERE NOT history_public OR NOT tracking_enabled
@@ -29,13 +38,49 @@ _VISIBLE_VOICE_GUILDS = """
 """
 
 
-def _public_voice_history(ctx: Context, user_id: int) -> bool:
-    cache = ctx.bot.db_cache
-    return (
-        cache.tracking_consent_given(user_id)
-        and cache.user_history_is_public(user_id)
-        and not cache.user_tracking_opted_out(user_id, "voice")
+async def _dispatch_stats(
+    ctx: Context,
+    handler: str,
+    label: str,
+    *args: str | discord.User,
+    typing: bool = False,
+    suppress_mentions: bool = True,
+) -> None:
+    send_stats = cast(
+        Callable[..., Awaitable[Any]] | None,
+        getattr(ctx.bot.get_cog("Fun"), handler, None),
     )
+    if not callable(send_stats):
+        message = f"{label} statistics are not available right now."
+        if suppress_mentions:
+            await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
+        else:
+            await ctx.send(message)
+        return
+    if typing:
+        async with ctx.typing():
+            await send_stats(ctx, *args)
+    else:
+        await send_stats(ctx, *args)
+
+
+def _add_subcommands(
+    embed: discord.Embed, command_name: str, rows: list[asyncpg.Record]
+) -> None:
+    subcommands = [row for row in rows if str(row["command"]) != command_name]
+    if subcommands:
+        embed.add_field(
+            name="Subcommands",
+            value="\n".join(
+                f"**{int(row['total']):,}** {row['command']}"
+                for row in subcommands[:5]
+            ),
+            inline=False,
+        )
+
+
+def _public_voice_history(ctx: Context, user_id: int) -> bool:
+    return ctx.bot.db_cache.user_history_is_public(user_id, "voice")
 
 
 def _personal_voice_stats(ctx: Context, user_id: int) -> bool:
@@ -62,6 +107,11 @@ async def _send_voice_stats(
         message = await ctx.send(**options)
     elif ctx.interaction:
         message = await ctx.send_new(ephemeral=True, **options)
+    elif ctx.is_command_edit:
+        await ctx.send(
+            f"Use `/{ctx.command}` for a private reply.", allowed_mentions=mentions
+        )
+        return
     else:
         try:
             message = await ctx.author.send(**options)
@@ -71,8 +121,7 @@ async def _send_voice_stats(
             ) from None
         if ctx.guild:
             await ctx.send(
-                "Your voice history is private, so I sent your stats by DM. "
-                "You can change this with `fish settings tracking`.",
+                "Sent your stats by DM.",
                 allowed_mentions=mentions,
             )
     if pager is not None:
@@ -217,7 +266,7 @@ class CommandStats(Cog):
         )
         user_rows = await ctx.bot.pool.fetch(
             "SELECT user_id, COUNT(*) AS total FROM command_logs "
-            "GROUP BY user_id ORDER BY total DESC LIMIT 10"
+            f"WHERE {_PUBLIC_COMMAND_USERS} GROUP BY user_id ORDER BY total DESC LIMIT 10"
         )
         if not cmd_rows and not user_rows:
             await ctx.send("No command data yet!")
@@ -269,6 +318,8 @@ class CommandStats(Cog):
         ),
     ) -> None:
         """See total downloads and the sites a user downloads from most."""
+        if not ctx.bot.db_cache.history_visible_to(user.id, ctx.author.id, "downloads"):
+            raise commands.BadArgument("That user's downloads are private.")
         rows = await ctx.bot.pool.fetch(
             "SELECT site, SUM(downloads) AS downloads FROM download_stats "
             "WHERE user_id = $1 GROUP BY site ORDER BY downloads DESC, site ASC",
@@ -394,18 +445,7 @@ class CommandStats(Cog):
         ),
     ) -> None:
         """Show Sea Animal Race wins, losses, earnings, and faints."""
-        fun_cog: Any = ctx.bot.get_cog("Fun")
-        send_stats = cast(
-            Callable[..., Awaitable[Any]] | None,
-            getattr(fun_cog, "_send_race_stats", None),
-        )
-        if not callable(send_stats):
-            await ctx.send(
-                "Sea Animal Race statistics are not available right now.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        await send_stats(ctx, user)
+        await _dispatch_stats(ctx, "_send_race_stats", "Sea Animal Race", user)
 
     @stats.command(name="luckyroll", aliases=("lucky-roll", "lr"))
     @app_commands.describe(user="The user whose Lucky Roll stats you want to see.")
@@ -420,38 +460,14 @@ class CommandStats(Cog):
         ),
     ) -> None:
         """Show Lucky Roll wins, losses, earnings, and losses."""
-        fun_cog: Any = ctx.bot.get_cog("Fun")
-        send_stats = cast(
-            Callable[..., Awaitable[Any]] | None,
-            getattr(fun_cog, "_send_luckyroll_stats", None),
-        )
-        if not callable(send_stats):
-            await ctx.send(
-                "Lucky Roll statistics are not available right now.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        await send_stats(ctx, user)
+        await _dispatch_stats(ctx, "_send_luckyroll_stats", "Lucky Roll", user)
 
     @stats.command(name="video", aliases=("videos",))
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def stats_video(self, ctx: Context) -> None:
         """Show the users with the most approved Fishie video uploads."""
-
-        fun_cog: Any = ctx.bot.get_cog("Fun")
-        send_stats = cast(
-            Callable[..., Awaitable[Any]] | None,
-            getattr(fun_cog, "_send_video_stats", None),
-        )
-        if send_stats is None:
-            await ctx.send(
-                "Video statistics are not available right now.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        async with ctx.typing():
-            await send_stats(ctx)
+        await _dispatch_stats(ctx, "_send_video_stats", "Video", typing=True)
 
     @stats.command(name="click", aliases=("clicks", "clickstats"))
     @app_commands.describe(user="The user whose click total you want to see.")
@@ -466,15 +482,7 @@ class CommandStats(Cog):
         ),
     ) -> None:
         """Show click totals and the global click leaderboards."""
-        fun_cog: Any = ctx.bot.get_cog("Fun")
-        send_stats = cast(
-            Callable[..., Awaitable[Any]] | None,
-            getattr(fun_cog, "_send_click_stats", None),
-        )
-        if send_stats is None:
-            await ctx.send("Click statistics are not available right now.")
-            return
-        await send_stats(ctx, user)
+        await _dispatch_stats(ctx, "_send_click_stats", "Click", user, suppress_mentions=False)
 
     @stats.command(
         name="higher-or-lower",
@@ -487,15 +495,11 @@ class CommandStats(Cog):
         self, ctx: Context, user: discord.User = commands.Author
     ) -> None:
         """Show Higher or Lower streak statistics."""
-        fun_cog: Any = ctx.bot.get_cog("Fun")
-        send_stats = cast(
-            Callable[..., Awaitable[Any]] | None,
-            getattr(fun_cog, "_send_streak_game_stats", None),
+        await _dispatch_stats(
+            ctx, "_send_streak_game_stats", "Higher or Lower",
+            "higher_or_lower", "Higher or Lower", user,
+            suppress_mentions=False,
         )
-        if send_stats is None:
-            await ctx.send("Higher or Lower statistics are not available right now.")
-            return
-        await send_stats(ctx, "higher_or_lower", "Higher or Lower", user)
 
     @stats.command(
         name="heads-or-tails",
@@ -508,15 +512,11 @@ class CommandStats(Cog):
         self, ctx: Context, user: discord.User = commands.Author
     ) -> None:
         """Show Heads or Tails streak statistics."""
-        fun_cog: Any = ctx.bot.get_cog("Fun")
-        send_stats = cast(
-            Callable[..., Awaitable[Any]] | None,
-            getattr(fun_cog, "_send_streak_game_stats", None),
+        await _dispatch_stats(
+            ctx, "_send_streak_game_stats", "Heads or Tails",
+            "heads_or_tails", "Heads or Tails", user,
+            suppress_mentions=False,
         )
-        if send_stats is None:
-            await ctx.send("Heads or Tails statistics are not available right now.")
-            return
-        await send_stats(ctx, "heads_or_tails", "Heads or Tails", user)
 
     @stats.command(
         name="rps",
@@ -529,17 +529,11 @@ class CommandStats(Cog):
         self, ctx: Context, user: discord.User = commands.Author
     ) -> None:
         """Show wagered Rock Paper Scissors streak statistics."""
-        fun_cog: Any = ctx.bot.get_cog("Fun")
-        send_stats = cast(
-            Callable[..., Awaitable[Any]] | None,
-            getattr(fun_cog, "_send_streak_game_stats", None),
+        await _dispatch_stats(
+            ctx, "_send_streak_game_stats", "Rock Paper Scissors",
+            "rock_paper_scissors", "Rock Paper Scissors", user,
+            suppress_mentions=False,
         )
-        if send_stats is None:
-            await ctx.send(
-                "Rock Paper Scissors statistics are not available right now."
-            )
-            return
-        await send_stats(ctx, "rock_paper_scissors", "Rock Paper Scissors", user)
 
     @stats.command(name="wordbomb", aliases=("wb", "word-bomb"))
     @app_commands.describe(user="The user whose Word Bomb stats you want to see.")
@@ -550,55 +544,7 @@ class CommandStats(Cog):
     ) -> None:
         """Show Word Bomb wins, losses, and the global wins leaderboard."""
 
-        visible = ctx.bot.db_cache.game_history_visible_to(user.id, ctx.author.id)
-        selected = None
-        if visible:
-            selected = await ctx.bot.pool.fetchrow(
-                "SELECT wins, losses FROM wordbomb_stats WHERE user_id = $1",
-                user.id,
-            )
-        rows = await ctx.bot.pool.fetch(
-            "SELECT user_id, wins, losses FROM wordbomb_stats "
-            "ORDER BY wins DESC, losses ASC, updated_at ASC, user_id ASC LIMIT 5"
-        )
-        rows = [
-            row
-            for row in rows
-            if ctx.bot.db_cache.game_history_visible_to(
-                int(row["user_id"]), ctx.author.id
-            )
-        ]
-
-        name = discord.utils.escape_markdown(
-            discord.utils.escape_mentions(getattr(user, "name", str(user.id)))
-        )
-        wins = int(selected["wins"]) if selected is not None else 0
-        losses = int(selected["losses"]) if selected is not None else 0
-        lines = [
-            f"## Word Bomb stats for {name}",
-            f"**Wins:** {wins:,} · **Losses:** {losses:,}",
-            "### Most wins",
-        ]
-        if rows:
-            for index, row in enumerate(rows, start=1):
-                listed_user = await get_or_fetch_user(ctx.bot, int(row["user_id"]))
-                listed_name = getattr(listed_user, "name", None) or str(row["user_id"])
-                safe_listed_name = discord.utils.escape_markdown(
-                    discord.utils.escape_mentions(listed_name)
-                )
-                lines.append(
-                    f"**#{index} {safe_listed_name}** · "
-                    f"{int(row['wins']):,} wins · {int(row['losses']):,} losses"
-                )
-        else:
-            lines.append("No Word Bomb games have been recorded yet.")
-
-        embed = discord.Embed(
-            title="Word Bomb stats",
-            description="\n".join(lines),
-            color=ctx.bot.embedcolor,
-        )
-        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        await send_word_game_stats(ctx, user, "wordbomb")
 
     @stats.command(name="lastletter", aliases=("lastl", "last-letter"))
     @app_commands.describe(user="The user whose LastLetter stats you want to see.")
@@ -608,39 +554,14 @@ class CommandStats(Cog):
         self, ctx: Context, user: discord.User = commands.Author
     ) -> None:
         """Show LastLetter wins, losses, and the global wins leaderboard."""
-
-        fun_cog: Any = ctx.bot.get_cog("Fun")
-        send_stats = cast(
-            Callable[[Context, discord.User], Awaitable[Any]] | None,
-            getattr(fun_cog, "_send_lastletter_stats", None),
-        )
-        if not callable(send_stats):
-            await ctx.send(
-                "LastLetter statistics are not available right now.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        await send_stats(ctx, user)
+        await _dispatch_stats(ctx, "_send_lastletter_stats", "LastLetter", user)
 
     @stats.command(name="lightsout", aliases=("lights-out", "lights"))
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def stats_lightsout(self, ctx: Context) -> None:
         """Show the fastest tracked Lights Out completions."""
-
-        fun_cog: Any = ctx.bot.get_cog("Fun")
-        send_stats = cast(
-            Callable[[Context], Awaitable[Any]] | None,
-            getattr(fun_cog, "_send_lightsout_stats", None),
-        )
-        if not callable(send_stats):
-            await ctx.send(
-                "Lights Out statistics are not available right now.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        async with ctx.typing():
-            await send_stats(ctx)
+        await _dispatch_stats(ctx, "_send_lightsout_stats", "Lights Out", typing=True)
 
     @stats.command(
         name="reactions",
@@ -721,27 +642,9 @@ class CommandStats(Cog):
             icon_url=target.display_avatar.url,
         )
         embed.add_field(name="All servers", value=breakdown(None))
-        if show_server:
+        if show_server and guild_id is not None:
             embed.add_field(name="This server", value=breakdown(guild_id))
-            others = await ctx.bot.pool.fetch(
-                    """SELECT b.user_id, sum(least(coalesce(a.left_at,now()), coalesce(b.left_at,now()))
-                                             - greatest(a.joined_at,b.joined_at)) AS shared
-                       FROM voice_sessions a JOIN voice_sessions b
-                         ON b.guild_id=a.guild_id AND b.channel_id=a.channel_id
-                        AND b.user_id<>a.user_id
-                        AND b.joined_at < coalesce(a.left_at,now())
-                        AND coalesce(b.left_at, now()) > a.joined_at
-                       JOIN user_settings u ON u.user_id=b.user_id
-                       LEFT JOIN opted_out o ON o.user_id=b.user_id
-                       WHERE a.user_id=$1 AND a.guild_id=$2
-                         AND u.tracking_consent AND u.tracking_enabled AND u.history_public
-                         AND NOT coalesce('voice'=ANY(o.items), false)
-                         AND a.joined_at < coalesce(a.left_at,now())
-                         AND b.joined_at < coalesce(b.left_at,now())
-                       GROUP BY b.user_id
-                       ORDER BY shared DESC, b.user_id LIMIT 5""",
-                target.id, guild_id,
-            )
+            others = await voice_companions(ctx.bot.pool, target.id, guild_id, limit=5)
             if others:
                 embed.add_field(
                     name="Most time together",
@@ -752,7 +655,7 @@ class CommandStats(Cog):
                     inline=False,
                 )
         if personal and not isinstance(ctx.channel, discord.DMChannel):
-            embed.set_footer(text="Private voice history · Manage with fish settings tracking")
+            embed.set_footer(text="Manage privacy with /settings privacy")
         await _send_voice_stats(ctx, embed, personal)
 
     @stats.command(name="music")
@@ -852,13 +755,7 @@ class CommandStats(Cog):
         user_id: int,
         user: discord.User | discord.Member | None = None,
     ) -> bool:
-        if user is not None and user.bot:
-            ctx.bot.db_cache.remember_user(user.id, is_bot=True)
-            return True
-        return user_id == ctx.author.id or (
-            ctx.bot.db_cache.user_history_is_public(user_id)
-            and not ctx.bot.db_cache.user_tracking_opted_out(user_id, "joins")
-        )
+        return ctx.bot.db_cache.history_visible_to(user_id, ctx.author.id, "joins")
 
     async def _server_join_stats(self, ctx: Context, guild: discord.Guild) -> None:
         ensure_guild_history_visible(ctx, guild)
@@ -977,6 +874,8 @@ class CommandStats(Cog):
         )
 
         if user:
+            if not ctx.bot.db_cache.history_visible_to(user.id, ctx.author.id, "commands"):
+                raise commands.BadArgument("That user's command history is private.")
             rows = await ctx.bot.pool.fetch(
                 "SELECT LOWER(command) AS command, COUNT(*) AS total "
                 "FROM command_logs WHERE user_id = $2 AND "
@@ -1001,23 +900,14 @@ class CommandStats(Cog):
                 description=f"**Total:** {total:,}",
                 color=ctx.bot.embedcolor,
             )
-            subcommands = [row for row in rows if str(row["command"]) != command_name]
-            if subcommands:
-                embed.add_field(
-                    name="Subcommands",
-                    value="\n".join(
-                        f"**{int(row['total']):,}** {row['command']}"
-                        for row in subcommands[:5]
-                    ),
-                    inline=False,
-                )
+            _add_subcommands(embed, command_name, rows)
             await ctx.send(embed=embed)
 
         else:
             global_rows = await ctx.bot.pool.fetch(
                 "SELECT user_id, COUNT(*) AS total FROM command_logs WHERE "
                 + command_filter
-                + " GROUP BY user_id ORDER BY total DESC LIMIT 5",
+                + f" AND {_PUBLIC_COMMAND_USERS} GROUP BY user_id ORDER BY total DESC LIMIT 5",
                 command_name,
             )
             if not global_rows:
@@ -1041,23 +931,12 @@ class CommandStats(Cog):
                     + " GROUP BY LOWER(command) ORDER BY total DESC",
                     command_name,
                 )
-                subcommands = [
-                    row for row in subcommands if str(row["command"]) != command_name
-                ]
-                if subcommands:
-                    embed.add_field(
-                        name="Subcommands",
-                        value="\n".join(
-                            f"**{int(row['total']):,}** {row['command']}"
-                            for row in subcommands[:5]
-                        ),
-                        inline=False,
-                    )
+                _add_subcommands(embed, command_name, subcommands)
             if ctx.guild and ctx.bot.db_cache.guild_history_visible_to(ctx.guild, ctx.author.id):
                 guild_rows = await ctx.bot.pool.fetch(
                     "SELECT user_id, COUNT(*) AS total FROM command_logs WHERE "
                     + command_filter
-                    + " AND guild_id = $2 "
+                    + f" AND guild_id = $2 AND {_PUBLIC_COMMAND_USERS} "
                     + "GROUP BY user_id ORDER BY total DESC LIMIT 5",
                     command_name,
                     ctx.guild.id,
@@ -1104,6 +983,8 @@ class CommandStats(Cog):
     async def _user_top(
         self, ctx: Context, user: discord.User | discord.Member
     ) -> None:
+        if not ctx.bot.db_cache.history_visible_to(user.id, ctx.author.id, "commands"):
+            raise commands.BadArgument("That user's command history is private.")
         rows = await ctx.bot.pool.fetch(
             "SELECT split_part(LOWER(command), ' ', 1) AS command, "
             "COUNT(*) AS total FROM command_logs "
@@ -1143,7 +1024,7 @@ class CommandStats(Cog):
         )
         user_rows = await ctx.bot.pool.fetch(
             "SELECT user_id, COUNT(*) AS total FROM command_logs "
-            "WHERE guild_id = $1 "
+            f"WHERE guild_id = $1 AND {_PUBLIC_COMMAND_USERS} "
             "GROUP BY user_id ORDER BY total DESC LIMIT 10",
             guild.id,
         )

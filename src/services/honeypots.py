@@ -10,7 +10,7 @@ from weakref import WeakValueDictionary
 import discord
 
 if TYPE_CHECKING:
-    from .bot import Fishie
+    from core.bot import Fishie
 
 _locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 DEFAULT_TITLE = "Watch your step!"

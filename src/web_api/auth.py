@@ -30,24 +30,12 @@ router = APIRouter()
 
 
 def _active_application_id() -> int:
-    """Return the application ID belonging to the running bot instance.
-
-    During normal operation :class:`core.bot.Fishie` exposes an
-    ``active_application_id`` property.  Keep a configuration fallback for
-    lightweight API tests and older bot objects that predate dual-instance
-    support.
-    """
-
+    """Return the OAuth application ID selected by the running Fishie instance."""
     if api_state.bot_ref is None:
         raise HTTPException(503, "Bot not ready")
-    active_id = getattr(api_state.bot_ref, "active_application_id", None)
-    if active_id is None:
-        active_id = getattr(api_state.bot_ref, "active_bot_id", None)
-    if active_id is None:
-        active_id = api_state.bot_ref.config.get("ids", {}).get("bot_id")
     try:
-        return int(active_id)
-    except (TypeError, ValueError) as error:
+        return int(api_state.bot_ref.active_application_id)
+    except (TypeError, ValueError, OverflowError) as error:
         raise HTTPException(503, "Bot application ID is not configured") from error
 
 
@@ -56,11 +44,7 @@ def _active_client_secret() -> str:
 
     if api_state.bot_ref is None:
         raise HTTPException(503, "Bot not ready")
-    active_secret = getattr(api_state.bot_ref, "oauth_client_secret", None)
-    if active_secret:
-        return str(active_secret)
-    keys = api_state.bot_ref.config.get("keys", {})
-    secret = keys.get("client_secret")
+    secret = api_state.bot_ref.oauth_client_secret
     if not isinstance(secret, str) or not secret:
         raise HTTPException(503, "Bot client secret is not configured")
     return secret
@@ -153,8 +137,6 @@ async def _verify_session(
                     503, "Discord authentication is temporarily unavailable"
                 )
             return await resp.json()
-    except HTTPException:
-        raise
     except (aiohttp.ClientError, asyncio.TimeoutError) as error:
         raise HTTPException(
             503, "Discord authentication is temporarily unavailable"
@@ -162,16 +144,20 @@ async def _verify_session(
 
 
 async def _require_self(
-    user_id: int, session_id: str | None
+    user_id: int, session_id: str | None, detail: str = "You can only access your own data"
 ) -> dict[str, Any]:
     user = await _verify_session(session_id)
     if int(user["id"]) != user_id:
-        raise HTTPException(403, "You can only access your own data")
+        raise HTTPException(403, detail)
     return user
 
 
 async def _require_guild_manager(
-    guild_id: int, session_id: str | None
+    guild_id: int,
+    session_id: str | None,
+    *,
+    cache_only: bool = False,
+    denial: str = "You need Manage Server in this guild",
 ) -> tuple[dict[str, Any], discord.Guild, discord.Member]:
     user = await _verify_session(session_id)
     if api_state.bot_ref is None:
@@ -180,15 +166,15 @@ async def _require_guild_manager(
     if guild is None:
         raise HTTPException(404, "Guild not found")
     member = guild.get_member(int(user["id"]))
-    if member is None:
+    if member is None and not cache_only:
         try:
             member = await guild.fetch_member(int(user["id"]))
         except (discord.NotFound, discord.Forbidden):
-            raise HTTPException(403, "You need Manage Server in this guild")
+            raise HTTPException(403, denial)
         except discord.HTTPException as error:
             raise HTTPException(503, "Discord membership lookup failed") from error
-    if not member.guild_permissions.manage_guild:
-        raise HTTPException(403, "You need Manage Server in this guild")
+    if member is None or not member.guild_permissions.manage_guild:
+        raise HTTPException(403, denial)
     return user, guild, member
 
 
@@ -343,8 +329,7 @@ async def oauth_me(
         user = await _verify_session(session_id, include_profile=True)
     except HTTPException as error:
         if error.status_code == 401:
-            if session_id:
-                response.delete_cookie(key=api_state.SESSION_COOKIE, path="/")
+            response.delete_cookie(key=api_state.SESSION_COOKIE, path="/")
             return {"authenticated": False, "user": None}
         raise
     return {"authenticated": True, "user": user}

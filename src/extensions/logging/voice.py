@@ -10,21 +10,25 @@ import discord
 from discord.ext import commands, tasks
 
 from core import Cog, is_operational_guild
-from core.deletions import PRIVACY_LOCK
-from core.handoff import is_legacy_instance
+from services.privacy.deletions import PRIVACY_LOCK
 
-# Both writers check consent in PostgreSQL under the same locks as opt-out
+# Both writers check eligibility in PostgreSQL under the same locks as opt-out
 # and deletion, not a potentially stale settings cache.
 _LOCK = """
     SELECT pg_advisory_xact_lock_shared($1),
            pg_advisory_xact_lock_shared(hashtext('fishie.voice_tracking'))
 """
 _ELIGIBLE = """
-    JOIN user_settings u ON u.user_id = v.user_id
+    LEFT JOIN user_settings u ON u.user_id = v.user_id
     LEFT JOIN guild_settings g ON g.guild_id = v.guild_id
     LEFT JOIN opted_out o ON o.user_id = v.user_id
     LEFT JOIN guild_opted_out go ON go.guild_id = v.guild_id
-    WHERE u.tracking_consent AND u.tracking_enabled AND g.tracking_enabled IS NOT FALSE
+    WHERE u.tracking_enabled IS NOT FALSE AND g.tracking_enabled IS NOT FALSE
+      AND NOT EXISTS (
+          SELECT FROM privacy_deletions d WHERE d.full_account AND d.restored_at IS NULL
+            AND d.expires_at > now() AND ((d.scope = 'user' AND d.subject_id = v.user_id)
+              OR (d.scope = 'guild' AND d.subject_id = v.guild_id))
+      )
       AND NOT coalesce('voice' = ANY(o.items), false)
       AND NOT coalesce('voice' = ANY(go.items), false)
 """
@@ -47,7 +51,7 @@ WITH eligible AS (
       AND ($8::bigint IS NULL OR user_id = $8)
       AND NOT guild_id = ANY($9::bigint[])
 )
-SELECT a.id, a.channel_id AS previous_channel, e.*,
+SELECT a.id, a.channel_id AS previous_channel, a.joined_at, e.*,
        a.screen_share_since, a.mute_since, a.deafen_since,
        a.screen_share_time, a.mute_time, a.deafen_time
 FROM active a
@@ -95,7 +99,7 @@ class VoiceHistory(Cog):
     _voice_disconnected = False
 
     async def cog_load(self) -> None:
-        if not is_legacy_instance(self.bot):
+        if not self.bot.is_legacy_bot:
             self.reconcile_voice.start()
 
     async def cog_unload(self) -> None:
@@ -120,7 +124,7 @@ class VoiceHistory(Cog):
         title: str,
         artist: str | None,
     ) -> None:
-        if is_legacy_instance(self.bot) or is_operational_guild(guild_id):
+        if self.bot.is_legacy_bot or is_operational_guild(guild_id):
             return
         async with self.bot.pool.acquire() as conn, conn.transaction():
             await conn.execute(_LOCK, PRIVACY_LOCK)
@@ -137,7 +141,7 @@ class VoiceHistory(Cog):
         user_id: int | None = None,
         unavailable: tuple[int, ...] = (),
     ) -> asyncpg.Record | None:
-        if is_legacy_instance(self.bot) or is_operational_guild(guild_id):
+        if self.bot.is_legacy_bot or is_operational_guild(guild_id):
             return None
         # Serialize snapshots and rapid moves in gateway order. Retrying uses
         # the same timestamp and is safe even if a commit response was lost.
@@ -207,7 +211,6 @@ class VoiceHistory(Cog):
                     if attempt == 2:
                         raise
                     await asyncio.sleep(0.5 * (attempt + 1))
-        return None
 
     @commands.Cog.listener("on_voice_state_update")
     async def voice_history_change(
@@ -256,6 +259,8 @@ class VoiceHistory(Cog):
             return {}
         left = before.channel != after.channel
         times = {}
+        if left:
+            times["total"] = max(observed - row["joined_at"], timedelta())
         for key, active in (
             ("screen_share", "sharing"),
             ("mute", "muted"),
@@ -277,7 +282,7 @@ class VoiceHistory(Cog):
         if (
             self._voice_disconnected
             or not self.bot.is_ready()
-            or is_legacy_instance(self.bot)
+            or self.bot.is_legacy_bot
         ):
             return
         observed = discord.utils.utcnow()

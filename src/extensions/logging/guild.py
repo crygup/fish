@@ -7,7 +7,6 @@ import discord
 from discord.ext import commands
 
 from core import Cog, is_operational_guild
-from core.handoff import is_legacy_instance
 from utils import resize_to_limit
 
 from .webhooks import send_tracked_image
@@ -54,7 +53,7 @@ class Guild(Cog):
 
     @commands.Cog.listener("on_guild_update")
     async def icon_update(self, before_g: discord.Guild, after_g: discord.Guild):
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(after_g):
             return
@@ -78,7 +77,7 @@ class Guild(Cog):
 
     @commands.Cog.listener("on_guild_update")
     async def name_update(self, before_g: discord.Guild, after_g: discord.Guild):
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(after_g):
             return

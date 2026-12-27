@@ -8,8 +8,7 @@ import discord
 from discord.ext import commands
 
 from core import is_operational_guild
-from core.handoff import is_legacy_instance
-from core.message_tracking import save_messages
+from services.history.messages import save_messages
 
 from .auto_download import AutoDownload
 from .auto_reactions import Reactions
@@ -64,27 +63,21 @@ class Events(
         self.xp_cd = commands.CooldownMapping.from_cooldown(
             1, 60, commands.BucketType.user
         )
-        self.error_logs = discord.Webhook.from_url(
-            bot.config["webhooks"]["error_logs"], session=bot.session
-        )
 
     async def cog_load(self) -> None:
         # ``Tasks.cog_load`` starts the durable notification/cleanup loops.
         # Guild capacity is owned by ``Guilds`` but this class is a single
         # mixed-in cog, so start its loop here after the parent hooks finish.
         await super().cog_load()
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         self.presence_heartbeat.start()
-        capacity_task = getattr(self, "capacity_check_task", None)
-        if capacity_task is not None and not capacity_task.is_running():
-            capacity_task.start()
+        if not self.capacity_check_task.is_running():
+            self.capacity_check_task.start()
 
     async def cog_unload(self) -> None:
         self.presence_heartbeat.cancel()
-        capacity_task = getattr(self, "capacity_check_task", None)
-        if capacity_task is not None:
-            capacity_task.cancel()
+        self.capacity_check_task.cancel()
         await super().cog_unload()
 
     @commands.Cog.listener("on_message")
@@ -98,73 +91,58 @@ class Events(
         if "author" in event.data and "content" in event.data and event.message.edited_at:
             await self.on_tracked_message(event.message)
 
+    @commands.Cog.listener("on_raw_message_delete")
+    @commands.Cog.listener("on_raw_bulk_message_delete")
+    async def on_tracked_messages_deleted(
+        self, event: discord.RawMessageDeleteEvent | discord.RawBulkMessageDeleteEvent
+    ) -> None:
+        # Exclude observed deletions from word clouds without erasing the log.
+        if (
+            not event.guild_id
+            or self.bot.is_legacy_bot
+            or is_operational_guild(event)
+        ):
+            return
+        ids = (
+            event.message_ids
+            if isinstance(event, discord.RawBulkMessageDeleteEvent)
+            else [event.message_id]
+        )
+        await self.bot.pool.execute(
+            """UPDATE tracked_messages SET details=details || '{"deleted":true}'::jsonb
+               WHERE guild_id=$1 AND channel_id=$2 AND message_id=ANY($3::bigint[])
+                 AND NOT (details ? 'deleted')""",
+            event.guild_id,
+            event.channel_id,
+            list(ids),
+        )
+
+    def _can_react(self, message: discord.Message) -> bool:
+        if self.bot.is_legacy_bot or is_operational_guild(message):
+            return False
+        if self.bot.user is not None and message.author.id == self.bot.user.id:
+            return False
+        guild_id = message.guild.id if message.guild is not None else None
+        return is_special_reaction_target(message.author.id, guild_id)
+
+    @staticmethod
+    async def _react_group(message: discord.Message, emojis: tuple[str, ...]) -> None:
+        try:
+            for emoji in emojis:
+                await message.add_reaction(emoji)
+        except (discord.HTTPException, TypeError, ValueError):
+            # Skip the rest of the group if the message or permissions disappear.
+            return
+
     @commands.Cog.listener("on_message")
     async def on_corn_message(self, message: discord.Message) -> None:
-        """Occasionally react to messages from the configured corn targets.
-
-        This is intentionally kept as a tiny, in-memory easter egg rather
-        than a database-backed feature.  The target list is explicit so the
-        reaction cannot unexpectedly trigger for everyone, and using
-        ``randrange(800)`` gives each eligible message exactly a 1/800 chance.
-        """
-
-        if is_legacy_instance(self.bot):
-            return
-        if is_operational_guild(message):
-            return
-        guild_id = message.guild.id if message.guild is not None else None
-        if not is_special_reaction_target(message.author.id, guild_id):
-            return
-        # Avoid attempting to react to a message authored by Fishie itself if
-        # its own ID is ever added to the target list in the future.
-        if self.bot.user is not None and message.author.id == self.bot.user.id:
-            return
-        if random.randrange(800) != 0:
-            return
-        try:
-            await message.add_reaction(CORN_EMOJI)
-        except (
-            discord.Forbidden,
-            discord.HTTPException,
-            TypeError,
-            ValueError,
-        ):
-            # Missing Add Reactions permission (or a deleted message) should
-            # not turn this optional reaction into an on_message failure.
-            return
+        if self._can_react(message) and random.randrange(800) == 0:
+            await self._react_group(message, (CORN_EMOJI,))
 
     @commands.Cog.listener("on_message")
     async def on_special_reaction_message(self, message: discord.Message) -> None:
-        """Occasionally add one configured reaction to an eligible message."""
-
-        if is_legacy_instance(self.bot):
-            return
-        if is_operational_guild(message):
-            return
-        guild_id = message.guild.id if message.guild is not None else None
-        if not is_special_reaction_target(message.author.id, guild_id):
-            return
-        # Avoid reacting to Fishie's own messages if its ID is ever included
-        # in the explicit target list.
-        if self.bot.user is not None and message.author.id == self.bot.user.id:
-            return
-        if random.randrange(1000) != 0:
-            return
-
-        try:
-            # A grouped outcome is applied in tuple order; this guarantees
-            # that the 6️⃣/7️⃣ pair is always added as 6️⃣ first, then 7️⃣.
-            for emoji in random.choice(SPECIAL_REACTION_GROUPS):
-                await message.add_reaction(emoji)
-        except (
-            discord.Forbidden,
-            discord.HTTPException,
-            TypeError,
-            ValueError,
-        ):
-            # This optional event must not make normal message handling fail
-            # when the channel disallows reactions or the message disappears.
-            return
+        if self._can_react(message) and random.randrange(1000) == 0:
+            await self._react_group(message, random.choice(SPECIAL_REACTION_GROUPS))
 
 
 async def setup(bot: Fishie):

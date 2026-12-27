@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
-from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 import discord
 from discord import app_commands
@@ -10,7 +10,6 @@ from discord.ext import commands
 from typing_extensions import Annotated
 
 from core import Cog, is_operational_guild
-from core.handoff import is_legacy_instance
 from extensions.context import ConfirmationView
 from utils import time as time_utils
 from utils.channel_permissions import require_channel_access
@@ -26,15 +25,11 @@ if TYPE_CHECKING:
     from core import Fishie
     from extensions.context import GuildContext
 
-F = TypeVar("F", bound=Callable[..., object])
-
 MAX_MUTE_MINUTES = 20160  # 2 weeks
 DEHOIST_CHARS = frozenset("!.@?#$*()_-'")
 
 
 def mod_target(perm: str):
-    """Decorator that checks the invoker's role hierarchy and bot permissions."""
-
     async def predicate(ctx: GuildContext) -> bool:
         if not ctx.guild:
             return False
@@ -45,6 +40,11 @@ def mod_target(perm: str):
         return True
 
     return commands.check(predicate)
+
+
+def _audit_reason(ctx: GuildContext, reason: str | None = None) -> str:
+    actor = f"{ctx.author} (ID: {ctx.author.id})"
+    return f"{actor}: {reason}" if reason else actor
 
 
 def _check_target(ctx: GuildContext, target: discord.Member) -> None:
@@ -147,7 +147,7 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
     async def dehoist_member_update(
         self, before: discord.Member, after: discord.Member
     ) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(after) or after.guild.id not in self._dehoist_guilds:
             return
@@ -283,7 +283,7 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
             )
         return command
 
-    @commands.hybrid_command(name="disable")
+    @commands.hybrid_command(name="disable", extras={"disable_exempt": "server"})
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     @app_commands.allowed_installs(guilds=True)
@@ -346,7 +346,7 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
             for name in matches[:25]
         ]
 
-    @commands.hybrid_command(name="enable")
+    @commands.hybrid_command(name="enable", extras={"disable_exempt": "server"})
     @app_commands.describe(
         command_name="Disabled command to re-enable.",
         channel="Channel where it was disabled. Leave blank for a server-wide restriction.",
@@ -504,6 +504,24 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
         )
         return True
 
+    async def _set_channel_locks(
+        self, ctx: GuildContext, target: str | None, *, unlock: bool
+    ) -> tuple[list[discord.abc.GuildChannel], int]:
+        channels = await self._resolve_lock_channels(ctx, target)
+        changed = 0
+        for channel in channels:
+            try:
+                require_channel_access(ctx.author, channel, "manage_channels", "manage_roles")
+            except commands.CheckFailure:
+                if target and target.strip().casefold() == "all":
+                    continue
+                raise
+            if unlock:
+                changed += await self._unlock_channel(channel)
+            else:
+                changed += await self._lock_channel(ctx, channel)
+        return channels, changed
+
     @commands.hybrid_command(name="lock")
     @commands.guild_only()
     @commands.has_guild_permissions(manage_channels=True)
@@ -515,17 +533,7 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
     )
     async def lock(self, ctx: GuildContext, *, target: str | None = None) -> None:
         """Lock a text or forum channel and remember its previous permissions."""
-        channels = await self._resolve_lock_channels(ctx, target)
-        changed = 0
-        for channel in channels:
-            try:
-                require_channel_access(ctx.author, channel, "manage_channels", "manage_roles")
-            except commands.CheckFailure:
-                if target and target.strip().casefold() == "all":
-                    continue
-                raise
-            if await self._lock_channel(ctx, channel):
-                changed += 1
+        channels, changed = await self._set_channel_locks(ctx, target, unlock=False)
         if target and target.strip().casefold() == "all":
             await ctx.send(
                 f"Locked **{changed}** channel{'s' if changed != 1 else ''}."
@@ -546,17 +554,7 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
     )
     async def unlock(self, ctx: GuildContext, *, target: str | None = None) -> None:
         """Restore the permissions saved by lock for a text or forum channel."""
-        channels = await self._resolve_lock_channels(ctx, target)
-        changed = 0
-        for channel in channels:
-            try:
-                require_channel_access(ctx.author, channel, "manage_channels", "manage_roles")
-            except commands.CheckFailure:
-                if target and target.strip().casefold() == "all":
-                    continue
-                raise
-            if await self._unlock_channel(channel):
-                changed += 1
+        channels, changed = await self._set_channel_locks(ctx, target, unlock=True)
         if target and target.strip().casefold() == "all":
             await ctx.send(
                 f"Unlocked **{changed}** channel{'s' if changed != 1 else ''} and restored their permissions."
@@ -584,7 +582,7 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
             _check_target(ctx, member)
         await ctx.guild.ban(
             user,
-            reason=f"{str(ctx.author)} (ID: {ctx.author.id}): {reason}",
+            reason=_audit_reason(ctx, reason),
             delete_message_seconds=604800,
         )
         await ctx.send(f"Banned **{user}**.")
@@ -601,12 +599,7 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
         """Ban then immediately unban a member to delete their messages."""
 
         _check_target(ctx, member)
-        reason = (
-            f"{str(ctx.author)} (ID: {ctx.author.id}): {reason}"
-            if reason
-            else f"{str(ctx.author)} (ID: {ctx.author.id})"
-        )
-
+        reason = _audit_reason(ctx, reason)
         await ctx.guild.ban(member, reason=reason, delete_message_seconds=604800)
         await ctx.guild.unban(member, reason=reason)
         await ctx.send(f"Softbanned **{member}**.")
@@ -636,12 +629,7 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
             minutes = _parse_duration(when.dt)
             until = now + datetime.timedelta(minutes=minutes)
             duration_argument = when.arg
-        reason = (
-            f"{str(ctx.author)} (ID: {ctx.author.id}): {duration_argument}"
-            if duration_argument
-            else f"{str(ctx.author)} (ID: {ctx.author.id})"
-        )
-        await member.timeout(until, reason=reason)
+        await member.timeout(until, reason=_audit_reason(ctx, duration_argument))
         await ctx.send(
             f"Muted **{member}** for {time_utils.human_timedelta(until, suffix=False)}."
             + (f" Reason: {duration_argument}" if duration_argument else "")
@@ -670,7 +658,7 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
             )
             return
 
-        await member.timeout(None, reason=f"{str(ctx.author)} (ID: {ctx.author.id})")
+        await member.timeout(None, reason=_audit_reason(ctx))
         await ctx.send(f"Unmuted **{member}**.")
 
     @commands.command(name="selfmute")
@@ -740,12 +728,7 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
     ):
         """Kick someone."""
         _check_target(ctx, member)
-        reason = (
-            f"{str(ctx.author)} (ID: {ctx.author.id}): {reason}"
-            if reason
-            else f"{str(ctx.author)} (ID: {ctx.author.id})"
-        )
-        await ctx.guild.kick(member, reason=reason)
+        await ctx.guild.kick(member, reason=_audit_reason(ctx, reason))
         await ctx.send(f"Kicked **{member}**.")
 
     @commands.hybrid_command(name="unban")
@@ -758,12 +741,7 @@ class Moderation(Mass, Logger, Honeypot, Snipe, CustomRoles, Protection):
         reason: Optional[str] = None,
     ):
         """Unban someone."""
-        reason = (
-            f"{str(ctx.author)} (ID: {ctx.author.id}): {reason}"
-            if reason
-            else f"{str(ctx.author)} (ID: {ctx.author.id})"
-        )
-        await ctx.guild.unban(user, reason=reason)
+        await ctx.guild.unban(user, reason=_audit_reason(ctx, reason))
         await ctx.send(f"Unbanned **{user}**.")
 
 

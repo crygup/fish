@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import datetime
 import math
-from bisect import bisect_right
+from collections import defaultdict
 from io import BytesIO
 from typing import Any
 
@@ -19,14 +19,48 @@ STATUS_COLORS: dict[str, tuple[int, int, int]] = {
 STATUS_ORDER = ("online", "idle", "dnd", "offline")
 
 
-def merged_hourly_statuses(
+async def fetch_calendar_rows(
+    pool: Any,
+    user_id: int,
+    start_date: datetime.date,
+    now: datetime.datetime,
+    zone: datetime.tzinfo,
+    *,
+    owner: bool,
+    primary_guild_id: int | None = None,
+) -> list[Any]:
+    # Apply visibility *before* selecting the last observation before the grid.
+    return await pool.fetch(
+        """
+        WITH visible AS (
+            SELECT guild_id, status, started_at, ended_at
+            FROM user_status_intervals
+            WHERE user_id = $1 AND started_at < $2
+              AND ($4 OR guild_id = $5 OR guild_id NOT IN (
+                  SELECT guild_id FROM guild_settings WHERE NOT history_public
+              ))
+        )
+        SELECT * FROM visible WHERE ended_at IS NULL OR ended_at > $3
+        UNION ALL
+        (SELECT * FROM visible WHERE ended_at <= $3
+         ORDER BY ended_at DESC, (status = 'offline'), started_at DESC, guild_id
+         LIMIT 1)
+        """,
+        user_id,
+        now,
+        datetime.datetime.combine(start_date, datetime.time.min, tzinfo=zone),
+        owner,
+        primary_guild_id,
+    )
+
+
+def hourly_status_activity(
     rows: list[Any],
-    primary_guild_id: int | None,
     start_date: datetime.date,
     now: datetime.datetime,
     zone: datetime.tzinfo,
     days: int = 31,
-) -> list[list[tuple[str, bool] | None]]:
+) -> list[list[dict[str, Any] | None]]:
     """One local cell per hour. Count elapsed seconds in UTC across DST changes."""
     midnight = datetime.datetime.combine(start_date, datetime.time.min, tzinfo=zone)
     # A skipped hour has zero duration; both folds of a repeated hour share a cell.
@@ -34,45 +68,81 @@ def merged_hourly_statuses(
         (midnight + datetime.timedelta(hours=i)).timestamp() for i in range(days * 24 + 1)
     ]
     end = min(boundaries[-1], now.timestamp())
-    # Choose the best-covered server per hour, preferring this server on ties.
-    # Shared guilds must never multiply a member's activity.
-    totals: dict[tuple[int, int], dict[str, float]] = {}
-    for row in rows:
-        cursor = max(row["started_at"].timestamp(), boundaries[0])
-        stop = min((row["ended_at"] or now).timestamp(), end)
-        hour = bisect_right(boundaries, cursor) - 1
-        while cursor < stop:
-            until = min(stop, boundaries[hour + 1])
-            if until > cursor:
-                counts = totals.setdefault((hour, row["guild_id"]), {})
-                status = row["status"]
-                counts[status] = counts.get(status, 0) + (until - cursor)
-            cursor = until
-            hour += 1
-
-    best: dict[int, tuple[float, bool, int]] = {}
-    result: list[list[tuple[str, bool] | None]] = [[None] * 24 for _ in range(days)]
-    for (hour, guild_id), counts in totals.items():
-        covered = sum(counts.values())
-        score = (covered, guild_id == primary_guild_id, -guild_id)
-        if hour in best and score <= best[hour]:
+    # Sweep the combined timeline once. An overlapping offline interval does
+    # not disprove activity seen in another server. Among live observations,
+    # take the most recent change, never count the same instant twice.
+    events = []
+    last = None
+    last_end = -math.inf
+    for i, row in enumerate(rows):
+        started = row["started_at"].timestamp()
+        ended = (row["ended_at"] or now).timestamp()
+        if ended <= boundaries[0]:
+            if ended > last_end:
+                last, last_end = row["status"], ended
             continue
-        best[hour] = score
+        if started < end and ended > started:
+            events.append((started, True, i))
+            events.append((ended, False, i))
+    events.sort()
+    active: dict[int, tuple[bool, float, int, str]] = {}
+    result: list[list[dict[str, Any] | None]] = [[None] * 24 for _ in range(days)]
+    index = 0
+    for hour, start in enumerate(boundaries[:-1]):
+        if start >= end:
+            break
+        stop = min(end, boundaries[hour + 1])
+        counts: dict[str, float] = defaultdict(float)
+        cursor = start
+        while cursor < stop:
+            while index < len(events) and events[index][0] <= cursor:
+                when, opening, i = events[index]
+                index += 1
+                if opening:
+                    status = rows[i]["status"]
+                    active[i] = (status != "offline", when, -rows[i]["guild_id"], status)
+                else:
+                    active.pop(i)
+            until = min(stop, events[index][0]) if index < len(events) else stop
+            if active:
+                last = max(active.values())[-1]
+            # Carry the last actual status through gaps, not the last hour's color.
+            if last:
+                counts[last] += until - cursor
+            cursor = until
+        if not counts:
+            continue
         dominant = max(STATUS_ORDER, key=lambda status: counts.get(status, 0))
-        duration = min(end, boundaries[hour + 1]) - boundaries[hour]
-        result[hour // 24][hour % 24] = (dominant, covered < duration - 1)
+        result[hour // 24][hour % 24] = {
+            "status": dominant,
+            "partial": sum(counts.values()) < stop - start - 1,
+            "seconds": dict(counts),
+        }
     return result
+
+
+def merged_hourly_statuses(
+    rows: list[Any],
+    start_date: datetime.date,
+    now: datetime.datetime,
+    zone: datetime.tzinfo,
+    days: int = 31,
+) -> list[list[tuple[str, bool] | None]]:
+    activity = hourly_status_activity(rows, start_date, now, zone, days)
+    return [
+        [(cell["status"], cell["partial"]) if cell else None for cell in day]
+        for day in activity
+    ]
 
 
 def render_status_calendar(
     username: str,
     start_date: datetime.date,
     rows: list[Any],
-    primary_guild_id: int | None,
     now: datetime.datetime,
     zone: datetime.tzinfo,
 ) -> BytesIO:
-    statuses = merged_hourly_statuses(rows, primary_guild_id, start_date, now, zone)
+    statuses = merged_hourly_statuses(rows, start_date, now, zone)
     columns = 7
     first_weekday = start_date.weekday()
     weeks = math.ceil((first_weekday + len(statuses)) / columns)
@@ -152,8 +222,7 @@ def render_status_calendar(
             font=legend_font,
             fill=(220, 221, 225),
         )
-        legend_x += 142
-    draw.text((legend_x, legend_y + 2), "Half bar = partial data", font=label_font, fill=(220, 221, 225))
+        legend_x += (width - 2 * margin - 100) // 3
 
     output = BytesIO()
     canvas.save(output, "PNG", optimize=True)

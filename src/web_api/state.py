@@ -123,6 +123,7 @@ LASTFM_STATE_TTL = 10 * 60
 
 LASTFM_ACCOUNT_FIELDS = (
     "lastfm",
+    "spotify",
     "steam",
     "roblox",
     "letterboxd",
@@ -174,9 +175,6 @@ _twitch_eventsub_replays = TTLCache[str, bool](
 _twitch_eventsub_replay_lock = asyncio.Lock()
 
 
-_discord_user_negative_cache = TTLCache[int, bool](maxsize=10_000, ttl=300)
-
-
 SPOTIFY_COVER_RATE_LIMIT = 30
 
 
@@ -218,6 +216,7 @@ def _check_pool():
 
 
 VALID_OPTOUTS = {
+    "voice",
     "snipe",
     "avatar",
     "username",
@@ -246,6 +245,7 @@ VALID_OPTOUTS = {
 
 
 VALID_GUILD_OPTOUTS = {
+    "voice",
     "avatar",
     "icon",
     "name",

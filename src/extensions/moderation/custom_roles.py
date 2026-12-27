@@ -4,11 +4,9 @@ import re
 from typing import TYPE_CHECKING, Any
 
 import discord
-from discord import app_commands
 from discord.ext import commands
 
 from core import Cog, is_operational_guild
-from core.handoff import is_legacy_instance
 
 if TYPE_CHECKING:
     from extensions.context import GuildContext
@@ -43,6 +41,13 @@ CUSTOM_EMOJI_RE = re.compile(
 def _safe_text(value: object, limit: int = 1_000) -> str:
     text = discord.utils.escape_mentions(discord.utils.escape_markdown(str(value)))
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _role_name(value: str) -> str:
+    name = value.strip()
+    if not name or len(name) > 100:
+        raise commands.BadArgument("Role names must be between 1 and 100 characters.")
+    return name
 
 
 def _role_dangerous_permissions(role: discord.Role) -> list[str]:
@@ -188,19 +193,11 @@ class CustomRoles(Cog):
         )
         return message is not None
 
-    async def _resolve_role(self, ctx: GuildContext, value: str) -> discord.Role:
-        try:
-            return await commands.RoleConverter().convert(ctx, value)
-        except commands.BadArgument as error:
-            raise commands.BadArgument(
-                f"I could not find the role `{value}`."
-            ) from error
-
     async def _resolve_clear_target(
         self, ctx: GuildContext, value: str
     ) -> discord.Role | discord.Member | discord.User:
         try:
-            return await self._resolve_role(ctx, value)
+            return await commands.RoleConverter().convert(ctx, value)
         except commands.BadArgument:
             pass
         try:
@@ -335,8 +332,6 @@ class CustomRoles(Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_roles=True)
     @commands.bot_has_guild_permissions(manage_roles=True)
-    @app_commands.allowed_installs(guilds=True)
-    @app_commands.allowed_contexts(guilds=True)
     async def custom_role(self, ctx: GuildContext) -> None:
         """Create and manage persistent member and booster roles."""
         await ctx.send(
@@ -349,13 +344,6 @@ class CustomRoles(Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_roles=True)
     @commands.bot_has_guild_permissions(manage_roles=True)
-    @app_commands.describe(
-        name="Name for the custom role.",
-        role="Existing role to register instead of creating one.",
-        color="Role colour such as #5865F2 or blue.",
-        booster="Only assign this role while the member is boosting.",
-        user="Member to assign and tie to this role.",
-    )
     async def custom_role_create(
         self,
         ctx: GuildContext,
@@ -366,11 +354,7 @@ class CustomRoles(Cog):
         user: discord.Member | None = None,
     ) -> None:
         """Create or register a custom role and optionally assign it."""
-        name = name.strip()
-        if not name or len(name) > 100:
-            raise commands.BadArgument(
-                "Role names must be between 1 and 100 characters."
-            )
+        name = _role_name(name)
         colour = _parse_colour(color)
         if user is not None:
             self._ensure_member_manageable(ctx, user)
@@ -433,10 +417,6 @@ class CustomRoles(Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_roles=True)
     @commands.bot_has_guild_permissions(manage_roles=True)
-    @app_commands.describe(
-        role="Registered custom role to assign.",
-        user="Member to assign the role to.",
-    )
     async def custom_role_assign(
         self, ctx: GuildContext, role: discord.Role, user: discord.Member
     ) -> None:
@@ -462,18 +442,13 @@ class CustomRoles(Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_roles=True)
     @commands.bot_has_guild_permissions(manage_roles=True)
-    @app_commands.describe(role="Registered custom role.", new_name="New role name.")
     async def custom_role_rename(
         self, ctx: GuildContext, role: discord.Role, new_name: str
     ) -> None:
         """Rename a custom role."""
         await self._require_custom_role(ctx, role)
         self._ensure_role_manageable(ctx, role)
-        new_name = new_name.strip()
-        if not new_name or len(new_name) > 100:
-            raise commands.BadArgument(
-                "Role names must be between 1 and 100 characters."
-            )
+        new_name = _role_name(new_name)
         await role.edit(
             name=new_name,
             reason=f"Custom role renamed by {ctx.author} ({ctx.author.id})",
@@ -487,7 +462,6 @@ class CustomRoles(Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_roles=True)
     @commands.bot_has_guild_permissions(manage_roles=True)
-    @app_commands.describe(role="Registered custom role to toggle.")
     async def custom_role_booster(self, ctx: GuildContext, role: discord.Role) -> None:
         """Toggle whether a custom role follows a member's boost status."""
         record = await self._require_custom_role(ctx, role)
@@ -514,10 +488,6 @@ class CustomRoles(Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_roles=True)
     @commands.bot_has_guild_permissions(manage_roles=True)
-    @app_commands.describe(
-        role="Registered custom role.",
-        emoji="Unicode or custom emoji. Leave blank to clear the role icon.",
-    )
     async def custom_role_emoji(
         self, ctx: GuildContext, role: discord.Role, emoji: str | None = None
     ) -> None:
@@ -553,10 +523,6 @@ class CustomRoles(Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_roles=True)
     @commands.bot_has_guild_permissions(manage_roles=True)
-    @app_commands.describe(
-        role="Registered custom role.",
-        colour="Colour name or hex value. Leave blank to clear the colour.",
-    )
     async def custom_role_color(
         self, ctx: GuildContext, role: discord.Role, colour: str | None = None
     ) -> None:
@@ -582,10 +548,6 @@ class CustomRoles(Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_roles=True)
     @commands.bot_has_guild_permissions(manage_roles=True)
-    @app_commands.describe(
-        role="Registered custom role.",
-        user="Member to remove the role from.",
-    )
     async def custom_role_unassign(
         self, ctx: GuildContext, role: discord.Role, user: discord.Member
     ) -> None:
@@ -614,7 +576,6 @@ class CustomRoles(Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_roles=True)
     @commands.bot_has_guild_permissions(manage_roles=True)
-    @app_commands.describe(role="Registered custom role to delete.")
     async def custom_role_delete(self, ctx: GuildContext, role: discord.Role) -> None:
         """Delete a custom role and its saved assignments."""
         await self._require_custom_role(ctx, role)
@@ -631,16 +592,7 @@ class CustomRoles(Cog):
         await role.delete(
             reason=f"Custom role deleted by {ctx.author} ({ctx.author.id})"
         )
-        await self.bot.pool.execute(
-            "DELETE FROM custom_role_assignments WHERE guild_id = $1 AND role_id = $2",
-            ctx.guild.id,
-            role.id,
-        )
-        await self.bot.pool.execute(
-            "DELETE FROM custom_roles WHERE guild_id = $1 AND role_id = $2",
-            ctx.guild.id,
-            role.id,
-        )
+        await self._delete_custom_role_records(role)
         await ctx.send(
             f"Deleted custom role **{_safe_text(role.name)}**.",
             allowed_mentions=discord.AllowedMentions.none(),
@@ -650,7 +602,6 @@ class CustomRoles(Cog):
     @commands.guild_only()
     @commands.has_guild_permissions(manage_roles=True)
     @commands.bot_has_guild_permissions(manage_roles=True)
-    @app_commands.describe(target="A registered custom role or a user.")
     async def custom_role_clear(self, ctx: GuildContext, *, target: str) -> None:
         """Clear all assignments from a role or all custom roles from a user."""
         resolved = await self._resolve_clear_target(ctx, target)
@@ -759,7 +710,7 @@ class CustomRoles(Cog):
 
     @commands.Cog.listener("on_member_join")
     async def custom_role_member_join(self, member: discord.Member) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(member):
             return
@@ -797,7 +748,7 @@ class CustomRoles(Cog):
     async def custom_role_member_update(
         self, before: discord.Member, after: discord.Member
     ) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(after):
             return
@@ -835,10 +786,13 @@ class CustomRoles(Cog):
 
     @commands.Cog.listener("on_guild_role_delete")
     async def custom_role_deleted(self, role: discord.Role) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(role):
             return
+        await self._delete_custom_role_records(role)
+
+    async def _delete_custom_role_records(self, role: discord.Role) -> None:
         await self.bot.pool.execute(
             "DELETE FROM custom_role_assignments WHERE guild_id = $1 AND role_id = $2",
             role.guild.id,

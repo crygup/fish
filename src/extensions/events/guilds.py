@@ -3,8 +3,8 @@ from __future__ import annotations
 import asyncio
 import datetime
 import re
-from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, Optional, cast
+from collections.abc import Callable, Iterable
+from typing import cast
 
 import discord
 from discord.abc import Messageable
@@ -12,17 +12,11 @@ from discord.ext import commands, tasks
 
 from core import Cog, is_operational_guild
 
-if TYPE_CHECKING:
-    pass
-
 
 class Guilds(Cog):
-    # Discord does not expose an application-install event to the gateway.
-    # Watching for the replacement bot as a member gives the legacy process a
-    # deterministic hand-off path while both applications are online.
-    LEGACY_BOT_ID = 876391494485950504
-    REPLACEMENT_BOT_ID = 1537535633038381190
+    MIN_HUMAN_MEMBERS = 6
     MAX_UNIQUE_USERS = 8_500
+    TRUSTED_ADMINS = (766953372309127168, 671777334906454026)
 
     allowed_guilds = [1159760133895766049]
     # This user is trusted to add Fishie to small guilds.  The ID is checked
@@ -39,83 +33,55 @@ class Guilds(Cog):
         self._capacity_exempt_guilds: set[int] = set()
         self._legacy_handoff_left: set[int] = set()
 
-    def _current_bot_id(self) -> int | None:
-        return self.bot.active_bot_id
-
-    def _is_replacement_bot(self) -> bool:
-        return self.bot.is_new_bot
-
-    def _is_legacy_bot(self) -> bool:
-        return self.bot.is_legacy_bot
-
-    @staticmethod
-    def _member_present(guild: discord.Guild, member_id: int) -> bool:
-        """Return whether a member ID is visible in a guild's local cache."""
-
-        try:
-            if guild.get_member(member_id) is not None:
+    async def _trusted_join(self, guild: discord.Guild, added_by: int | None) -> bool:
+        vips = self.bot.command_vips
+        if (
+            guild.owner_id in self.TRUSTED_ADMINS
+            or guild.owner_id in vips
+            or added_by in vips
+        ):
+            return True
+        missing = []
+        for user_id in self.TRUSTED_ADMINS:
+            member = guild.get_member(user_id)
+            if member is None:
+                missing.append(user_id)
+            elif member.guild_permissions.administrator:
                 return True
-        except (AttributeError, TypeError):
-            pass
-        for member in list(getattr(guild, "members", ()) or ()):
-            try:
-                if int(getattr(member, "id", 0)) == member_id:
+        if not guild.chunked:
+            for user_id in missing:
+                try:
+                    member = await guild.fetch_member(user_id)
+                except discord.HTTPException:
+                    continue
+                if member.guild_permissions.administrator:
                     return True
-            except (TypeError, ValueError):
-                continue
         return False
 
-    async def _member_present_remotely(
-        self, guild: discord.Guild, member_id: int
-    ) -> bool:
-        """Check a bot member once when the guild cache is incomplete.
+    def _handoff_target(self) -> int | None:
+        """Only reconcile distinct applications when signed in as the expected bot."""
+        try:
+            current, previous = self.bot.new_bot_id, self.bot.legacy_bot_id
+        except (TypeError, ValueError):
+            return None
+        if current == previous or min(current, previous) <= 0:
+            return None
+        if self.bot.is_legacy_bot and self.bot.active_bot_id == previous:
+            return current
+        if self.bot.is_new_bot and self.bot.active_bot_id == current:
+            return previous
+        return None
 
-        Guild-create payloads may contain only the current bot when member
-        intents are unavailable. A one-off fetch on the hand-off path keeps
-        an existing legacy membership from being treated as a new guild (and
-        vice versa), without making the hourly capacity scan API-heavy.
-        """
-
-        if self._member_present(guild, member_id):
+    @staticmethod
+    async def _member_present_remotely(guild: discord.Guild, member_id: int) -> bool:
+        # GUILD_CREATE can arrive before the full member cache.
+        if guild.get_member(member_id) is not None:
             return True
         try:
             await guild.fetch_member(member_id)
-        except (
-            discord.NotFound,
-            discord.Forbidden,
-            discord.HTTPException,
-            AttributeError,
-        ):
+        except discord.HTTPException:
             return False
         return True
-
-    def _replacement_member_present(self, guild: discord.Guild) -> bool:
-        """Return whether the replacement app is present in *guild*.
-
-        Bot members are normally included in guild-create/member events even
-        when privileged member chunking is unavailable.  The cache iteration
-        fallback keeps this reliable for partial guild doubles in tests.
-        """
-
-        replacement_id = self.REPLACEMENT_BOT_ID
-        marker = getattr(self.bot, "new_bot_id", None)
-        if marker is not None:
-            try:
-                value = cast(Any, marker)() if callable(marker) else marker
-                if isinstance(value, (str, int)):
-                    replacement_id = int(value)
-            except (TypeError, ValueError):
-                pass
-        return self._member_present(guild, replacement_id)
-
-    def _bot_label(self) -> str:
-        """Human-readable instance label for lifecycle logs."""
-
-        if self._is_replacement_bot():
-            return "Replacement Fishie"
-        if self._is_legacy_bot():
-            return "Legacy Fishie"
-        return "Fishie"
 
     def _is_capacity_exempt(self, guild: discord.Guild) -> bool:
         """Return whether a guild is exempt from replacement capacity checks.
@@ -133,13 +99,14 @@ class Guilds(Cog):
         guild_id = int(guild.id)
         if guild_id in self._capacity_exempt_guilds:
             return True
-        if self._member_present(guild, self.LEGACY_BOT_ID):
+        previous = self._handoff_target() if self.bot.is_new_bot else None
+        if previous is not None and guild.get_member(previous) is not None:
             self._capacity_exempt_guilds.add(guild_id)
             return True
         return False
 
     @classmethod
-    def _max_unique_humans(cls, guilds: object) -> int:
+    def _max_unique_humans(cls, guilds: Iterable[discord.Guild]) -> int:
         """Return a safe upper bound for unique human members in *guilds*.
 
         Member caches can be partial immediately after a guild join.  Count
@@ -148,8 +115,6 @@ class Guilds(Cog):
         through merely because chunking has not completed yet.
         """
 
-        if not isinstance(guilds, (list, tuple, set, frozenset)):
-            return 0
         known: set[int] = set()
         uncached = 0
         seen_guilds: set[int] = set()
@@ -212,7 +177,7 @@ class Guilds(Cog):
         ``on_guild_join``.
         """
 
-        if not self._is_replacement_bot():
+        if not self.bot.is_new_bot:
             return
         guilds = [
             guild
@@ -240,43 +205,71 @@ class Guilds(Cog):
             return
         candidate = max(candidates, key=self._guild_join_sort_key)
         if await self._over_capacity(candidate):
+            # A missed join event must not cost a trusted server its exemption.
+            added_by = (
+                await self.get_bot_adder(candidate) if self.bot.command_vips else None
+            )
+            if await self._trusted_join(candidate, added_by):
+                self._capacity_exempt_guilds.add(candidate.id)
+                return
             await self.guild_at_capacity(candidate)
 
     @staticmethod
-    def _preferred_message_channel(guild: discord.Guild) -> Messageable | None:
+    def _preferred_message_channel(
+        guild: discord.Guild, normalize: Callable[[str], str] = str.casefold
+    ) -> Messageable | None:
         channels = list(getattr(guild, "text_channels", ()) or ())
         if not channels:
             return None
         channel = discord.utils.find(
-            lambda item: re.search(r"(general|main|chat|lounge)", item.name.casefold()),
+            lambda item: re.search(r"(general|main|chat|lounge)", normalize(item.name)),
             channels,
         )
         return channel or channels[0]
 
     async def get_bot_adder(self, guild: discord.Guild) -> int | None:
-        """Return the user who added Fishie when a recent audit entry is available."""
+        """Identify the installer of the current membership, not a previous one."""
         me = guild.me
         bot_user = self.bot.user
-        if me is None or bot_user is None or not me.guild_permissions.view_audit_log:
+        if me is None or bot_user is None:
             return None
 
-        for attempt in range(4):
+        if me.guild_permissions.view_audit_log:
+            joined_at = me.joined_at
+            for attempt in range(4):
+                try:
+                    async for entry in guild.audit_logs(
+                        limit=10, action=discord.AuditLogAction.bot_add
+                    ):
+                        if getattr(entry.target, "id", None) != bot_user.id:
+                            continue
+                        # The audit event can be posted after the join. Never
+                        # walk back through older invites to find a VIP.
+                        if joined_at is not None:
+                            delay = (entry.created_at - joined_at).total_seconds()
+                        else:
+                            delay = (
+                                discord.utils.utcnow() - entry.created_at
+                            ).total_seconds()
+                        if -2 <= delay <= 30 and entry.user_id is not None:
+                            return entry.user_id
+                        break
+                except discord.HTTPException:
+                    break
+                if attempt < 3:
+                    await asyncio.sleep(0.5)
+
+        if me.guild_permissions.manage_guild:
             try:
-                async for entry in guild.audit_logs(
-                    limit=10,
-                    action=discord.AuditLogAction.bot_add,
-                ):
-                    if getattr(entry.target, "id", None) != bot_user.id:
-                        continue
-                    age = (discord.utils.utcnow() - entry.created_at).total_seconds()
-                    if -2 <= age <= 30 and entry.user is not None:
-                        return entry.user.id
-            except (discord.Forbidden, discord.HTTPException):
-                return None
-
-            if attempt < 3:
-                await asyncio.sleep(0.5)
-
+                for integration in await guild.integrations():
+                    if (
+                        isinstance(integration, discord.BotIntegration)
+                        and integration.application.id == self.bot.active_application_id
+                        and integration.user is not None
+                    ):
+                        return integration.user.id
+            except discord.HTTPException:
+                pass
         return None
 
     async def post_guild(self, embed: discord.Embed, guild: discord.Guild):
@@ -289,11 +282,7 @@ class Guilds(Cog):
         )
 
         embed.set_footer(
-            text=(
-                f"ID: {guild.id} \n"
-                f"Bot: {self._bot_label()} (`{self._current_bot_id() or 'unknown'}`)\n"
-                f"Owner ID: {guild.owner_id} \nCreated at"
-            )
+            text=f"Server ID: {guild.id}\nOwner ID: {guild.owner_id}"
         )
 
         embed.color = [discord.Colour.green(), discord.Colour.red()][
@@ -311,27 +300,12 @@ class Guilds(Cog):
         if guild.owner_id == self.bot.config["ids"]["owner_id"]:
             return
 
+        people = sum(not m.bot for m in guild.members)
         self.bot.logger.info(
-            f"I left the guild '{guild}' (ID: {guild.id}) due to its small membership size. There were only {guild.member_count} members."
+            "Leaving guild %s: %s non-bot members, minimum %s",
+            guild.id, people, self.MIN_HUMAN_MEMBERS,
         )
-        # A legacy process is being retired; any invite in its leave notice
-        # must point to the replacement application so the administrator is
-        # not sent back to the bot that just left.
-        if self._is_legacy_bot():
-            replacement_id = getattr(self.bot, "new_bot_id", None)
-            if callable(replacement_id):
-                replacement_id = cast(Any, replacement_id)()
-            try:
-                candidate = replacement_id or self.REPLACEMENT_BOT_ID
-                bot_id = (
-                    int(candidate)
-                    if isinstance(candidate, (str, int))
-                    else self.REPLACEMENT_BOT_ID
-                )
-            except (TypeError, ValueError):
-                bot_id = self.REPLACEMENT_BOT_ID
-        else:
-            bot_id = self._current_bot_id() or int(self.bot.config["ids"]["bot_id"])
+        bot_id = self.bot.new_bot_id if self.bot.is_legacy_bot else self.bot.active_bot_id
         url = discord.utils.oauth_url(
             bot_id,
             permissions=self.bot.bot_permissions,
@@ -340,35 +314,23 @@ class Guilds(Cog):
 
         embed = discord.Embed(
             color=discord.Color.red(),
-            title="NOTICE | Message from developers",
+            title=f"Fishie requires at least {self.MIN_HUMAN_MEMBERS} members, excluding bots.",
+            description=f"This server has {people}. You can invite me again once it qualifies.",
             timestamp=discord.utils.utcnow(),
         )
-
-        msg = f"This server currently has only {sum(not m.bot for m in guild.members)} members, which is insufficient for using this bot. The solution to this issue is to either add the bot to a larger server or join the support server and utilize the bot there."
-
-        embed.add_field(name="Member count issue", value=msg)
         embed.add_field(
             name="Links",
             inline=False,
             value=f"[Support Server](https://discord.gg/Fct5UGadcb)\n"
-            f"[Bot Invite URL]({url})",
+            f"[Invite Fishie]({url})",
         )
 
-        channel: Optional[discord.TextChannel] = discord.utils.find(
-            lambda ch: re.search("(general|main|chat|lounge)", ch.name.lower()),
-            guild.text_channels,
-        )
-
-        try:
-            channel = channel or guild.text_channels[0]
-        except IndexError:
-            await guild.leave()
-            return
-
-        try:
-            await channel.send(embed=embed)
-        except discord.HTTPException:
-            pass
+        channel = self._preferred_message_channel(guild, str.lower)
+        if channel is not None:
+            try:
+                await channel.send(embed=embed)
+            except discord.HTTPException:
+                pass
 
         await guild.leave()
 
@@ -383,7 +345,7 @@ class Guilds(Cog):
         )
         channel = self._preferred_message_channel(guild)
         if channel is not None:
-            bot_id = self._current_bot_id() or int(self.bot.config["ids"]["bot_id"])
+            bot_id = self.bot.active_bot_id or int(self.bot.config["ids"]["bot_id"])
             url = discord.utils.oauth_url(
                 bot_id,
                 permissions=self.bot.bot_permissions,
@@ -391,18 +353,17 @@ class Guilds(Cog):
             )
             embed = discord.Embed(
                 color=discord.Colour.red(),
-                title="NOTICE | Message from developers",
+                title="Fishie is at capacity",
                 timestamp=discord.utils.utcnow(),
                 description=(
-                    "Sorry, Fishie is currently at capacity and cannot stay in "
-                    "this server. Please join the support server to use the bot."
+                    "I can't stay in this server right now. You can still use me in the support server."
                 ),
             )
             embed.add_field(
                 name="Links",
                 value=(
                     "[Support Server](https://discord.gg/rM9u4MRFBE)\n"
-                    f"[Bot Invite URL]({url})"
+                    f"[Invite Fishie]({url})"
                 ),
             )
             try:
@@ -420,8 +381,6 @@ class Guilds(Cog):
 
         try:
             await self._enforce_capacity()
-        except asyncio.CancelledError:
-            raise
         except Exception:
             self.bot.logger.exception("Replacement bot capacity check failed")
 
@@ -429,71 +388,30 @@ class Guilds(Cog):
     async def before_capacity_check_task(self) -> None:
         await self.bot.wait_until_ready()
 
-    @commands.Cog.listener("on_member_join")
-    async def on_replacement_bot_join(self, member: discord.Member) -> None:
-        """Have the legacy process leave as soon as the replacement arrives."""
-
-        replacement_id = self.REPLACEMENT_BOT_ID
-        configured = getattr(self.bot, "new_bot_id", None)
-        try:
-            if configured is not None:
-                value = cast(Any, configured)() if callable(configured) else configured
-                if isinstance(value, (str, int)):
-                    replacement_id = int(value)
-        except (TypeError, ValueError):
-            replacement_id = self.REPLACEMENT_BOT_ID
-        if not self._is_legacy_bot() or member.id != replacement_id:
+    async def _leave_for_replacement(self, guild: discord.Guild) -> None:
+        if guild.id in self._legacy_handoff_left:
             return
-        guild = member.guild
-        self.bot.logger.info(
-            "Replacement Fishie bot joined guild %s; leaving legacy membership",
-            guild.id,
-        )
+        self._legacy_handoff_left.add(guild.id)
         try:
             await guild.leave()
-            self._legacy_handoff_left.add(int(guild.id))
-        except (discord.Forbidden, discord.HTTPException):
-            self._legacy_handoff_left.discard(int(guild.id))
-            self.bot.logger.warning(
-                "Could not leave guild %s after replacement bot joined",
-                guild.id,
-                exc_info=True,
-            )
+        except discord.HTTPException:
+            self._legacy_handoff_left.discard(guild.id)
+            self.bot.logger.warning("Could not hand off guild %s", guild.id, exc_info=True)
+
+    @commands.Cog.listener("on_member_join")
+    async def on_replacement_bot_join(self, member: discord.Member) -> None:
+        if self.bot.is_legacy_bot and member.id == self._handoff_target():
+            await self._leave_for_replacement(member.guild)
 
     @commands.Cog.listener("on_ready")
     async def on_legacy_ready(self) -> None:
-        """Reconcile guild overlap after reconnecting the legacy process.
-
-        ``on_member_join`` can be missed during a gateway reconnect.  A
-        one-time-per-membership scan on READY closes that gap without polling
-        Discord continuously.  Membership hand-off applies to every guild,
-        including the private operations guild; event automation itself still
-        excludes that guild below.
-        """
-
-        if not self._is_legacy_bot():
+        # Repair missed joins on reconnect without fetching every guild.
+        target = self._handoff_target() if self.bot.is_legacy_bot else None
+        if target is None:
             return
-        guilds = cast(Iterable[discord.Guild], getattr(self.bot, "guilds", ()) or ())
-        for guild in guilds:
-            guild_id = int(getattr(guild, "id", 0))
-            if guild_id in self._legacy_handoff_left:
-                continue
-            if not self._replacement_member_present(guild):
-                continue
-            self._legacy_handoff_left.add(guild_id)
-            self.bot.logger.info(
-                "Replacement Fishie already present in guild %s; leaving legacy membership",
-                guild_id,
-            )
-            try:
-                await guild.leave()
-            except (discord.Forbidden, discord.HTTPException):
-                self._legacy_handoff_left.discard(guild_id)
-                self.bot.logger.warning(
-                    "Could not leave guild %s during legacy hand-off scan",
-                    guild_id,
-                    exc_info=True,
-                )
+        for guild in self.bot.guilds:
+            if guild.get_member(target) is not None:
+                await self._leave_for_replacement(guild)
 
     async def _initialize_guild_settings(self, guild_ids: list[int]) -> None:
         # Only seed new settings rows. An empty prefix list can be intentional.
@@ -529,63 +447,33 @@ class Guilds(Cog):
 
     @commands.Cog.listener("on_guild_join")
     async def on_guild_join(self, guild: discord.Guild):
-        # If the retiring process is invited after the replacement is already
-        # present, leave immediately.  The replacement is always preferred;
-        # this also covers deployments where the old process missed the
-        # replacement member's ``on_member_join`` dispatch.
-        replacement_present = self._replacement_member_present(guild)
+        # Reconcile the retired application even in the operations guild.
+        target = self._handoff_target()
         if (
-            self._is_legacy_bot()
-            and not replacement_present
-            and await self._member_present_remotely(guild, self.REPLACEMENT_BOT_ID)
+            self.bot.is_legacy_bot
+            and target is not None
+            and await self._member_present_remotely(guild, target)
         ):
-            replacement_present = True
-        if self._is_legacy_bot() and replacement_present:
-            self.bot.logger.info(
-                "Legacy Fishie joined guild %s where replacement is present; leaving",
-                guild.id,
-            )
-            try:
-                await guild.leave()
-            except (discord.Forbidden, discord.HTTPException):
-                self.bot.logger.warning(
-                    "Could not leave guild %s after detecting replacement bot",
-                    guild.id,
-                    exc_info=True,
-                )
+            await self._leave_for_replacement(guild)
             return
-
-        # The operations guild is intentionally absent from generic lifecycle
-        # events. Review/upload commands target its channels explicitly. The
-        # replacement/legacy hand-off above still runs for that guild so only
-        # one application remains in every server.
         if is_operational_guild(guild):
             return
 
-        # If both applications briefly overlap, the old bot's leave event is
-        # responsible for the hand-off.  The replacement must not reject a
-        # guild based on member count during that short window.
-        legacy_present = self._member_present(guild, self.LEGACY_BOT_ID)
-        if (
-            self._is_replacement_bot()
-            and not legacy_present
-            and await self._member_present_remotely(guild, self.LEGACY_BOT_ID)
-        ):
-            legacy_present = True
-        replacement_overlap = self._is_replacement_bot() and legacy_present
-        if replacement_overlap:
-            self._capacity_exempt_guilds.add(int(guild.id))
-        if self._is_replacement_bot() and not replacement_overlap:
-            if await self._over_capacity(guild):
-                await self.guild_at_capacity(guild)
-                return
-
+        replacement_overlap = (
+            self.bot.is_new_bot
+            and target is not None
+            and await self._member_present_remotely(guild, target)
+        )
         added_by = await self.get_bot_adder(guild)
-        if (
-            sum(not m.bot for m in guild.members) <= 5
+        if replacement_overlap or await self._trusted_join(guild, added_by):
+            self._capacity_exempt_guilds.add(guild.id)
+        elif self.bot.is_new_bot and await self._over_capacity(guild):
+            await self.guild_at_capacity(guild)
+            return
+        elif (
+            sum(not m.bot for m in guild.members) < self.MIN_HUMAN_MEMBERS
             and guild.id not in self.allowed_guilds
             and added_by not in self.allowed_adders
-            and not replacement_overlap
         ):
             await self.guild_too_small(guild)
             return
@@ -594,7 +482,7 @@ class Guilds(Cog):
 
         embed = discord.Embed(title=guild.name, timestamp=discord.utils.utcnow())
         embed.set_author(
-            name=f"Joined Guild · {self._bot_label()}",
+            name="Joined Guild",
             icon_url=guild.icon.url if guild.icon else None,
         )
 
@@ -617,6 +505,9 @@ class Guilds(Cog):
 
     @commands.Cog.listener("on_guild_remove")
     async def on_guild_remove(self, guild: discord.Guild):
+        self._capacity_exempt_guilds.discard(guild.id)
+        self._capacity_baseline_guilds.discard(guild.id)
+        self._legacy_handoff_left.discard(guild.id)
         # The private operations guild owns review/upload/logging channels;
         # lifecycle automation (including custom-badge reconciliation) must
         # never run there.
@@ -626,7 +517,7 @@ class Guilds(Cog):
         # ownership.  During hand-off the legacy process also receives a
         # guild-remove event, and letting it revoke from its stale emoji cache
         # could refund a badge that the replacement still serves.
-        if self._is_replacement_bot():
+        if self.bot.is_new_bot:
             try:
                 # Purchased custom-emoji badges are global user records. If
                 # the bot leaves this guild, re-check all visible emojis and
@@ -641,11 +532,11 @@ class Guilds(Cog):
                     "Failed to reconcile custom badge emojis after leaving guild %s",
                     guild.id,
                 )
-        if sum(not m.bot for m in guild.members) <= 5:
+        if sum(not m.bot for m in guild.members) < self.MIN_HUMAN_MEMBERS:
             return
         embed = discord.Embed(title=guild.name, timestamp=discord.utils.utcnow())
         embed.set_author(
-            name=f"Left Guild · {self._bot_label()}",
+            name="Left Guild",
             icon_url=guild.icon.url if guild.icon else None,
         )
 

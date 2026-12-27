@@ -95,7 +95,9 @@ def _lastfm_authorization_url(
     )
 
 
-def _steam_state(
+def _issue_oauth_state(
+    store: str,
+    ttl: int,
     user_id: int,
     source: str,
     channel_id: int | None = None,
@@ -107,9 +109,10 @@ def _steam_state(
     if not api_state.bot_ref:
         raise HTTPException(503, "Bot not ready")
     now = int(time.time())
-    states = getattr(api_state.bot_ref, "_steam_oauth_states", None)
+    states = getattr(api_state.bot_ref, store, None)
     if states is None:
-        states = api_state.bot_ref._steam_oauth_states = {}
+        states = {}
+        setattr(api_state.bot_ref, store, states)
     for token, state_data in list(states.items()):
         if int(state_data.get("expires", 0)) < now:
             states.pop(token, None)
@@ -117,7 +120,7 @@ def _steam_state(
     states[token] = {
         "user_id": int(user_id),
         "source": source,
-        "expires": now + api_state.STEAM_STATE_TTL,
+        "expires": now + ttl,
     }
     if session_id:
         states[token]["session_hash"] = api_auth._session_hash(session_id)
@@ -129,6 +132,55 @@ def _steam_state(
     return token
 
 
+def _consume_oauth_state(
+    states: dict[str, dict[str, int | str]],
+    state: str,
+    provider: str,
+    session_id: str | None,
+    browser_nonce: str | None,
+) -> tuple[int, str, int | None, int | None]:
+    # Keep the state available until all browser/session checks pass. A
+    # callback with a stolen state must not invalidate the legitimate redirect.
+    payload = states.get(state)
+    if not isinstance(payload, dict):
+        raise HTTPException(400, f"Invalid {provider} connection state")
+    try:
+        user_id = int(payload["user_id"])
+        source = payload["source"]
+        expires = int(payload["expires"])
+        expected_session = payload.get("session_hash")
+        expected_nonce = payload.get("browser_nonce_hash")
+        channel_id = int(payload["channel_id"]) if payload.get("channel_id") else None
+        message_id = int(payload["message_id"]) if payload.get("message_id") else None
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(400, f"Invalid {provider} connection state")
+    if not isinstance(source, str) or source not in {"discord", "website"}:
+        raise HTTPException(400, f"Invalid {provider} connection source")
+    if expires < int(time.time()):
+        raise HTTPException(400, f"The {provider} connection link has expired")
+    if source == "website":
+        if (
+            not expected_session
+            or not session_id
+            or not hmac.compare_digest(
+                str(expected_session), api_auth._session_hash(session_id)
+            )
+        ):
+            raise HTTPException(400, f"Invalid {provider} browser session")
+        if (
+            not expected_nonce
+            or not browser_nonce
+            or not hmac.compare_digest(
+                str(expected_nonce), api_auth._session_hash(browser_nonce)
+            )
+        ):
+            raise HTTPException(400, f"Invalid {provider} browser state")
+    if (channel_id is None) != (message_id is None):
+        raise HTTPException(400, "Invalid Discord message state")
+    states.pop(state, None)
+    return user_id, source, channel_id, message_id
+
+
 def _steam_authorization_url(
     user_id: int,
     source: str,
@@ -136,7 +188,9 @@ def _steam_authorization_url(
     session_id: str | None = None,
     browser_nonce: str | None = None,
 ) -> str:
-    state = _steam_state(
+    state = _issue_oauth_state(
+        "_steam_oauth_states",
+        api_state.STEAM_STATE_TTL,
         user_id,
         source,
         session_id=session_id,
@@ -168,80 +222,9 @@ def _decode_steam_state(
     if not api_state.bot_ref:
         raise HTTPException(503, "Bot not ready")
     states = getattr(api_state.bot_ref, "_steam_oauth_states", None) or {}
-    # Keep the state available until all browser/session checks pass. A
-    # callback with a stolen state must not invalidate the legitimate redirect.
-    payload = states.get(state)
-    if not isinstance(payload, dict):
-        raise HTTPException(400, "Invalid Steam connection state")
-    try:
-        user_id = int(payload["user_id"])
-        source = payload["source"]
-        expires = int(payload["expires"])
-        expected_session = payload.get("session_hash")
-        expected_nonce = payload.get("browser_nonce_hash")
-        channel_id = int(payload["channel_id"]) if payload.get("channel_id") else None
-        message_id = int(payload["message_id"]) if payload.get("message_id") else None
-    except (KeyError, TypeError, ValueError):
-        raise HTTPException(400, "Invalid Steam connection state")
-    if source not in {"discord", "website"}:
-        raise HTTPException(400, "Invalid Steam connection source")
-    if expires < int(time.time()):
-        raise HTTPException(400, "The Steam connection link has expired")
-    if source == "website":
-        if (
-            not expected_session
-            or not session_id
-            or not hmac.compare_digest(
-                str(expected_session), api_auth._session_hash(session_id)
-            )
-        ):
-            raise HTTPException(400, "Invalid Steam browser session")
-        if (
-            not expected_nonce
-            or not browser_nonce
-            or not hmac.compare_digest(
-                str(expected_nonce), api_auth._session_hash(browser_nonce)
-            )
-        ):
-            raise HTTPException(400, "Invalid Steam browser state")
-    if (channel_id is None) != (message_id is None):
-        raise HTTPException(400, "Invalid Discord message state")
-    states.pop(state, None)
-    return user_id, source, channel_id, message_id
-
-
-def _spotify_state(
-    user_id: int,
-    source: str,
-    channel_id: int | None = None,
-    message_id: int | None = None,
-    *,
-    session_id: str | None = None,
-    browser_nonce: str | None = None,
-) -> str:
-    if not api_state.bot_ref:
-        raise HTTPException(503, "Bot not ready")
-    now = int(time.time())
-    states = getattr(api_state.bot_ref, "_spotify_oauth_states", None)
-    if states is None:
-        states = api_state.bot_ref._spotify_oauth_states = {}
-    for token, state_data in list(states.items()):
-        if int(state_data.get("expires", 0)) < now:
-            states.pop(token, None)
-    token = secrets.token_urlsafe(24)
-    states[token] = {
-        "user_id": int(user_id),
-        "source": source,
-        "expires": now + api_state.SPOTIFY_STATE_TTL,
-    }
-    if session_id:
-        states[token]["session_hash"] = api_auth._session_hash(session_id)
-    if browser_nonce:
-        states[token]["browser_nonce_hash"] = api_auth._session_hash(browser_nonce)
-    if channel_id is not None and message_id is not None:
-        states[token]["channel_id"] = int(channel_id)
-        states[token]["message_id"] = int(message_id)
-    return token
+    return _consume_oauth_state(
+        states, state, "Steam", session_id, browser_nonce
+    )
 
 
 def _spotify_authorization_url(
@@ -251,19 +234,18 @@ def _spotify_authorization_url(
     session_id: str | None = None,
     browser_nonce: str | None = None,
 ) -> str:
-    state = _spotify_state(
+    state = _issue_oauth_state(
+        "_spotify_oauth_states",
+        api_state.SPOTIFY_STATE_TTL,
         user_id,
         source,
         session_id=session_id,
         browser_nonce=browser_nonce,
     )
+    assert api_state.bot_ref is not None
     return "https://accounts.spotify.com/authorize?" + urlencode(
         {
-            "client_id": (
-                api_state.bot_ref.config["keys"]["spotify_id"]
-                if api_state.bot_ref
-                else ""
-            ),
+            "client_id": api_state.bot_ref.config["keys"]["spotify_id"],
             "response_type": "code",
             "redirect_uri": api_state.SPOTIFY_CALLBACK_URL,
             "scope": "user-read-private",
@@ -283,79 +265,9 @@ def _decode_spotify_state(
     if not state.startswith("spotify_"):
         raise HTTPException(400, "Invalid Spotify connection state")
     states = getattr(api_state.bot_ref, "_spotify_oauth_states", None) or {}
-    state_key = state.removeprefix("spotify_")
-    payload = states.get(state_key)
-    if not isinstance(payload, dict):
-        raise HTTPException(400, "Invalid Spotify connection state")
-    try:
-        user_id = int(payload["user_id"])
-        source = payload["source"]
-        expires = int(payload["expires"])
-        expected_session = payload.get("session_hash")
-        expected_nonce = payload.get("browser_nonce_hash")
-        channel_id = int(payload["channel_id"]) if payload.get("channel_id") else None
-        message_id = int(payload["message_id"]) if payload.get("message_id") else None
-    except (KeyError, TypeError, ValueError):
-        raise HTTPException(400, "Invalid Spotify connection state")
-    if source not in {"discord", "website"}:
-        raise HTTPException(400, "Invalid Spotify connection source")
-    if expires < int(time.time()):
-        raise HTTPException(400, "The Spotify connection link has expired")
-    if source == "website":
-        if (
-            not expected_session
-            or not session_id
-            or not hmac.compare_digest(
-                str(expected_session), api_auth._session_hash(session_id)
-            )
-        ):
-            raise HTTPException(400, "Invalid Spotify browser session")
-        if (
-            not expected_nonce
-            or not browser_nonce
-            or not hmac.compare_digest(
-                str(expected_nonce), api_auth._session_hash(browser_nonce)
-            )
-        ):
-            raise HTTPException(400, "Invalid Spotify browser state")
-    if (channel_id is None) != (message_id is None):
-        raise HTTPException(400, "Invalid Discord message state")
-    states.pop(state_key, None)
-    return user_id, source, channel_id, message_id
-
-
-def _anilist_state(
-    user_id: int,
-    source: str,
-    channel_id: int | None = None,
-    message_id: int | None = None,
-    *,
-    session_id: str | None = None,
-    browser_nonce: str | None = None,
-) -> str:
-    if not api_state.bot_ref:
-        raise HTTPException(503, "Bot not ready")
-    now = int(time.time())
-    states = getattr(api_state.bot_ref, "_anilist_oauth_states", None)
-    if states is None:
-        states = api_state.bot_ref._anilist_oauth_states = {}
-    for token, state_data in list(states.items()):
-        if int(state_data.get("expires", 0)) < now:
-            states.pop(token, None)
-    token = secrets.token_urlsafe(24)
-    states[token] = {
-        "user_id": int(user_id),
-        "source": source,
-        "expires": now + api_state.ANILIST_STATE_TTL,
-    }
-    if session_id:
-        states[token]["session_hash"] = api_auth._session_hash(session_id)
-    if browser_nonce:
-        states[token]["browser_nonce_hash"] = api_auth._session_hash(browser_nonce)
-    if channel_id is not None and message_id is not None:
-        states[token]["channel_id"] = int(channel_id)
-        states[token]["message_id"] = int(message_id)
-    return token
+    return _consume_oauth_state(
+        states, state.removeprefix("spotify_"), "Spotify", session_id, browser_nonce
+    )
 
 
 def _anilist_authorization_url(
@@ -367,7 +279,9 @@ def _anilist_authorization_url(
 ) -> str:
     if api_state.bot_ref is None:
         raise HTTPException(503, "Bot not ready")
-    state = _anilist_state(
+    state = _issue_oauth_state(
+        "_anilist_oauth_states",
+        api_state.ANILIST_STATE_TTL,
         user_id,
         source,
         session_id=session_id,
@@ -392,45 +306,9 @@ def _decode_anilist_state(
     if not api_state.bot_ref or not state.startswith("anilist_"):
         raise HTTPException(400, "Invalid AniList connection state")
     states = getattr(api_state.bot_ref, "_anilist_oauth_states", None) or {}
-    state_key = state.removeprefix("anilist_")
-    payload = states.get(state_key)
-    if not isinstance(payload, dict):
-        raise HTTPException(400, "Invalid AniList connection state")
-    try:
-        user_id = int(payload["user_id"])
-        source = payload["source"]
-        expires = int(payload["expires"])
-        expected_session = payload.get("session_hash")
-        expected_nonce = payload.get("browser_nonce_hash")
-        channel_id = int(payload["channel_id"]) if payload.get("channel_id") else None
-        message_id = int(payload["message_id"]) if payload.get("message_id") else None
-    except (KeyError, TypeError, ValueError):
-        raise HTTPException(400, "Invalid AniList connection state")
-    if source not in {"discord", "website"}:
-        raise HTTPException(400, "Invalid AniList connection source")
-    if expires < int(time.time()):
-        raise HTTPException(400, "The AniList connection link has expired")
-    if source == "website":
-        if (
-            not expected_session
-            or not session_id
-            or not hmac.compare_digest(
-                str(expected_session), api_auth._session_hash(session_id)
-            )
-        ):
-            raise HTTPException(400, "Invalid AniList browser session")
-        if (
-            not expected_nonce
-            or not browser_nonce
-            or not hmac.compare_digest(
-                str(expected_nonce), api_auth._session_hash(browser_nonce)
-            )
-        ):
-            raise HTTPException(400, "Invalid AniList browser state")
-    if (channel_id is None) != (message_id is None):
-        raise HTTPException(400, "Invalid Discord message state")
-    states.pop(state_key, None)
-    return user_id, source, channel_id, message_id
+    return _consume_oauth_state(
+        states, state.removeprefix("anilist_"), "AniList", session_id, browser_nonce
+    )
 
 
 def _decode_lastfm_state(
@@ -528,7 +406,7 @@ def _lastfm_api_signature(api_key: str, token: str, secret: str) -> str:
     return hashlib.md5(signature.encode()).hexdigest()
 
 
-async def _steam_display_name(steam_id: str) -> str | None:
+async def _steam_display_name(steam_id: str, *, log_failure: bool = False) -> str | None:
     if not api_state.bot_ref:
         return None
     api_key = api_state.bot_ref.config["keys"].get("steam")
@@ -546,9 +424,10 @@ async def _steam_display_name(steam_id: str) -> str | None:
         )
         if isinstance(players, list) and players and isinstance(players[0], dict):
             name = players[0].get("personaname")
-            return str(name) if name else None
-    except (aiohttp.ClientError, ValueError, TypeError):
-        pass
+            return name if isinstance(name, str) else None
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError):
+        if log_failure:
+            api_state.bot_ref.logger.warning("Steam profile lookup failed for linked account")
     return None
 
 
@@ -564,21 +443,10 @@ async def _refresh_discord_accounts_message(
         if channel is None:
             channel = await api_state.bot_ref.fetch_channel(channel_id)
         message = await channel.fetch_message(message_id)
-        row = await api_state.bot_ref.pool.fetchrow(
-            "SELECT lastfm, steam, roblox, letterboxd, anilist FROM accounts "
-            "WHERE user_id = $1",
-            user_id,
-        )
         author = api_state.bot_ref.get_user(user_id) or SimpleNamespace(id=user_id)
-        ctx = SimpleNamespace(bot=api_state.bot_ref, author=author)
+        ctx = SimpleNamespace(bot=api_state.bot_ref, author=author, command=None)
         await message.edit(
-            view=ManageAccountsView(
-                cast(Any, ctx),
-                row=row,
-                lastfm_connected=bool(row and row["lastfm"]),
-                steam_connected=bool(row and row["steam"]),
-                anilist_connected=bool(row and row["anilist"]),
-            ),
+            view=await ManageAccountsView.load(cast(Any, ctx)),
             allowed_mentions=discord.AllowedMentions.none(),
         )
     except Exception as error:
@@ -601,6 +469,13 @@ def _schedule_discord_accounts_refresh(
     task.add_done_callback(tasks.discard)
 
 
+def _set_state_cookie(response: Response, key: str, nonce: str, ttl: int) -> None:
+    response.headers["Cache-Control"] = "private, no-store"
+    response.set_cookie(
+        key=key, value=nonce, max_age=ttl, secure=True, httponly=True, samesite="lax", path="/"
+    )
+
+
 @router.get("/lastfm/connect")
 async def lastfm_connect(
     response: Response,
@@ -618,16 +493,9 @@ async def lastfm_connect(
         session_id=session_id,
         browser_nonce=browser_nonce,
     )
-    response.set_cookie(
-        key=api_state.LASTFM_STATE_COOKIE,
-        value=browser_nonce,
-        max_age=api_state.LASTFM_STATE_TTL,
-        secure=True,
-        httponly=True,
-        samesite="lax",
-        path="/",
+    _set_state_cookie(
+        response, api_state.LASTFM_STATE_COOKIE, browser_nonce, api_state.LASTFM_STATE_TTL
     )
-    response.headers["Cache-Control"] = "private, no-store"
     return {"url": state_url}
 
 
@@ -705,18 +573,9 @@ async def steam_connect(
 ):
     """Create a Steam OpenID URL for the authenticated Discord user."""
     me = await api_auth._verify_session(session_id)
-    if not session_id:
-        raise HTTPException(401, "A browser session is required to connect Steam")
     browser_nonce = secrets.token_urlsafe(32)
-    response.headers["Cache-Control"] = "private, no-store"
-    response.set_cookie(
-        key=api_state.STEAM_STATE_COOKIE,
-        value=browser_nonce,
-        max_age=api_state.STEAM_STATE_TTL,
-        secure=True,
-        httponly=True,
-        samesite="lax",
-        path="/",
+    _set_state_cookie(
+        response, api_state.STEAM_STATE_COOKIE, browser_nonce, api_state.STEAM_STATE_TTL
     )
     return {
         "url": _steam_authorization_url(
@@ -780,29 +639,7 @@ async def steam_callback(
         raise HTTPException(400, "Steam authorization could not be verified")
 
     steam_id = match.group(1)
-    persona_name = None
-    api_key = api_state.bot_ref.config["keys"].get("steam")
-    if api_key:
-        try:
-            async with api_state.bot_ref.session.get(
-                "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/",
-                params={"key": api_key, "steamids": steam_id, "format": "json"},
-            ) as profile_resp:
-                profile = await profile_resp.json(content_type=None)
-            response_data = (
-                profile.get("response") if isinstance(profile, dict) else None
-            )
-            players = (
-                response_data.get("players", [])
-                if isinstance(response_data, dict)
-                else []
-            )
-            if isinstance(players, list) and players and isinstance(players[0], dict):
-                persona_name = players[0].get("personaname")
-        except (aiohttp.ClientError, ValueError, TypeError):
-            api_state.bot_ref.logger.warning(
-                "Steam profile lookup failed for linked account"
-            )
+    persona_name = await _steam_display_name(steam_id, log_failure=True)
 
     pool = api_state._check_pool()
     await pool.execute(
@@ -825,19 +662,10 @@ async def spotify_connect(
 ):
     """Create a Spotify authorization URL for the authenticated user."""
     me = await api_auth._verify_session(session_id)
-    if not session_id:
-        raise HTTPException(401, "A browser session is required to connect Spotify")
     browser_nonce = secrets.token_urlsafe(32)
-    response.set_cookie(
-        key=api_state.SPOTIFY_STATE_COOKIE,
-        value=browser_nonce,
-        max_age=api_state.SPOTIFY_STATE_TTL,
-        secure=True,
-        httponly=True,
-        samesite="lax",
-        path="/",
+    _set_state_cookie(
+        response, api_state.SPOTIFY_STATE_COOKIE, browser_nonce, api_state.SPOTIFY_STATE_TTL
     )
-    response.headers["Cache-Control"] = "private, no-store"
     return {
         "url": _spotify_authorization_url(
             int(me["id"]),
@@ -1036,19 +864,10 @@ async def anilist_connect(
 ):
     """Create an AniList authorization URL for the authenticated Discord user."""
     me = await api_auth._verify_session(session_id)
-    if not session_id:
-        raise HTTPException(401, "A browser session is required to connect AniList")
     browser_nonce = secrets.token_urlsafe(32)
-    response.set_cookie(
-        key=api_state.ANILIST_STATE_COOKIE,
-        value=browser_nonce,
-        max_age=api_state.ANILIST_STATE_TTL,
-        secure=True,
-        httponly=True,
-        samesite="lax",
-        path="/",
+    _set_state_cookie(
+        response, api_state.ANILIST_STATE_COOKIE, browser_nonce, api_state.ANILIST_STATE_TTL
     )
-    response.headers["Cache-Control"] = "private, no-store"
     return {
         "url": _anilist_authorization_url(
             int(me["id"]),
@@ -1138,9 +957,9 @@ async def get_user_reminders(
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get reminders for a user. Requires OAuth."""
-    me = await api_auth._verify_session(session_id)
-    if int(me["id"]) != user_id:
-        raise HTTPException(403, "You can only view your own reminders")
+    await api_auth._require_self(
+        user_id, session_id, "You can only view your own reminders"
+    )
     pool = api_state._check_pool()
     rows = await pool.fetch(
         "SELECT id, expires, created, event, timezone, extra #>> '{args,2}' AS content "
@@ -1181,9 +1000,9 @@ async def get_user_accounts(
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Get connected accounts for a user. Requires OAuth."""
-    me = await api_auth._verify_session(session_id)
-    if int(me["id"]) != user_id:
-        raise HTTPException(403, "You can only view your own accounts")
+    await api_auth._require_self(
+        user_id, session_id, "You can only view your own accounts"
+    )
     pool = api_state._check_pool()
     row = await pool.fetchrow("SELECT * FROM accounts WHERE user_id = $1", user_id)
     if not row:
@@ -1205,9 +1024,7 @@ async def set_user_accounts(
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Set connected accounts. Requires OAuth."""
-    me = await api_auth._verify_session(session_id)
-    if int(me["id"]) != user_id:
-        raise HTTPException(403, "Not your account")
+    await api_auth._require_self(user_id, session_id, "Not your account")
     # Last.fm and Steam can only be changed through their authorization flows.
     allowed = {"roblox", "letterboxd"}
     accounts = {k: v for k, v in payload.get("accounts", {}).items() if k in allowed}
@@ -1230,12 +1047,25 @@ async def disconnect_lastfm(
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Disconnect Last.fm for the authenticated Discord user."""
-    me = await api_auth._verify_session(session_id)
-    if int(me["id"]) != user_id:
-        raise HTTPException(403, "Not your account")
+    await api_auth._require_self(user_id, session_id, "Not your account")
     pool = api_state._check_pool()
     await pool.execute(
         "UPDATE accounts SET lastfm = NULL, lastfm_session_key = NULL WHERE user_id = $1",
+        user_id,
+    )
+    if api_state.bot_ref:
+        await api_state.bot_ref.refresh_account_cache(user_id)
+    return {"disconnected": True}
+
+
+@router.delete("/user/{user_id}/spotify")
+async def disconnect_spotify(
+    user_id: int,
+    session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
+):
+    await api_auth._require_self(user_id, session_id)
+    await api_state._check_pool().execute(
+        "UPDATE accounts SET spotify = NULL, spotify_refresh_token = NULL WHERE user_id = $1",
         user_id,
     )
     if api_state.bot_ref:
@@ -1249,9 +1079,7 @@ async def disconnect_steam(
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Disconnect Steam for the authenticated Discord user."""
-    me = await api_auth._verify_session(session_id)
-    if int(me["id"]) != user_id:
-        raise HTTPException(403, "Not your account")
+    await api_auth._require_self(user_id, session_id, "Not your account")
     pool = api_state._check_pool()
     await pool.execute("UPDATE accounts SET steam = NULL WHERE user_id = $1", user_id)
     return {"disconnected": True}
@@ -1263,9 +1091,7 @@ async def disconnect_anilist(
     session_id: str | None = Cookie(None, alias=api_state.SESSION_COOKIE),
 ):
     """Disconnect AniList for the authenticated Discord user."""
-    me = await api_auth._verify_session(session_id)
-    if int(me["id"]) != user_id:
-        raise HTTPException(403, "Not your account")
+    await api_auth._require_self(user_id, session_id, "Not your account")
     pool = api_state._check_pool()
     await pool.execute(
         "UPDATE accounts SET anilist = NULL, anilist_access_token = NULL "

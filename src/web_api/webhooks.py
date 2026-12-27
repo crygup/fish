@@ -53,11 +53,7 @@ async def _claim_twitch_eventsub_message(message_id: str) -> bool:
     return True
 
 
-def _verify_twitch_eventsub(request: Request, body: bytes) -> None:
-    if not api_state.bot_ref:
-        raise HTTPException(503, "Bot not ready")
-    keys = api_state.bot_ref.config["keys"]
-    secret = keys.get("twitch_eventsub_secret")
+def _verify_twitch_eventsub(request: Request, body: bytes, secret: str | None) -> None:
     if not secret:
         raise HTTPException(503, "Twitch EventSub is not configured")
 
@@ -95,10 +91,10 @@ async def twitch_eventsub(request: Request):
         body = await read_bounded_body(request, api_state.MAX_WEBHOOK_BYTES)
     except RequestBodyTooLarge as error:
         raise HTTPException(413, "Twitch EventSub payload is too large") from error
-    _verify_twitch_eventsub(request, body)
-    if api_state.bot_ref is None:
-        raise HTTPException(503, "Bot not ready")
     bot = api_state.bot_ref
+    if not bot:
+        raise HTTPException(503, "Bot not ready")
+    _verify_twitch_eventsub(request, body, bot.config["keys"].get("twitch_eventsub_secret"))
 
     try:
         payload = json.loads(body)
@@ -154,7 +150,7 @@ async def twitch_eventsub(request: Request):
     event = dict(event)
     event["type"] = subscription.get("type")
 
-    events_cog: Any = api_state.bot_ref.get_cog("Events")
+    events_cog: Any = bot.get_cog("Events")
     if events_cog is None or not hasattr(events_cog, "handle_twitch_event"):
         raise HTTPException(503, "Twitch event handler is not ready")
 

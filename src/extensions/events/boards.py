@@ -9,8 +9,8 @@ import discord
 from discord.ext import commands
 
 from core import Cog, is_operational_guild
-from core.cache import DEFAULT_BOARD_EMOJIS
-from core.handoff import is_legacy_instance
+from core.cache import BoardConfig
+from services.boards import repair_board_emoji
 
 if TYPE_CHECKING:
     from core import Fishie
@@ -19,28 +19,17 @@ if TYPE_CHECKING:
 BoardType = Literal["starboard", "clownboard"]
 
 
-def board_emoji(settings: Mapping[str, Any]) -> str:
-    """Return the configured emoji in a form Discord can render."""
-
-    emoji_id = settings.get("emoji_id")
-    emoji_name = str(settings.get("emoji_name") or "")
-    if emoji_id is None:
-        return emoji_name
-    prefix = "a" if settings.get("emoji_animated") else ""
-    return f"<{prefix}:{emoji_name}:{int(emoji_id)}>"
-
-
 def reaction_matches(
-    settings: Mapping[str, Any], emoji: discord.PartialEmoji | discord.Emoji | str
+    settings: BoardConfig, emoji: discord.PartialEmoji | discord.Emoji | str
 ) -> bool:
     """Match a raw reaction to a board's configured Unicode/custom emoji."""
 
-    emoji_id = settings.get("emoji_id")
+    emoji_id = settings.emoji_id
     if emoji_id is not None:
-        return not isinstance(emoji, str) and emoji.id == int(emoji_id)
+        return not isinstance(emoji, str) and emoji.id == emoji_id
     if isinstance(emoji, str):
-        return emoji == settings.get("emoji_name")
-    return emoji.id is None and emoji.name == settings.get("emoji_name")
+        return emoji == settings.emoji_name
+    return emoji.id is None and emoji.name == settings.emoji_name
 
 
 def _channel_is_nsfw(channel: Any) -> bool:
@@ -181,89 +170,15 @@ class BoardEvents(Cog):
         key = (guild_id, board_type, message_id)
         return self._board_locks.setdefault(key, asyncio.Lock())
 
-    @staticmethod
-    def _cached_settings(config: Any) -> dict[str, Any]:
-        return {
-            "guild_id": config.guild_id,
-            "board_type": config.board_type,
-            "channel_id": config.channel_id,
-            "enabled": config.enabled,
-            "threshold": config.threshold,
-            "allow_nsfw": config.allow_nsfw,
-            "emoji_name": config.emoji_name,
-            "emoji_id": config.emoji_id,
-            "emoji_animated": config.emoji_animated,
-            "emoji_set_by": config.emoji_set_by,
-        }
-
-    async def _repair_deleted_emoji(
-        self,
-        guild: discord.Guild,
-        settings: Mapping[str, Any],
-    ) -> dict[str, Any] | None:
-        current = dict(settings)
-        emoji_id = current.get("emoji_id")
-        if emoji_id is None or guild.get_emoji(int(emoji_id)) is not None:
-            return current
-
-        board_type = cast(BoardType, current["board_type"])
-        fallback = DEFAULT_BOARD_EMOJIS[board_type]
-        if not self.bot.db_cache.board_default_emoji_is_available(guild.id, board_type):
-            await self.bot.pool.execute(
-                "UPDATE guild_boards SET enabled = FALSE, updated_at = NOW() "
-                "WHERE guild_id = $1 AND board_type = $2",
-                guild.id,
-                board_type,
-            )
-            self.bot.logger.warning(
-                "Disabled %s in guild %s because its deleted custom emoji's "
-                "fallback is used by the other board",
-                board_type,
-                guild.id,
-            )
-            try:
-                self.bot.db_cache.update_board(guild.id, board_type, enabled=False)
-            except KeyError:
-                pass
-            return None
-
-        await self.bot.pool.execute(
-            "UPDATE guild_boards SET emoji_name = $3, emoji_id = NULL, "
-            "emoji_animated = FALSE, emoji_set_by = NULL, updated_at = NOW() "
-            "WHERE guild_id = $1 AND board_type = $2",
-            guild.id,
-            board_type,
-            fallback,
-        )
-        current.update(
-            emoji_name=fallback,
-            emoji_id=None,
-            emoji_animated=False,
-            emoji_set_by=None,
-        )
-        try:
-            self.bot.db_cache.update_board(
-                guild.id,
-                board_type,
-                emoji_name=fallback,
-                emoji_id=None,
-                emoji_animated=False,
-                emoji_set_by=None,
-            )
-        except KeyError:
-            pass
-        return current
-
     async def _settings_for_reaction(
         self, guild: discord.Guild, emoji: discord.PartialEmoji
-    ) -> AsyncIterator[dict[str, Any]]:
+    ) -> AsyncIterator[BoardConfig]:
         for board_type in ("starboard", "clownboard"):
             config = self.bot.db_cache.get_board(guild.id, board_type)
             if config is None or not config.enabled:
                 continue
-            settings = self._cached_settings(config)
-            repaired = await self._repair_deleted_emoji(guild, settings)
-            if repaired is not None and reaction_matches(repaired, emoji):
+            repaired = await repair_board_emoji(self.bot, guild, config)
+            if repaired is not None and repaired.enabled and reaction_matches(repaired, emoji):
                 yield repaired
 
     async def _fetch_message(
@@ -297,7 +212,7 @@ class BoardEvents(Cog):
     async def _reaction_count(
         self,
         message: discord.Message,
-        settings: Mapping[str, Any],
+        settings: BoardConfig,
         blocked_users: set[int],
     ) -> int:
         reaction = next(
@@ -366,12 +281,12 @@ class BoardEvents(Cog):
     async def _publish_or_update(
         self,
         guild: discord.Guild,
-        settings: Mapping[str, Any],
+        settings: BoardConfig,
         source: discord.Message,
         count: int,
         entry: Mapping[str, Any] | None,
     ) -> None:
-        board_channel_id = int(settings["channel_id"])
+        board_channel_id = settings.channel_id
         board_channel = guild.get_channel_or_thread(board_channel_id)
         if board_channel is None:
             try:
@@ -387,7 +302,7 @@ class BoardEvents(Cog):
         view = await build_board_view(
             self.bot,
             source,
-            emoji=board_emoji(settings),
+            emoji=settings.emoji_display,
             count=count,
         )
         board_message: discord.Message | None = None
@@ -417,7 +332,7 @@ class BoardEvents(Cog):
                     "WHERE guild_id = $1 AND board_type = $2 "
                     "AND source_message_id = $3",
                     guild.id,
-                    settings["board_type"],
+                    settings.board_type,
                     source.id,
                     count,
                 )
@@ -445,7 +360,7 @@ class BoardEvents(Cog):
             "board_message_id = EXCLUDED.board_message_id, "
             "reaction_count = EXCLUDED.reaction_count",
             guild.id,
-            settings["board_type"],
+            settings.board_type,
             source.channel.id,
             source.id,
             board_channel_id,
@@ -458,9 +373,9 @@ class BoardEvents(Cog):
         self,
         guild: discord.Guild,
         payload: discord.RawReactionActionEvent,
-        settings: Mapping[str, Any],
+        settings: BoardConfig,
     ) -> None:
-        board_type = cast(BoardType, settings["board_type"])
+        board_type = cast(BoardType, settings.board_type)
         async with self._board_lock(guild.id, board_type, payload.message_id):
             entry = await self._entry(guild.id, board_type, payload.message_id)
             source = await self._fetch_message(
@@ -475,22 +390,24 @@ class BoardEvents(Cog):
             disallowed = (
                 source.author.id in blocked_users
                 or source.channel.id in blocked_channels
-                or source.channel.id == int(settings["channel_id"])
-                or (not settings["allow_nsfw"] and _channel_is_nsfw(source.channel))
+                or source.channel.id == settings.channel_id
+                or (not settings.allow_nsfw and _channel_is_nsfw(source.channel))
             )
             count = (
                 0
                 if disallowed
                 else await self._reaction_count(source, settings, blocked_users)
             )
-            if count < int(settings["threshold"]):
+            if count < settings.threshold:
                 if entry is not None:
                     await self._delete_entry_message(entry)
                 return
             await self._publish_or_update(guild, settings, source, count, entry)
 
+    @commands.Cog.listener("on_raw_reaction_remove")
+    @commands.Cog.listener("on_raw_reaction_add")
     async def _on_board_reaction(self, payload: discord.RawReactionActionEvent) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(payload):
             return
@@ -509,18 +426,6 @@ class BoardEvents(Cog):
                 payload.message_id,
             )
 
-    @commands.Cog.listener("on_raw_reaction_add")
-    async def on_board_reaction_add(
-        self, payload: discord.RawReactionActionEvent
-    ) -> None:
-        await self._on_board_reaction(payload)
-
-    @commands.Cog.listener("on_raw_reaction_remove")
-    async def on_board_reaction_remove(
-        self, payload: discord.RawReactionActionEvent
-    ) -> None:
-        await self._on_board_reaction(payload)
-
     @commands.Cog.listener("on_guild_emojis_update")
     async def on_board_emoji_delete(
         self,
@@ -530,7 +435,7 @@ class BoardEvents(Cog):
     ) -> None:
         """Repair or disable a board as soon as its custom emoji is deleted."""
 
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(guild):
             return
@@ -545,7 +450,7 @@ class BoardEvents(Cog):
             ):
                 continue
             try:
-                await self._repair_deleted_emoji(guild, self._cached_settings(config))
+                await repair_board_emoji(self.bot, guild, config)
             except Exception:
                 self.bot.logger.exception(
                     "Failed to repair the deleted %s emoji in guild %s",
@@ -567,7 +472,7 @@ class BoardEvents(Cog):
     async def on_board_message_delete(
         self, payload: discord.RawMessageDeleteEvent
     ) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(payload):
             return
@@ -599,7 +504,7 @@ class BoardEvents(Cog):
     async def on_board_bulk_message_delete(
         self, payload: discord.RawBulkMessageDeleteEvent
     ) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(payload):
             return

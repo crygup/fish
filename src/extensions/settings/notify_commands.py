@@ -27,14 +27,12 @@ from .notify import (
     ANILIST_NOTIFY_QUERY,
     NotifyListView,
     NotifyView,
-    anilist_datetime,
     anilist_media_id,
     anilist_media_titles,
     anilist_notification_schedule,
     anilist_search_variants,
     anilist_successors,
     anime_list_details,
-    media_external_link,
     media_title,
     normalize_anilist_title,
     normalize_twitch_channel,
@@ -112,29 +110,6 @@ def _notify_prefix(ctx: Context) -> str:
     if isinstance(prefix, str) and prefix:
         return prefix
     return "fish "
-
-
-def _as_utc_datetime(value: object) -> datetime.datetime | None:
-    if value in (None, ""):
-        return None
-    if not isinstance(value, (str, int, float)):
-        return None
-    try:
-        timestamp = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if timestamp <= 0:
-        return None
-    return datetime.datetime.fromtimestamp(timestamp, tz=datetime.timezone.utc)
-
-
-def _anilist_date(value: object) -> datetime.datetime | None:
-    """Convert AniList's ``{year, month, day}`` object to UTC."""
-
-    # AniList frequently omits month/day for an announced season.  The shared
-    # parser intentionally treats those omissions as January 1 rather than
-    # dropping a useful future date altogether.
-    return anilist_datetime(value)
 
 
 def _mention_target(
@@ -237,12 +212,6 @@ class Notify(Cog):
 
     emoji = discord.PartialEmoji(name="🔔")
 
-    # AniList marks an anime that is currently airing as ``RELEASING``.  Some
-    # API clients expose that value as ``AIRING``, so accept both spellings.
-    # Completed, cancelled, and hiatus entries must never be added to a
-    # notification follow; a future successor is offered instead.
-    _ACTIVE_ANIME_STATUSES = frozenset({"RELEASING", "AIRING", "NOT_YET_RELEASED"})
-
     def _events(self) -> Any | None:
         events = self.bot.get_cog("Events")
         return events
@@ -253,18 +222,6 @@ class Notify(Cog):
             or not ctx.author.guild_permissions.manage_guild
         ):
             raise commands.MissingPermissions(["manage_guild"])
-
-    async def _send(self, ctx: Context, *args: Any, **kwargs: Any) -> discord.Message:
-        """Send a command response, keeping application replies ephemeral.
-
-        Prefix invocations remain visible in the channel.  Hybrid command
-        interactions, including nested callbacks and follow-up responses after
-        an interaction defer, are private to the invoking user.
-        """
-
-        if getattr(ctx, "interaction", None) is not None:
-            kwargs.setdefault("ephemeral", True)
-        return await ctx.send(*args, **kwargs)
 
     async def _send_info(self, ctx: Context) -> None:
         """Render the notify landing panel.
@@ -282,8 +239,7 @@ class Notify(Cog):
             "in this server or by DM.\n\n"
             "Use `notify add twitch <channel>` or `notify add anime <title>`."
         )
-        await self._send(
-            ctx,
+        await ctx.send(
             view=NotifyView(text, "Use `notify list` to view active follows."),
             allowed_mentions=discord.AllowedMentions.none(),
             ephemeral=ctx.interaction is not None,
@@ -511,114 +467,6 @@ class Notify(Cog):
 
         return str(value or "").strip().casefold().lstrip("@#")
 
-    async def _followed_twitch_choices(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        """Return Twitch follows visible in the current server/DM scope."""
-
-        try:
-            if interaction.guild is None:
-                rows = await self.bot.pool.fetch(
-                    "SELECT id, channel_name FROM notify_twitch_follows "
-                    "WHERE user_id = $1 ORDER BY lower(btrim(channel_name)), id LIMIT 100",
-                    interaction.user.id,
-                )
-            else:
-                rows = await self.bot.pool.fetch(
-                    """
-                    SELECT id, channel_name
-                    FROM notify_twitch_follows
-                    WHERE guild_id = $1
-                    ORDER BY lower(btrim(channel_name)), id LIMIT 100
-                    """,
-                    interaction.guild.id,
-                )
-        except Exception:
-            self.bot.logger.exception("Notify Twitch autocomplete lookup failed")
-            return []
-        needle = self._autocomplete_needle(current)
-        choices: list[app_commands.Choice[str]] = []
-        for row in rows:
-            name = str(row["channel_name"]).strip()
-            follow_id = str(row["id"])
-            if not name or (
-                needle and needle not in name.casefold() and needle not in follow_id
-            ):
-                continue
-            choices.append(
-                app_commands.Choice(name=f"{follow_id} · {name}"[:100], value=follow_id)
-            )
-        return choices[:25]
-
-    async def _followed_anime_choices(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        """Return followed anime titles visible in the current scope."""
-
-        try:
-            if interaction.guild is None:
-                rows = await self.bot.pool.fetch(
-                    "SELECT id, title, anilist_id FROM notify_anime_follows "
-                    "WHERE user_id = $1 "
-                    "ORDER BY lower(btrim(title)), id LIMIT 100",
-                    interaction.user.id,
-                )
-            else:
-                rows = await self.bot.pool.fetch(
-                    "SELECT id, title, anilist_id FROM notify_anime_follows "
-                    "WHERE guild_id = $1 "
-                    "ORDER BY lower(btrim(title)), id LIMIT 100",
-                    interaction.guild.id,
-                )
-        except Exception:
-            self.bot.logger.exception("Notify anime autocomplete lookup failed")
-            return []
-        needle = self._autocomplete_needle(current)
-        choices: list[app_commands.Choice[str]] = []
-        for row in rows:
-            title = str(row["title"]).strip()
-            follow_id = str(row["id"])
-            if not title or (
-                needle and needle not in title.casefold() and needle not in follow_id
-            ):
-                continue
-            choices.append(
-                app_commands.Choice(
-                    name=f"{follow_id} · {title}"[:100], value=follow_id
-                )
-            )
-        return choices[:25]
-
-    @staticmethod
-    def _guild_channel_choices(
-        interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        """Return text channels in position order for channel options."""
-
-        guild = interaction.guild
-        if guild is None:
-            return []
-        needle = Notify._autocomplete_needle(current)
-        if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.manage_guild:
-            return []
-        channels = sorted(
-            (ch for ch in guild.text_channels if ch.permissions_for(interaction.user).view_channel),
-            key=lambda channel: (getattr(channel, "position", 0), channel.id),
-        )
-        choices: list[app_commands.Choice[str]] = []
-        for channel in channels:
-            name = str(channel.name)
-            if (
-                needle
-                and needle not in name.casefold()
-                and needle not in str(channel.id)
-            ):
-                continue
-            choices.append(
-                app_commands.Choice(name=f"#{name}"[:100], value=str(channel.id))
-            )
-        return choices[:25]
-
     @staticmethod
     def _guild_role_choices(
         interaction: discord.Interaction, current: str
@@ -785,14 +633,14 @@ class Notify(Cog):
         """Follow Twitch channels and anime releases."""
         await self._send_info(ctx)
 
-    @notify.group(name="add", aliases=("follow",), fallback="info")
+    @notify.group(name="add", aliases=("follow",), extras={"disable_subcommand_option": "service"}, fallback="info")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(service="Service to follow.", item="Anime title, Twitch channel, or link.")
     async def notify_add(
         self, ctx: Context, service: Service | None = None, *, item: str | None = None
     ) -> None:
-        """Add a Twitch or anime notification follow."""
+        """Get alerts for a Twitch channel or anime."""
         if not service or not item:
             return await self._send_info(ctx)
         async with ctx.typing(ephemeral=ctx.interaction is not None):
@@ -852,8 +700,7 @@ class Notify(Cog):
                     "Twitch follow saved; subscription sync will retry"
                 )
         follow_id = int(inserted["id"])
-        await self._send(
-            ctx,
+        await ctx.send(
             view=NotifyView(
                 "## Twitch notifications",
                 f"Following **{name}** (ID: `{follow_id}`).",
@@ -871,27 +718,15 @@ class Notify(Cog):
         async with ctx.typing(ephemeral=ctx.interaction is not None):
             await self._add_twitch(ctx, channel)
 
-    @notify_add_twitch.autocomplete("channel")
-    async def notify_add_twitch_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return await self._twitch_search_choices(interaction, current)
-
     @notify.command(name="twitch")
     @app_commands.describe(channel="Twitch channel name or Twitch URL.")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def notify_twitch(self, ctx: Context, *, channel: str) -> None:
-        """Follow a Twitch channel (shorthand for ``notify add twitch``)."""
+        """Get alerts when a Twitch channel goes live."""
 
         async with ctx.typing(ephemeral=ctx.interaction is not None):
             await self._add_twitch(ctx, channel)
-
-    @notify_twitch.autocomplete("channel")
-    async def notify_twitch_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return await self._twitch_search_choices(interaction, current)
 
     async def _add_anime(self, ctx: Context, anime: str) -> None:
         """Resolve and persist one AniList anime follow."""
@@ -992,8 +827,7 @@ class Notify(Cog):
             )
         except ValueError as error:
             raise commands.BadArgument(str(error)) from error
-        await self._send(
-            ctx,
+        await ctx.send(
             view=NotifyView(
                 "## Anime notifications",
                 f"Following **{discord.utils.escape_markdown(title)}** "
@@ -1014,32 +848,20 @@ class Notify(Cog):
         async with ctx.typing(ephemeral=ctx.interaction is not None):
             await self._add_anime(ctx, anime)
 
-    @notify_add_anime.autocomplete("anime")
-    async def notify_add_anime_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return await self._anime_search_choices(interaction, current)
-
     @notify.command(name="anime", extras={"required_permissions": ("manage_guild",)})
     @app_commands.describe(anime="Anime title, @title, or AniList anime URL.")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def notify_anime(self, ctx: Context, *, anime: str) -> None:
-        """Follow an anime (shorthand for ``notify add anime``)."""
+        """Get alerts for new episodes or release dates."""
 
         async with ctx.typing(ephemeral=ctx.interaction is not None):
             await self._add_anime(ctx, anime)
 
-    @notify_anime.autocomplete("anime")
-    async def notify_anime_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return await self._anime_search_choices(interaction, current)
-
     @notify.group(
         name="remove",
         aliases=("unfollow",),
-        fallback="info",
+        extras={"disable_subcommand_option": "service"}, fallback="info",
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -1047,7 +869,7 @@ class Notify(Cog):
     async def notify_remove(
         self, ctx: Context, service: Service | None = None, *, item: str | None = None
     ) -> None:
-        """Remove a Twitch or anime follow."""
+        """Stop Twitch or anime alerts."""
         if not service or not item:
             return await self._send_info(ctx)
         async with ctx.typing(ephemeral=ctx.interaction is not None):
@@ -1057,7 +879,7 @@ class Notify(Cog):
                 await self._remove_twitch(ctx, item)
 
     async def _remove_twitch(self, ctx: Context, channel: str) -> None:
-        """Stop following a Twitch channel in this scope."""
+        """Stop alerts for a Twitch channel."""
         self._require_server_admin(ctx)
         row = await self._resolve_follow(ctx, "twitch", channel)
         if row is None:
@@ -1094,8 +916,7 @@ class Notify(Cog):
                         name,
                         error,
                     )
-        await self._send(
-            ctx,
+        await ctx.send(
             view=NotifyView(
                 "## Twitch notifications",
                 f"No longer following **{name}** (ID: `{follow_id}`).",
@@ -1111,20 +932,13 @@ class Notify(Cog):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def notify_remove_twitch(self, ctx: Context, *, channel: str) -> None:
-        """Stop following a Twitch channel in this scope."""
+        """Stop alerts for a Twitch channel."""
 
         async with ctx.typing(ephemeral=ctx.interaction is not None):
             await self._remove_twitch(ctx, channel)
 
-    @notify_remove_twitch.autocomplete("channel")
-    async def notify_remove_twitch_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        """Suggest followed Twitch channels for the current server or DM."""
-        return await self._followed_twitch_choices(interaction, current)
-
     async def _remove_anime(self, ctx: Context, anime: str) -> None:
-        """Stop following an AniList anime in this scope."""
+        """Stop alerts for an anime."""
         self._require_server_admin(ctx)
         row = await self._resolve_follow(ctx, "anime", anime)
         if row is None:
@@ -1148,8 +962,7 @@ class Notify(Cog):
             removed = 0
         if not removed:
             raise commands.BadArgument(f"You are not following **{title}**.")
-        await self._send(
-            ctx,
+        await ctx.send(
             view=NotifyView(
                 "## Anime notifications",
                 f"No longer following **{discord.utils.escape_markdown(title)}** "
@@ -1166,19 +979,12 @@ class Notify(Cog):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def notify_remove_anime(self, ctx: Context, *, anime: str) -> None:
-        """Stop following an AniList anime in this scope."""
+        """Stop alerts for an anime."""
 
         async with ctx.typing(ephemeral=ctx.interaction is not None):
             await self._remove_anime(ctx, anime)
 
-    @notify_remove_anime.autocomplete("anime")
-    async def notify_remove_anime_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        """Suggest followed anime titles for the current server or DM."""
-        return await self._followed_anime_choices(interaction, current)
-
-    @notify.group(name="mention", fallback="info")
+    @notify.group(name="mention", extras={"disable_subcommand_option": "service"}, fallback="info")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(
@@ -1189,7 +995,7 @@ class Notify(Cog):
         self, ctx: Context, service: Service | None = None,
         item: str | None = None, mention: str | None = None,
     ) -> None:
-        """Set or clear mentions for a followed notification."""
+        """Choose who gets pinged for alerts."""
         if not service or not item:
             return await self._send_info(ctx)
         async with ctx.typing(ephemeral=ctx.interaction is not None):
@@ -1231,8 +1037,7 @@ class Notify(Cog):
         )
         if result.endswith(" 0"):
             raise commands.BadArgument("That notification follow was not found.")
-        await self._send(
-            ctx,
+        await ctx.send(
             view=NotifyView(
                 f"## {kind.title()} notifications",
                 (
@@ -1257,21 +1062,9 @@ class Notify(Cog):
     async def notify_mention_twitch(
         self, ctx: Context, channel: str, mention: str | None = None
     ) -> None:
-        """Configure the role or @everyone mention for a Twitch follow."""
+        """Choose who gets pinged when a Twitch channel goes live."""
         async with ctx.typing(ephemeral=ctx.interaction is not None):
             await self._set_mention(ctx, "twitch", channel, mention)
-
-    @notify_mention_twitch.autocomplete("channel")
-    async def notify_mention_twitch_channel_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return await self._followed_twitch_choices(interaction, current)
-
-    @notify_mention_twitch.autocomplete("mention")
-    async def notify_mention_twitch_role_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return self._guild_role_choices(interaction, current)
 
     @notify_mention.command(name="anime")
     @app_commands.describe(
@@ -1281,25 +1074,12 @@ class Notify(Cog):
     async def notify_mention_anime(
         self, ctx: Context, *, anime: str, mention: str | None = None
     ) -> None:
-        """Configure the role or @everyone mention for an anime follow."""
+        """Choose who gets pinged for new episodes."""
         anime, mention = _split_anime_mention(ctx, anime, mention)
         async with ctx.typing(ephemeral=ctx.interaction is not None):
             await self._set_mention(ctx, "anime", anime, mention)
 
-    @notify_mention_anime.autocomplete("mention")
-    async def notify_mention_anime_role_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return self._guild_role_choices(interaction, current)
-
-    @notify_mention_anime.autocomplete("anime")
-    async def notify_mention_anime_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        """Suggest the anime notifications available in the current scope."""
-        return await self._followed_anime_choices(interaction, current)
-
-    @notify.group(name="list", fallback="info")
+    @notify.group(name="list", extras={"disable_subcommand_option": "service"}, fallback="info")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(service="Filter by service. Leave blank to see all notifications.")
@@ -1316,28 +1096,17 @@ class Notify(Cog):
         """Return Twitch follows for the current server or DM scope."""
 
         guild_id, user_id = _scope(ctx)
-        if guild_id is not None:
-            rows = await self.bot.pool.fetch(
-                """
-                SELECT id, channel_name, announce_channel_id, last_offline_at,
-                       last_live_at, mention_role_id, mention_everyone
-                FROM notify_twitch_follows
-                WHERE guild_id = $1
-                ORDER BY lower(btrim(channel_name)), id
-                """,
-                guild_id,
-            )
-        else:
-            rows = await self.bot.pool.fetch(
-                """
-                SELECT id, channel_name, announce_channel_id, last_offline_at,
-                       last_live_at, mention_role_id, mention_everyone
-                FROM notify_twitch_follows
-                WHERE user_id = $1
-                ORDER BY lower(btrim(channel_name)), id
-                """,
-                user_id,
-            )
+        predicate, scope_id = _scope_predicate(guild_id, user_id)
+        rows = await self.bot.pool.fetch(
+            f"""
+            SELECT id, channel_name, announce_channel_id, last_offline_at,
+                   last_live_at, mention_role_id, mention_everyone
+            FROM notify_twitch_follows
+            WHERE {predicate}
+            ORDER BY lower(btrim(channel_name)), id
+            """,
+            scope_id,
+        )
         return list(rows)
 
     async def _fetch_anime_follows(self, ctx: Context) -> list[Any]:
@@ -1371,8 +1140,7 @@ class Notify(Cog):
             if ctx.guild is not None
             else "Your Notifications"
         )
-        await self._send(
-            ctx,
+        await ctx.send(
             view=NotifyListView(
                 f"## {discord.utils.escape_markdown(scope_title)}",
                 (("Twitch", twitch), ("Anime", anime)),
@@ -1387,11 +1155,10 @@ class Notify(Cog):
 
     @notify_list.command(name="twitch")
     async def notify_list_twitch(self, ctx: Context) -> None:
-        """List Twitch channels followed in this server or DM scope."""
+        """Show Twitch channels followed here."""
         async with ctx.typing(ephemeral=ctx.interaction is not None):
             rows = await self._fetch_twitch_follows(ctx)
-            await self._send(
-                ctx,
+            await ctx.send(
                 view=NotifyView(
                     "## Followed Twitch channels",
                     twitch_list_details(rows) or "No Twitch channels followed.",
@@ -1402,11 +1169,10 @@ class Notify(Cog):
 
     @notify_list.command(name="anime")
     async def notify_list_anime(self, ctx: Context) -> None:
-        """List anime followed in this server or DM scope."""
+        """Show anime followed here."""
         async with ctx.typing(ephemeral=ctx.interaction is not None):
             rows = await self._fetch_anime_follows(ctx)
-            await self._send(
-                ctx,
+            await ctx.send(
                 view=NotifyView(
                     "## Followed anime",
                     anime_list_details(rows) or "No anime followed.",
@@ -1415,7 +1181,7 @@ class Notify(Cog):
                 ephemeral=ctx.interaction is not None,
             )
 
-    @notify.group(name="channel", fallback="info")
+    @notify.group(name="channel", extras={"disable_subcommand_option": "service"}, fallback="info")
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
     @app_commands.allowed_installs(guilds=True)
@@ -1428,7 +1194,7 @@ class Notify(Cog):
         self, ctx: GuildContext, service: Service | None = None,
         item: str | None = None, channel: discord.TextChannel | None = None,
     ) -> None:
-        """Choose channels for followed Twitch channels and anime."""
+        """Choose where to send Twitch or anime alerts."""
         if not service or not item:
             return await self._send_info(ctx)
         async with ctx.typing(ephemeral=ctx.interaction is not None):
@@ -1442,10 +1208,37 @@ class Notify(Cog):
     ) -> list[app_commands.Choice[str]]:
         service = interaction.namespace.service
         if service == "anime":
-            return await self._followed_anime_choices(interaction, current)
-        if service == "twitch":
-            return await self._followed_twitch_choices(interaction, current)
-        return []
+            table, field, label = "notify_anime_follows", "title", "anime"
+        elif service == "twitch":
+            table, field, label = "notify_twitch_follows", "channel_name", "Twitch"
+        else:
+            return []
+        try:
+            if interaction.guild is None:
+                predicate, scope_id = _scope_predicate(None, interaction.user.id)
+            else:
+                predicate, scope_id = _scope_predicate(interaction.guild.id, None)
+            rows = await self.bot.pool.fetch(
+                f"SELECT id, {field} FROM {table} WHERE {predicate} "
+                f"ORDER BY lower(btrim({field})), id LIMIT 100",
+                scope_id,
+            )
+        except Exception:
+            self.bot.logger.exception(f"Notify {label} autocomplete lookup failed")
+            return []
+        needle = self._autocomplete_needle(current)
+        choices: list[app_commands.Choice[str]] = []
+        for row in rows:
+            name = str(row[field]).strip()
+            follow_id = str(row["id"])
+            if not name or (
+                needle and needle not in name.casefold() and needle not in follow_id
+            ):
+                continue
+            choices.append(
+                app_commands.Choice(name=f"{follow_id} · {name}"[:100], value=follow_id)
+            )
+        return choices[:25]
 
     async def _resolve_channel(
         self, ctx: GuildContext, value: str
@@ -1497,8 +1290,7 @@ class Notify(Cog):
                     else:
                         values = [tokens[0], " ".join(tokens[1:])]
         if not values:
-            await self._send(
-                ctx,
+            await ctx.send(
                 view=NotifyView(
                     f"## {kind.title()} notification channels",
                     "Provide a channel and a followed name.",
@@ -1539,8 +1331,7 @@ class Notify(Cog):
                     if kind == "twitch"
                     else anime_list_details(rows)
                 )
-                await self._send(
-                    ctx,
+                await ctx.send(
                     view=NotifyView(
                         f"## {kind.title()} notifications in {candidate_channel.mention}",
                         details or "No follows are configured in that channel.",
@@ -1589,8 +1380,7 @@ class Notify(Cog):
         )
         if result.endswith(" 0"):
             raise commands.BadArgument("That followed notification no longer exists.")
-        await self._send(
-            ctx,
+        await ctx.send(
             view=NotifyView(
                 f"## {kind.title()} notifications",
                 f"{display_name} (ID: `{follow_id}`) will now notify in "
@@ -1614,21 +1404,9 @@ class Notify(Cog):
         *,
         twitch: str | None = None,
     ) -> None:
-        """Route a followed Twitch channel to a server text channel."""
+        """Choose where to send alerts for a Twitch channel."""
         async with ctx.typing(ephemeral=ctx.interaction is not None):
             await self._channel_for(ctx, "twitch", channel, twitch)
-
-    @notify_channel_twitch.autocomplete("channel")
-    async def notify_channel_twitch_channel_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return self._guild_channel_choices(interaction, current)
-
-    @notify_channel_twitch.autocomplete("twitch")
-    async def notify_channel_twitch_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return await self._followed_twitch_choices(interaction, current)
 
     @notify_channel.command(name="anime")
     @commands.guild_only()
@@ -1640,18 +1418,6 @@ class Notify(Cog):
     async def notify_channel_anime(
         self, ctx: GuildContext, channel: str | None = None, *, anime: str | None = None
     ) -> None:
-        """Route a followed anime to a server text channel."""
+        """Choose where to send alerts for an anime."""
         async with ctx.typing(ephemeral=ctx.interaction is not None):
             await self._channel_for(ctx, "anime", channel, anime)
-
-    @notify_channel_anime.autocomplete("channel")
-    async def notify_channel_anime_channel_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return self._guild_channel_choices(interaction, current)
-
-    @notify_channel_anime.autocomplete("anime")
-    async def notify_channel_anime_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return await self._followed_anime_choices(interaction, current)

@@ -15,8 +15,6 @@ from typing import Any
 import discord
 from discord.ext import commands
 
-from utils.channel_permissions import require_channel_access
-
 from utils.anilist import (
     anilist_airing_datetime,
     anilist_datetime,
@@ -28,6 +26,8 @@ from utils.anilist import (
     normalize_anilist_title,
     select_anilist_media,
 )
+from utils.channel_permissions import require_channel_access
+from utils.regexes import TWITCH_CHANNEL_RE, TWITCH_URL_RE
 
 
 def require_notification_access(
@@ -122,11 +122,6 @@ async def save_twitch_follow(
             )
 
 
-TWITCH_CHANNEL_RE = re.compile(r"^[A-Za-z0-9_]{1,25}$")
-TWITCH_URL_RE = re.compile(
-    r"https?://(?:www\.)?twitch\.tv/(?P<name>[A-Za-z0-9_]{1,25})(?:[/?#].*)?$",
-    re.IGNORECASE,
-)
 ANILIST_MEDIA_URL_RE = re.compile(
     r"https?://(?:www\.)?anilist\.co/(?P<kind>anime|manga)/(?P<id>[0-9]+)(?:[/?#].*)?$",
     re.IGNORECASE,
@@ -135,71 +130,45 @@ ANILIST_MEDIA_URL_RE = re.compile(
 # Notification lookups need the banner and external links in addition to the
 # fields used by the regular anime command.  Keeping this query here avoids
 # coupling settings to the presentation query in ``extensions.anime``.
-ANILIST_NOTIFY_QUERY = """
-query ($search: String!, $type: MediaType!) {
-  Page(perPage: 10) {
-    media(search: $search, type: $type, sort: SEARCH_MATCH) {
-      id
-      type
-      status
-      siteUrl
-      title { userPreferred english romaji native }
-      bannerImage
-      coverImage { extraLarge }
-      startDate { year month day }
-      endDate { year month day }
-      nextAiringEpisode { airingAt episode }
-      externalLinks { site url }
-      relations {
-        edges {
-          relationType
-          node {
-            id
-            type
-            status
-            siteUrl
-            title { userPreferred english romaji native }
-            startDate { year month day }
-            endDate { year month day }
-            nextAiringEpisode { airingAt episode }
-          }
-        }
+_NOTIFY_MEDIA_FIELDS = """
+  id
+  type
+  status
+  siteUrl
+  title { userPreferred english romaji native }
+  bannerImage
+  coverImage { extraLarge }
+  startDate { year month day }
+  endDate { year month day }
+  nextAiringEpisode { airingAt episode }
+  externalLinks { site url }
+  relations {
+    edges {
+      relationType
+      node {
+        id
+        type
+        status
+        siteUrl
+        title { userPreferred english romaji native }
+        startDate { year month day }
+        endDate { year month day }
+        nextAiringEpisode { airingAt episode }
       }
     }
   }
-}
 """
-ANILIST_NOTIFY_BY_ID_QUERY = """
-query ($id: Int!) {
-  Media(id: $id) {
-    id
-    type
-    status
-    siteUrl
-    title { userPreferred english romaji native }
-    bannerImage
-    coverImage { extraLarge }
-    startDate { year month day }
-    endDate { year month day }
-    nextAiringEpisode { airingAt episode }
-    externalLinks { site url }
-    relations {
-      edges {
-        relationType
-        node {
-          id
-          type
-          status
-          siteUrl
-          title { userPreferred english romaji native }
-          startDate { year month day }
-          endDate { year month day }
-          nextAiringEpisode { airingAt episode }
-        }
-      }
-    }
-  }
-}
+ANILIST_NOTIFY_QUERY = f"""
+query ($search: String!, $type: MediaType!) {{
+  Page(perPage: 10) {{
+    media(search: $search, type: $type, sort: SEARCH_MATCH) {{ {_NOTIFY_MEDIA_FIELDS} }}
+  }}
+}}
+"""
+ANILIST_NOTIFY_BY_ID_QUERY = f"""
+query ($id: Int!) {{
+  Media(id: $id) {{ {_NOTIFY_MEDIA_FIELDS} }}
+}}
 """
 # Autocomplete runs while a user is typing, so keep this query deliberately
 # small.  The full notification query above includes relations and external
@@ -215,39 +184,12 @@ query ($search: String!) {
   }
 }
 """
-ANILIST_NOTIFY_BATCH_QUERY = """
-query ($ids: [Int!]!) {
-  Page(perPage: 50) {
-    media(id_in: $ids, type: ANIME) {
-      id
-      type
-      status
-      siteUrl
-      title { userPreferred english romaji native }
-      bannerImage
-      coverImage { extraLarge }
-      startDate { year month day }
-      endDate { year month day }
-      nextAiringEpisode { airingAt episode }
-      externalLinks { site url }
-      relations {
-        edges {
-          relationType
-          node {
-            id
-            type
-            status
-            siteUrl
-            title { userPreferred english romaji native }
-            startDate { year month day }
-            endDate { year month day }
-            nextAiringEpisode { airingAt episode }
-          }
-        }
-      }
-    }
-  }
-}
+ANILIST_NOTIFY_BATCH_QUERY = f"""
+query ($ids: [Int!]!) {{
+  Page(perPage: 50) {{
+    media(id_in: $ids, type: ANIME) {{ {_NOTIFY_MEDIA_FIELDS} }}
+  }}
+}}
 """
 
 
@@ -302,6 +244,18 @@ def media_external_link(media: dict[str, Any], site: str) -> str | None:
         if str(link.get("site") or "").casefold() == needle:
             url = link.get("url")
             if isinstance(url, str) and url.startswith(("http://", "https://")):
+                return url
+    return None
+
+
+def media_crunchyroll_link(media: dict[str, Any]) -> str | None:
+    # AniList may append a region or other qualifier to the provider name.
+    for link in media.get("externalLinks") or []:
+        if not isinstance(link, dict):
+            continue
+        if str(link.get("site") or "").casefold().startswith("crunchyroll"):
+            url = str(link.get("url") or "")
+            if url.startswith(("http://", "https://")):
                 return url
     return None
 
@@ -514,6 +468,7 @@ __all__ = [
     "anilist_successors",
     "anime_list_details",
     "latest_anilist_successor",
+    "media_crunchyroll_link",
     "media_external_link",
     "media_title",
     "mention_text",
@@ -585,20 +540,7 @@ async def save_anime_follow(
                 media.get("bannerImage")
                 or (media.get("coverImage") or {}).get("extraLarge"),
                 media_external_link(media, "Official Site"),
-                next(
-                    (
-                        str(link.get("url"))
-                        for link in (media.get("externalLinks") or [])
-                        if isinstance(link, dict)
-                        and str(link.get("site") or "")
-                        .casefold()
-                        .startswith("crunchyroll")
-                        and str(link.get("url") or "").startswith(
-                            ("http://", "https://")
-                        )
-                    ),
-                    None,
-                ),
+                media_crunchyroll_link(media),
                 channel_id,
                 release,
                 next_airing,

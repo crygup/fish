@@ -6,14 +6,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import discord
-from discord import app_commands
 from discord.ext import commands
 
 from core import Cog, is_operational_guild
-from core.handoff import is_legacy_instance
 
 if TYPE_CHECKING:
-    from core import Fishie
     from extensions.context import GuildContext
 
 
@@ -24,11 +21,9 @@ SNIPE_CACHE_LIMIT = 5_000
 @dataclass(frozen=True, slots=True)
 class CachedMessage:
     guild_id: int
-    channel_id: int
     message_id: int
     author_id: int
     author_name: str
-    author_avatar_url: str | None
     content: str
     attachment_urls: tuple[str, ...]
     created_at: datetime.datetime
@@ -73,22 +68,19 @@ class Snipe(Cog):
             created_at = created_at.replace(tzinfo=datetime.timezone.utc)
         return CachedMessage(
             guild_id=message.guild.id,
-            channel_id=message.channel.id,
             message_id=message.id,
             author_id=author.id,
             author_name=str(author),
-            author_avatar_url=getattr(author.display_avatar, "url", None),
             content=message.content,
             attachment_urls=tuple(attachment.url for attachment in message.attachments),
             created_at=created_at,
         )
 
-    def _prune_snipe_cache(self, *, force: bool = False) -> None:
+    def _prune_snipe_cache(self) -> None:
         now = time.monotonic()
         wall_now = time.time()
         if (
-            not force
-            and now - self._snipe_last_prune < 30
+            now - self._snipe_last_prune < 30
             and len(self._snipe_messages) <= SNIPE_CACHE_LIMIT
         ):
             return
@@ -229,6 +221,16 @@ class Snipe(Cog):
             )
             return
         channel_id = target_channel.id
+        if channel_id != ctx.channel.id:
+            await ctx.send("Run this command in the channel you want to check.")
+            return
+        cache = self.bot.db_cache
+        if not (
+            cache.guild_tracking_enabled(guild_id, "snipe")
+            and cache.guild_history_is_public(guild_id)
+        ):
+            await ctx.send("Message history isn't public in this server.")
+            return
         if edited:
             if guild_id not in self._editsnipe_enabled_guilds:
                 await ctx.send("Edited-message sniping is disabled for this server.")
@@ -238,7 +240,9 @@ class Snipe(Cog):
                 await ctx.send("There are no recently edited messages to show.")
                 return
             before, after, _ = stored
-            if self._author_opted_out(after.author_id):
+            if self._author_opted_out(
+                after.author_id
+            ) or not cache.user_history_is_public(after.author_id):
                 await ctx.send("There are no recently edited messages to show.")
                 return
             description = (
@@ -262,7 +266,9 @@ class Snipe(Cog):
                 await ctx.send("There are no recently deleted messages to show.")
                 return
             message, _ = stored
-            if self._author_opted_out(message.author_id):
+            if self._author_opted_out(
+                message.author_id
+            ) or not cache.user_history_is_public(message.author_id):
                 await ctx.send("There are no recently deleted messages to show.")
                 return
             view = self._message_view(
@@ -278,7 +284,7 @@ class Snipe(Cog):
 
     @commands.Cog.listener("on_message")
     async def snipe_message(self, message: discord.Message) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         guild = message.guild
         if (
@@ -297,7 +303,7 @@ class Snipe(Cog):
     async def snipe_message_edit(
         self, before: discord.Message, after: discord.Message
     ) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         guild = before.guild or after.guild
         if (
@@ -331,7 +337,7 @@ class Snipe(Cog):
     async def snipe_message_delete(
         self, payload: discord.RawMessageDeleteEvent
     ) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(payload):
             return
@@ -356,7 +362,7 @@ class Snipe(Cog):
     async def snipe_bulk_message_delete(
         self, payload: discord.RawBulkMessageDeleteEvent
     ) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(payload):
             return
@@ -385,11 +391,6 @@ class Snipe(Cog):
 
     @commands.hybrid_group(name="snipe", fallback="show", with_app_command=False)
     @commands.guild_only()
-    @app_commands.allowed_installs(guilds=True)
-    @app_commands.allowed_contexts(guilds=True)
-    @app_commands.describe(
-        channel="The channel to snipe in. Defaults to the current channel."
-    )
     async def snipe(
         self,
         ctx: GuildContext,
@@ -401,8 +402,6 @@ class Snipe(Cog):
     @snipe.command(name="enable", with_app_command=False)
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
-    @app_commands.allowed_installs(guilds=True)
-    @app_commands.allowed_contexts(guilds=True)
     async def snipe_enable(self, ctx: GuildContext) -> None:
         """Enable deleted-message sniping for this server."""
         await self._set_snipe_enabled(ctx, kind="snipe", enabled=True)
@@ -410,8 +409,6 @@ class Snipe(Cog):
     @snipe.command(name="disable", with_app_command=False)
     @commands.guild_only()
     @commands.has_guild_permissions(manage_guild=True)
-    @app_commands.allowed_installs(guilds=True)
-    @app_commands.allowed_contexts(guilds=True)
     async def snipe_disable(self, ctx: GuildContext) -> None:
         """Disable deleted-message sniping for this server."""
         await self._set_snipe_enabled(ctx, kind="snipe", enabled=False)
@@ -423,11 +420,6 @@ class Snipe(Cog):
         with_app_command=False,
     )
     @commands.guild_only()
-    @app_commands.allowed_installs(guilds=True)
-    @app_commands.allowed_contexts(guilds=True)
-    @app_commands.describe(
-        channel="The channel to snipe in. Defaults to the current channel."
-    )
     async def editsnipe(
         self,
         ctx: GuildContext,
@@ -438,8 +430,6 @@ class Snipe(Cog):
 
     @editsnipe.command(name="enable", with_app_command=False)
     @commands.guild_only()
-    @app_commands.allowed_installs(guilds=True)
-    @app_commands.allowed_contexts(guilds=True)
     @commands.has_guild_permissions(manage_guild=True)
     async def editsnipe_enable(self, ctx: GuildContext) -> None:
         """Enable edited-message sniping for this server."""
@@ -447,8 +437,6 @@ class Snipe(Cog):
 
     @editsnipe.command(name="disable", with_app_command=False)
     @commands.guild_only()
-    @app_commands.allowed_installs(guilds=True)
-    @app_commands.allowed_contexts(guilds=True)
     @commands.has_guild_permissions(manage_guild=True)
     async def editsnipe_disable(self, ctx: GuildContext) -> None:
         """Disable edited-message sniping for this server."""

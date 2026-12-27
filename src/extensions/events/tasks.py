@@ -15,7 +15,6 @@ import discord
 from discord.ext import commands, tasks
 
 from core import Cog, is_operational_guild
-from core.handoff import is_legacy_instance
 from utils.anilist import (
     anilist_notification_schedule,
     anilist_temporarily_unavailable,
@@ -36,18 +35,6 @@ def hourly_post_media_kind(filename: object) -> str:
 
     value = str(filename or "").casefold()
     return "gif" if value.rsplit("?", 1)[0].endswith(".gif") else "image"
-
-
-def hourly_post_kind_enabled(
-    kind: str, *, images: bool, gifs: bool, videos: bool
-) -> bool:
-    """Check whether a configured media kind is enabled for a guild."""
-
-    return {
-        "image": images,
-        "gif": gifs,
-        "video": videos,
-    }.get(kind, False)
 
 
 TWITCH_EVENTSUB_CALLBACK = "https://api.crygup.com/fishie/twitch/eventsub"
@@ -156,76 +143,51 @@ class Tasks(Cog):
         return token
 
     async def _get_twitch_user(self, channel_name: str) -> dict[str, Any] | None:
-        token = await self._get_twitch_access_token()
-        if not token:
-            return None
-
-        try:
-            async with self.bot.session.get(
-                "https://api.twitch.tv/helix/users",
-                headers={
-                    "Client-ID": self.bot.config["keys"]["twitch_id"],
-                    "Authorization": f"Bearer {token}",
-                },
-                params={"login": channel_name},
-            ) as response:
-                data = await response.json(content_type=None)
-        except Exception as error:
-            self.bot.logger.warning(
-                "Could not resolve Twitch channel %s: %s", channel_name, error
-            )
-            return None
-
-        if response.status != 200 or not isinstance(data, dict):
-            self.bot.logger.warning(
-                "Twitch user lookup failed for %s with status %s",
-                channel_name,
-                response.status,
-            )
-            return None
-
-        users = data.get("data")
-        if not isinstance(users, list) or not users:
-            return None
-        user = users[0]
-        return user if isinstance(user, dict) else None
+        return await self._twitch_lookup("user", "login", channel_name)
 
     async def _get_twitch_stream(self, broadcaster_id: str) -> dict[str, Any] | None:
+        return await self._twitch_lookup("stream", "user_id", broadcaster_id)
+
+    async def _twitch_lookup(
+        self, kind: str, query: str, value: str
+    ) -> dict[str, Any] | None:
         token = await self._get_twitch_access_token()
         if not token:
             return None
 
         try:
             async with self.bot.session.get(
-                "https://api.twitch.tv/helix/streams",
+                f"https://api.twitch.tv/helix/{kind}s",
                 headers={
                     "Client-ID": self.bot.config["keys"]["twitch_id"],
                     "Authorization": f"Bearer {token}",
                 },
-                params={"user_id": broadcaster_id},
+                params={query: value},
             ) as response:
                 data = await response.json(content_type=None)
         except Exception as error:
             self.bot.logger.warning(
-                "Could not fetch Twitch stream details for %s: %s",
-                broadcaster_id,
+                "Could not resolve Twitch channel %s: %s"
+                if kind == "user"
+                else "Could not fetch Twitch stream details for %s: %s",
+                value,
                 error,
             )
             return None
 
         if response.status != 200 or not isinstance(data, dict):
             self.bot.logger.warning(
-                "Twitch stream lookup failed for %s with status %s",
-                broadcaster_id,
+                "Twitch %s lookup failed for %s with status %s",
+                kind,
+                value,
                 response.status,
             )
             return None
 
-        streams = data.get("data")
-        if not isinstance(streams, list) or not streams:
+        results = data.get("data")
+        if not isinstance(results, list) or not results:
             return None
-        stream = streams[0]
-        return stream if isinstance(stream, dict) else None
+        return results[0] if isinstance(results[0], dict) else None
 
     async def ensure_twitch_eventsub_subscription(self, broadcaster_id: str) -> bool:
         secret = self._twitch_eventsub_secret()
@@ -258,15 +220,7 @@ class Tasks(Cog):
         # instead of being submitted a second time and reported as a 409.
         existing = await self._find_twitch_eventsub_subscription(token, broadcaster_id)
         if existing is not None:
-            await self.bot.pool.execute(
-                "UPDATE twitch_eventsub_subscriptions "
-                "SET subscription_id = $2, status = $3, updated_at = now() "
-                "WHERE broadcaster_id = $1",
-                broadcaster_id,
-                existing["id"],
-                existing.get("status", "enabled"),
-            )
-            return True
+            return await self._adopt_twitch_subscription(broadcaster_id, existing)
 
         payload = {
             "type": "stream.online",
@@ -308,15 +262,9 @@ class Tasks(Cog):
                     token, broadcaster_id
                 )
                 if existing is not None:
-                    await self.bot.pool.execute(
-                        "UPDATE twitch_eventsub_subscriptions "
-                        "SET subscription_id = $2, status = $3, updated_at = now() "
-                        "WHERE broadcaster_id = $1",
-                        broadcaster_id,
-                        existing["id"],
-                        existing.get("status", "enabled"),
+                    return await self._adopt_twitch_subscription(
+                        broadcaster_id, existing
                     )
-                    return True
             await self.bot.pool.execute(
                 "UPDATE twitch_eventsub_subscriptions SET status = 'failed', "
                 "updated_at = now() WHERE broadcaster_id = $1",
@@ -333,6 +281,11 @@ class Tasks(Cog):
         subscription = subscriptions[0]
         if not isinstance(subscription, dict):
             return False
+        return await self._adopt_twitch_subscription(broadcaster_id, subscription)
+
+    async def _adopt_twitch_subscription(
+        self, broadcaster_id: str, subscription: dict[str, Any]
+    ) -> bool:
         await self.bot.pool.execute(
             "UPDATE twitch_eventsub_subscriptions SET subscription_id = $2, "
             "status = $3, updated_at = now() WHERE broadcaster_id = $1",
@@ -924,7 +877,11 @@ class Tasks(Cog):
     async def check_notify_anime(self) -> None:
         """Refresh AniList follows daily and deliver due episodes/releases."""
 
-        from extensions.settings.notify import media_external_link, media_title
+        from extensions.settings.notify import (
+            media_crunchyroll_link,
+            media_external_link,
+            media_title,
+        )
 
         rows = await self.bot.pool.fetch("SELECT * FROM notify_anime_follows")
         rows = [row for row in rows if not is_operational_guild(row.get("guild_id"))]
@@ -957,17 +914,6 @@ class Tasks(Cog):
             airing, episode, release = anilist_notification_schedule(
                 media, now, include_due=True
             )
-            links = media.get("externalLinks") or []
-            crunchyroll = next(
-                (
-                    str(link.get("url"))
-                    for link in links
-                    if isinstance(link, dict)
-                    and str(link.get("site") or "").casefold().startswith("crunchyroll")
-                    and str(link.get("url") or "").startswith(("http://", "https://"))
-                ),
-                None,
-            )
             await self.bot.pool.execute(
                 """
                 UPDATE notify_anime_follows
@@ -983,7 +929,7 @@ class Tasks(Cog):
                 media.get("bannerImage")
                 or (media.get("coverImage") or {}).get("extraLarge"),
                 media_external_link(media, "Official Site"),
-                crunchyroll,
+                media_crunchyroll_link(media),
                 release,
                 airing,
                 episode,
@@ -1297,13 +1243,10 @@ class Tasks(Cog):
             or cache.hourly_post_next_at[guild_id] <= now
         ]
         sent = 0
-        for record in rows:
-            settings = record
+        for settings in rows:
             try:
                 item = await self._hourly_post_media(settings)
-                if item is not None and await self._send_hourly_post(
-                    settings, dict(item)
-                ):
+                if item is not None and await self._send_hourly_post(settings, item):
                     interval = cache.hourly_post_intervals.get(settings["guild_id"], 60)
                     next_post_at = discord.utils.utcnow() + timedelta(minutes=interval)
                     await self.bot.pool.execute(
@@ -1314,8 +1257,6 @@ class Tasks(Cog):
                     )
                     cache.set_hourly_post_next_at(settings["guild_id"], next_post_at)
                     sent += 1
-            except asyncio.CancelledError:
-                raise
             except Exception:
                 self.bot.logger.exception(
                     "Hourly-post delivery failed for guild %s",
@@ -1327,14 +1268,8 @@ class Tasks(Cog):
     async def set_key_task(self):
         try:
             await self.set_spotify_key()
-        except asyncio.CancelledError:
-            raise
         except Exception as error:
             self.bot.logger.warning("Could not refresh Spotify client token: %s", error)
-
-    @set_key_task.before_loop
-    async def before_set_key_task(self):
-        await self.bot.wait_until_ready()
 
     async def cleanup_status_history(self) -> int:
         result = await self.bot.pool.execute("""
@@ -1365,10 +1300,6 @@ class Tasks(Cog):
                     deleted,
                 )
 
-    @status_history_cleanup_task.before_loop
-    async def before_status_history_cleanup_task(self) -> None:
-        await self.bot.wait_until_ready()
-
     async def cog_unload(self):
         self.set_key_task.cancel()
         self.delete_videos_task.cancel()
@@ -1385,7 +1316,7 @@ class Tasks(Cog):
         # run durable schedulers that could deliver duplicate notifications,
         # hourly posts, or cleanup work.  Testing and replacement instances
         # retain the historical scheduler behavior.
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             self.bot.logger.info(
                 "Skipping shared event schedulers on legacy bot instance"
             )
@@ -1412,57 +1343,41 @@ class Tasks(Cog):
         except Exception as error:
             self.bot.logger.warning("Twitch EventSub sync failed: %s", error)
 
-    @twitch_eventsub_sync_task.before_loop
-    async def before_twitch_eventsub_sync_task(self):
-        await self.bot.wait_until_ready()
-
     @tasks.loop(seconds=30.0)
     async def twitch_event_inbox_task(self):
         for _ in range(25):
             if not await self.process_twitch_event_message():
                 break
 
-    @twitch_event_inbox_task.before_loop
-    async def before_twitch_event_inbox_task(self):
-        await self.bot.wait_until_ready()
-
     @tasks.loop(minutes=5.0)
     async def notify_twitch_task(self):
         try:
             await self.check_notify_twitch()
-        except asyncio.CancelledError:
-            raise
         except Exception:
             self.bot.logger.exception("Notify Twitch scheduler failed")
-
-    @notify_twitch_task.before_loop
-    async def before_notify_twitch_task(self):
-        await self.bot.wait_until_ready()
 
     @tasks.loop(minutes=10.0)
     async def notify_anime_task(self):
         try:
             await self.check_notify_anime()
-        except asyncio.CancelledError:
-            raise
         except Exception:
             self.bot.logger.exception("Notify anime scheduler failed")
-
-    @notify_anime_task.before_loop
-    async def before_notify_anime_task(self):
-        await self.bot.wait_until_ready()
 
     @tasks.loop(minutes=1.0)
     async def hourly_posts_task(self):
         try:
             await self.publish_hourly_posts()
-        except asyncio.CancelledError:
-            raise
         except Exception:
             # A missing migration or a transient database outage should not
             # stop the rest of the event scheduler.  The next pass will retry.
             self.bot.logger.exception("Hourly-post scheduler failed")
 
+    @set_key_task.before_loop
+    @status_history_cleanup_task.before_loop
+    @twitch_eventsub_sync_task.before_loop
+    @twitch_event_inbox_task.before_loop
+    @notify_twitch_task.before_loop
+    @notify_anime_task.before_loop
     @hourly_posts_task.before_loop
-    async def before_hourly_posts_task(self):
+    async def _wait_until_ready(self) -> None:
         await self.bot.wait_until_ready()

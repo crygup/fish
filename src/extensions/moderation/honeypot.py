@@ -8,8 +8,7 @@ import discord
 from discord.ext import commands
 
 from core import Cog, is_operational_guild
-from core.handoff import is_legacy_instance
-from core.honeypots import (
+from services.honeypots import (
     HoneypotChannel,
     HoneypotError,
     Warning,
@@ -497,9 +496,7 @@ class Honeypot(Cog):
 
     @commands.Cog.listener("on_guild_channel_delete")
     async def honeypot_channel_deleted(self, channel: discord.abc.GuildChannel) -> None:
-        if is_legacy_instance(
-            self.bot
-        ) or channel.id not in self.bot.cached_honeypots.get(channel.guild.id, ()):
+        if self.bot.is_legacy_bot or channel.id not in self.bot.cached_honeypots.get(channel.guild.id, ()):
             return
         await self.bot.pool.execute(
             "DELETE FROM honeypot_channels WHERE guild_id=$1 AND channel_id=$2",
@@ -511,7 +508,7 @@ class Honeypot(Cog):
     @commands.Cog.listener("on_message")
     async def honeypot_on_message(self, message: discord.Message) -> None:
         if (
-            is_legacy_instance(self.bot)
+            self.bot.is_legacy_bot
             or not message.guild
             or is_operational_guild(message)
             or message.author.bot

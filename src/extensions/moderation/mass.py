@@ -5,21 +5,34 @@ import datetime
 import re
 import shlex
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterable, cast
+from typing import TYPE_CHECKING, cast
+from uuid import uuid4
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from core import Cog
-from core.views import AuthorView
 from utils import time as time_utils
+from utils.formats import plural
+from utils.views import AuthorView
 
 if TYPE_CHECKING:
     from extensions.context import GuildContext
 
 
 MassTarget = discord.Member | discord.User
+
+_STATUS_FLAGS = ("online", "offline", "dnd", "idle")
+_MEMBER_FLAGS = (
+    "joined",
+    "display_contains",
+    "nick_contains",
+    "role",
+    "noroles",
+    "timedout",
+    *_STATUS_FLAGS,
+)
 
 MASS_ACTION_PERMISSIONS: dict[str, str] = {
     "ban": "ban_members",
@@ -29,32 +42,24 @@ MASS_ACTION_PERMISSIONS: dict[str, str] = {
     "kick": "kick_members",
 }
 
-MASS_USAGE = (
-    "[-bot/-bots] [-created <duration>] [-joined <duration>] "
-    "[-nopfp/-no_pfp] "
-    "[-username_contains <text>] [-display_contains <text>] "
-    "[-nick_contains <text>] [-count <int>] [-role <role>] [-noroles] "
-    "[-timedout] [-online] [-offline] [-dnd] [-idle] "
-    "[-before <id>] [-after <id>] [-users <mentions/ids...>]"
+MASS_USAGE = "[filters]"
+MASS_UNBAN_FLAGS = (
+    "-users  Mentions or IDs, separated by spaces",
+    "-username_contains  Part of a username",
+    "-created  Account age, e.g. 7d or less",
+    "-bot/-bots  Bots only",
+    "-nopfp/-no_pfp  No profile picture",
+    "-before/-after  User IDs below or above this ID",
+    "-count  Maximum matches",
 )
-
-MASS_FLAGS_HELP = """
-        -# -bot/-bots        Only match bot accounts.
-        -# -created          Only match accounts created within a duration, such as 7d.
-        -# -joined           Only match members who joined within a duration, such as 7d.
-        -# -nopfp/-no_pfp    Only match accounts without a profile picture.
-        -# -username_contains Match part of a username.
-        -# -display_contains  Match part of a display name.
-        -# -nick_contains     Match part of a server nickname.
-        -# -count             Stop after this many matches.
-        -# -role              Only match members with this role.
-        -# -noroles           Only match members with no extra roles.
-        -# -timedout          Only match members who are timed out.
-        -# -online/-offline   Match the corresponding presence status.
-        -# -dnd/-idle         Match the corresponding presence status.
-        -# -before/-after     Match IDs before or after this Discord snowflake.
-        -# -users              Only match the listed mentions or user IDs.
-        """
+MASS_FLAGS = MASS_UNBAN_FLAGS + (
+    "-joined  Joined recently, e.g. 7d",
+    "-display_contains  Part of a display name",
+    "-nick_contains  Part of a nickname",
+    "-role / -noroles  Has a role you specify, or no roles",
+    "-timedout  Timed out",
+    "-online / -offline / -dnd / -idle  Status",
+)
 
 
 def _member_can_manage_mass(
@@ -79,9 +84,10 @@ def _member_can_manage_mass(
     )
 
 
-def _can_manage_mass(ctx: GuildContext) -> bool:
+def _can_manage_mass(ctx: GuildContext, author: discord.Member | None = None) -> bool:
     guild = ctx.guild
-    author = ctx.author
+    if author is None:
+        author = ctx.author
     if guild is None or not isinstance(author, discord.Member):
         return False
     configs = getattr(ctx.cog, "_protection_configs", {})
@@ -118,19 +124,19 @@ class MassFlags(commands.FlagConverter, delimiter=" ", prefix="-"):
     """Filters shared by the mass moderation commands."""
 
     bot: bool = commands.flag(
-        default=False, description="Only match bot accounts.", aliases=["bots"]
+        default=False, description="Bots only.", aliases=["bots"]
     )
     created: str | None = commands.flag(
         default=None,
-        description="Only match accounts created within this duration, such as 7d.",
+        description="Accounts created in the last 7d, 24h, etc.",
     )
     joined: str | None = commands.flag(
         default=None,
-        description="Only match members who joined within this duration, such as 7d.",
+        description="Members who joined in the last 7d, 24h, etc.",
     )
     nopfp: bool = commands.flag(
         default=False,
-        description="Only match accounts without a profile picture.",
+        description="Users without a profile picture.",
         aliases=["no_pfp"],
     )
     username_contains: str | None = commands.flag(
@@ -143,45 +149,45 @@ class MassFlags(commands.FlagConverter, delimiter=" ", prefix="-"):
         default=None, description="Match part of a server nickname."
     )
     count: int | None = commands.flag(
-        default=None, description="Maximum number of matching users to change."
+        default=None, description="Maximum number of matches."
     )
     role: discord.Role | None = commands.flag(
-        default=None, description="Only match members who have this role."
+        default=None, description="Members with this role."
     )
     noroles: bool = commands.flag(
-        default=False, description="Only match members with no extra roles."
+        default=False, description="Members with no extra roles."
     )
     timedout: bool = commands.flag(
-        default=False, description="Only match members who are timed out."
+        default=False, description="Members who are timed out."
     )
     online: bool = commands.flag(
-        default=False, description="Only match members whose status is online."
+        default=False, description="Online members."
     )
     offline: bool = commands.flag(
-        default=False, description="Only match members whose status is offline."
+        default=False, description="Offline members."
     )
     dnd: bool = commands.flag(
-        default=False, description="Only match members whose status is do not disturb."
+        default=False, description="Members on Do Not Disturb."
     )
     idle: bool = commands.flag(
-        default=False, description="Only match members whose status is idle."
+        default=False, description="Idle members."
     )
     before: int | None = commands.flag(
-        default=None, description="Only match IDs before this Discord snowflake."
+        default=None, description="User IDs below this ID."
     )
     after: int | None = commands.flag(
-        default=None, description="Only match IDs after this Discord snowflake."
+        default=None, description="User IDs above this ID."
     )
     users: str | None = commands.flag(
         default=None,
-        description="Only match these users. Separate mentions or IDs with spaces.",
+        description="User mentions or IDs, separated by spaces.",
     )
 
     @classmethod
     def parse_flags(cls, argument: str, *, ignore_extra: bool = True):
         # FlagConverter normally expects a value after boolean flags. Move bare
         # booleans to the end so `-bot -online` works naturally in text commands.
-        boolean_flags = "bot|bots|nopfp|no_pfp|noroles|timedout|online|offline|dnd|idle"
+        boolean_flags = "bot|bots|nopfp|no_pfp|noroles|timedout|" + "|".join(_STATUS_FLAGS)
         bare_boolean = (
             rf"(?<!\S)--?(?P<flag>{boolean_flags})" rf"(?=\s*(?:--?\w+(?=\s|$)|$))"
         )
@@ -200,14 +206,34 @@ class MassFlags(commands.FlagConverter, delimiter=" ", prefix="-"):
         }
 
 
-@dataclass(slots=True)
-class MassChange:
-    target: MassTarget
+@dataclass(slots=True, frozen=True)
+class MassFilters:
+    flags: MassFlags
+    created_age: float | None
+    joined_age: float | None
+    selected_user_ids: set[int] | None
+    statuses: set[discord.Status]
+
+
+@dataclass(slots=True, frozen=True)
+class MassPreview:
+    user_id: int
+    joined_at: datetime.datetime | None = None
     previous_nick: str | None = None
+    ban_reason: str | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class MassChange:
+    preview: MassPreview
+    reason: str
+    applied_nick: str | None
 
 
 def _mass_reason(ctx: GuildContext, action: str, *, undo: bool = False) -> str:
     suffix = " undo" if undo else ""
+    if not undo and action in {"ban", "unban"}:
+        suffix = f" [{uuid4().hex}]"
     return (f"Mass {action}{suffix} automated by {ctx.author} (ID: {ctx.author.id})")[
         :512
     ]
@@ -230,11 +256,13 @@ class MassOperationView(AuthorView):
         self.running = True
         self.cancel_requested = asyncio.Event()
         self.undo_lock = asyncio.Lock()
-        self.message: discord.Message | None = None
         if action == "kick":
             self.undo_button.disabled = True
 
-    async def cancel(self, interaction: discord.Interaction) -> None:
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger)
+    async def cancel_button(
+        self, interaction: discord.Interaction, _button: discord.ui.Button
+    ) -> None:
         if not self.running:
             await interaction.response.send_message(
                 "This mass action has already finished.", ephemeral=True
@@ -244,17 +272,18 @@ class MassOperationView(AuthorView):
         self.cancel_button.disabled = True
         await interaction.response.edit_message(view=self)
 
-    async def undo(self, interaction: discord.Interaction) -> None:
+    @discord.ui.button(label="Undo", style=discord.ButtonStyle.secondary)
+    async def undo_button(
+        self, interaction: discord.Interaction, _button: discord.ui.Button
+    ) -> None:
         if self.running:
             await interaction.response.send_message(
-                "Please wait until the mass action finishes before undoing it.",
+                "Wait for the action to finish before undoing it.",
                 ephemeral=True,
             )
             return
         if not self.changes:
-            await interaction.response.send_message(
-                "There are no completed changes to undo.", ephemeral=True
-            )
+            await interaction.response.send_message("Nothing to undo.", ephemeral=True)
             return
 
         async with self.undo_lock:
@@ -263,31 +292,31 @@ class MassOperationView(AuthorView):
                     "This action has already been undone.", ephemeral=True
                 )
                 return
+            ctx = cast("GuildContext", self.ctx)
+            try:
+                self.cog._ensure_mass_permissions(ctx, self.action, current=True)
+            except commands.CheckFailure:
+                await interaction.response.send_message(
+                    "I could not verify current permissions to undo this action.",
+                    ephemeral=True,
+                )
+                return
             self.undo_button.disabled = True
             await interaction.response.edit_message(view=self)
             succeeded, failed = await self.cog._undo_mass_changes(
-                cast("GuildContext", self.ctx), self.action, self.changes
+                ctx, self.action, self.changes
             )
+            skipped = len(self.changes) - succeeded - failed
             if self.message:
                 await self.message.edit(
                     content=(
-                        f"Mass {self.action} undo complete: **{succeeded}** restored"
-                        + (f", **{failed}** failed." if failed else ".")
+                        f"Undo complete: **{succeeded:,}** restored"
+                        + (f", **{failed:,}** failed" if failed else "")
+                        + (f", **{skipped:,}** skipped" if skipped else "")
+                        + "."
                     ),
                     view=self,
                 )
-
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger)
-    async def cancel_button(
-        self, interaction: discord.Interaction, _button: discord.ui.Button
-    ) -> None:
-        await self.cancel(interaction)
-
-    @discord.ui.button(label="Undo", style=discord.ButtonStyle.secondary)
-    async def undo_button(
-        self, interaction: discord.Interaction, _button: discord.ui.Button
-    ) -> None:
-        await self.undo(interaction)
 
     async def on_timeout(self) -> None:
         if self.running:
@@ -305,7 +334,9 @@ class Mass(Cog):
     """Bulk moderation commands with a confirmation and reversible operation view."""
 
     @staticmethod
-    def _ensure_mass_permissions(ctx: GuildContext, action: str) -> None:
+    def _ensure_mass_permissions(
+        ctx: GuildContext, action: str, *, current: bool = False
+    ) -> discord.Member:
         """Recheck the trusted mass-command boundary and bot permissions.
 
         The decorators protect normal text and application invocations. This
@@ -315,7 +346,15 @@ class Mass(Cog):
         guild = ctx.guild
         if guild is None:
             raise commands.NoPrivateMessage()
-        if not _can_manage_mass(ctx):
+        if current and (
+            guild.unavailable
+            or not ctx.bot.is_ready()
+            or ctx.bot.get_guild(guild.id) is not guild
+            or ctx.bot.get_cog("Moderation") is not ctx.cog
+        ):
+            raise commands.CheckFailure("I cannot verify current server permissions.")
+        author = guild.get_member(ctx.author.id) if current else ctx.author
+        if author is None or not _can_manage_mass(ctx, author):
             raise commands.CheckFailure(
                 "You must be the server owner, have the protection role, or have "
                 "Administrator with a role above Fishie to use mass commands."
@@ -326,22 +365,16 @@ class Mass(Cog):
         bot_permissions = me.guild_permissions if me is not None else None
         if bot_permissions is None or not getattr(bot_permissions, required):
             raise commands.BotMissingPermissions([required])
+        return author
 
     @staticmethod
-    def _member_is_manageable(ctx: GuildContext, member: discord.Member) -> bool:
+    def _member_is_manageable(actor: discord.Member, member: discord.Member) -> bool:
         """Return whether both the invoker and bot may act on ``member``."""
-        guild = ctx.guild
+        guild = actor.guild
         me = guild.me
         if me is None:
             return False
 
-        actor = (
-            ctx.author
-            if isinstance(ctx.author, discord.Member)
-            else guild.get_member(ctx.author.id)
-        )
-        if actor is None:
-            return False
         if member.id in {actor.id, me.id, guild.owner_id}:
             return False
         if member.top_role >= me.top_role:
@@ -362,7 +395,7 @@ class Mass(Cog):
             ) from error
         seconds = (target - now).total_seconds()
         if seconds <= 0:
-            raise commands.BadArgument("Mass action durations must be in the future.")
+            raise commands.BadArgument("Use a duration greater than zero.")
         return seconds
 
     @staticmethod
@@ -377,61 +410,38 @@ class Mass(Cog):
         ctx: GuildContext,
         flags: MassFlags,
         action: str,
-    ) -> tuple[float | None, float | None]:
+    ) -> MassFilters:
         if flags.count is not None and flags.count < 1:
             raise commands.BadArgument("`-count` must be at least 1.")
         if flags.role is not None and flags.role.guild.id != ctx.guild.id:
             raise commands.BadArgument("The `-role` must belong to this server.")
         if action == "unban":
-            unsupported: list[str] = []
-            if flags.joined:
-                unsupported.append("joined")
-            if flags.display_contains:
-                unsupported.append("display_contains")
-            if flags.nick_contains:
-                unsupported.append("nick_contains")
-            if flags.role:
-                unsupported.append("role")
-            if flags.noroles:
-                unsupported.append("noroles")
-            if flags.timedout:
-                unsupported.append("timedout")
-            if flags.online or flags.offline or flags.dnd or flags.idle:
-                unsupported.append("status")
+            unsupported = [name for name in _MEMBER_FLAGS if getattr(flags, name)]
             if unsupported:
                 names = ", ".join(f"`-{name}`" for name in unsupported)
-                raise commands.BadArgument(
-                    f"{names} cannot be used with mass unban because banned users "
-                    "do not have member data."
-                )
-        created = await self._parse_age_limit(flags.created)
-        joined = await self._parse_age_limit(flags.joined)
-        return created, joined
+                raise commands.BadArgument(f"Mass unban doesn't support {names}.")
+        statuses = {
+            discord.Status(name) for name in _STATUS_FLAGS if getattr(flags, name)
+        }
+        if statuses and not ctx.bot.intents.presences:
+            raise commands.BadArgument(
+                "Status filters need live Discord presence data."
+            )
+        return MassFilters(
+            flags,
+            await self._parse_age_limit(flags.created),
+            await self._parse_age_limit(flags.joined),
+            await self._resolve_user_filter(ctx, flags.users),
+            statuses,
+        )
 
-    @staticmethod
-    def _status_filters(flags: MassFlags) -> set[discord.Status]:
-        statuses: set[discord.Status] = set()
-        if flags.online:
-            statuses.add(discord.Status.online)
-        if flags.offline:
-            statuses.add(discord.Status.offline)
-        if flags.dnd:
-            statuses.add(discord.Status.dnd)
-        if flags.idle:
-            statuses.add(discord.Status.idle)
-        return statuses
-
-    def _matches(
-        self,
-        target: MassTarget,
-        flags: MassFlags,
-        *,
-        created_age: float | None,
-        joined_age: float | None,
-        selected_user_ids: set[int] | None,
-        now: datetime.datetime,
-    ) -> bool:
-        if selected_user_ids is not None and target.id not in selected_user_ids:
+    def _matches(self, target: MassTarget, filters: MassFilters) -> bool:
+        flags = filters.flags
+        now = discord.utils.utcnow()
+        if (
+            filters.selected_user_ids is not None
+            and target.id not in filters.selected_user_ids
+        ):
             return False
         if flags.bot and not target.bot:
             return False
@@ -447,9 +457,9 @@ class Mass(Cog):
         if flags.after is not None and target.id <= flags.after:
             return False
 
-        if created_age is not None:
+        if filters.created_age is not None:
             created_at = target.created_at
-            if (now - created_at).total_seconds() > created_age:
+            if (now - created_at).total_seconds() > filters.created_age:
                 return False
 
         if isinstance(target, discord.User):
@@ -471,13 +481,12 @@ class Mass(Cog):
             return False
         if flags.timedout and not target.is_timed_out():
             return False
-        statuses = self._status_filters(flags)
-        if statuses and target.status not in statuses:
+        if filters.statuses and target.status not in filters.statuses:
             return False
-        if joined_age is not None:
+        if filters.joined_age is not None:
             if (
                 target.joined_at is None
-                or (now - target.joined_at).total_seconds() > joined_age
+                or (now - target.joined_at).total_seconds() > filters.joined_age
             ):
                 return False
         return True
@@ -518,78 +527,107 @@ class Mass(Cog):
             selected_ids.add(user.id)
         return selected_ids
 
+    @staticmethod
+    async def _presence_members(
+        guild: discord.Guild, user_ids: list[int]
+    ) -> list[discord.Member]:
+        # REST members default to offline. Ask the gateway for presences explicitly.
+        try:
+            members = await guild.query_members(
+                user_ids=user_ids, limit=100, presences=True, cache=False
+            )
+        except (OSError, discord.DiscordException, RuntimeError) as error:
+            raise commands.BadArgument(
+                "I could not verify live Discord statuses. Try again later."
+            ) from error
+        by_id = {member.id: member for member in members}
+        known_statuses = tuple(discord.Status)
+        if any(
+            uid not in by_id or by_id[uid].status not in known_statuses
+            for uid in user_ids
+        ):
+            raise commands.BadArgument("Some member statuses could not be verified.")
+        return [by_id[uid] for uid in user_ids]
+
     async def _find_targets(
         self,
         ctx: GuildContext,
         action: str,
-        flags: MassFlags,
-    ) -> list[MassTarget]:
-        created_age, joined_age = await self._validate_flags(ctx, flags, action)
-        now = discord.utils.utcnow()
-        selected_user_ids = await self._resolve_user_filter(ctx, flags.users)
-
+        filters: MassFilters,
+    ) -> list[MassPreview]:
+        matches: list[MassPreview] = []
+        count = filters.flags.count
         if action == "unban":
             try:
-                targets = [entry.user async for entry in ctx.guild.bans(limit=None)]
+                async for entry in ctx.guild.bans(limit=None):
+                    if self._matches(entry.user, filters):
+                        matches.append(
+                            MassPreview(entry.user.id, ban_reason=entry.reason)
+                        )
+                        if len(matches) == count:
+                            break
             except discord.HTTPException as error:
                 raise commands.BadArgument(
                     "I could not read this server's ban list."
                 ) from error
+            return matches
+
+        try:
+            members = [member async for member in ctx.guild.fetch_members(limit=None)]
+        except discord.HTTPException:
+            members = list(ctx.guild.members)
+
+        if filters.selected_user_ids is not None:
+            members = [m for m in members if m.id in filters.selected_user_ids]
+        for batch in discord.utils.as_chunks(members, 100):
+            if filters.statuses:
+                batch = await self._presence_members(ctx.guild, [m.id for m in batch])
+            for member in batch:
+                if action == "unnick" and not member.nick:
+                    continue
+                if self._matches(member, filters) and self._member_is_manageable(
+                    ctx.author, member
+                ):
+                    matches.append(
+                        MassPreview(member.id, member.joined_at, member.nick)
+                    )
+                    if len(matches) == count:
+                        return matches
+        return matches
+
+    async def _current_target(
+        self,
+        guild: discord.Guild,
+        action: str,
+        preview: MassPreview,
+        filters: MassFilters,
+    ) -> MassTarget | None:
+        if action == "unban":
+            ban = await guild.fetch_ban(discord.Object(id=preview.user_id))
+            if ban.reason == preview.ban_reason and self._matches(ban.user, filters):
+                return ban.user
+            return None
+
+        if filters.statuses:
+            (member,) = await self._presence_members(guild, [preview.user_id])
         else:
-            # A member chunk gives the command the same complete list regardless
-            # of which members have recently been seen by the bot.
-            try:
-                targets = [
-                    member async for member in ctx.guild.fetch_members(limit=None)
-                ]
-            except discord.HTTPException:
-                targets = list(ctx.guild.members)
-
-        matches = [
-            target
-            for target in targets
-            if self._matches(
-                target,
-                flags,
-                created_age=created_age,
-                joined_age=joined_age,
-                selected_user_ids=selected_user_ids,
-                now=now,
-            )
-        ]
-
-        if action == "unnick":
-            matches = [
-                target
-                for target in matches
-                if isinstance(target, discord.Member) and target.nick
-            ]
-        elif action == "nick":
-            matches = [
-                target for target in matches if isinstance(target, discord.Member)
-            ]
-
-        if action in {"ban", "kick", "nick", "unnick"}:
-            matches = [
-                target
-                for target in matches
-                if isinstance(target, discord.Member)
-                and self._member_is_manageable(ctx, target)
-            ]
-
-        if flags.count is not None:
-            matches = matches[: flags.count]
-        return cast(list[MassTarget], matches)
+            member = await guild.fetch_member(preview.user_id)
+        if member.joined_at != preview.joined_at or not self._matches(member, filters):
+            return None
+        if action in {"nick", "unnick"} and member.nick != preview.previous_nick:
+            return None
+        return member
 
     async def _apply_mass_change(
         self,
         ctx: GuildContext,
         action: str,
         target: MassTarget,
+        preview: MassPreview,
         nickname: str | None,
     ) -> MassChange:
         reason = _mass_reason(ctx, action)
-        previous_nick = target.nick if isinstance(target, discord.Member) else None
+        applied_nick = None
         if action == "ban":
             await ctx.guild.ban(target, reason=reason, delete_message_seconds=0)
         elif action == "unban":
@@ -598,45 +636,95 @@ class Mass(Cog):
             if not isinstance(target, discord.Member):
                 raise commands.BadArgument("Mass kick can only target current members.")
             await ctx.guild.kick(target, reason=reason)
-        elif action == "nick":
-            if not isinstance(target, discord.Member):
-                raise commands.BadArgument("Mass nick can only target current members.")
-            await target.edit(nick=nickname, reason=reason)
-        elif action == "unnick":
+        elif action in {"nick", "unnick"}:
             if not isinstance(target, discord.Member):
                 raise commands.BadArgument(
-                    "Mass unnick can only target current members."
+                    f"Mass {action} can only target current members."
                 )
-            await target.edit(nick=None, reason=reason)
+            applied_nick = nickname if action == "nick" else None
+            edited = await target.edit(nick=applied_nick, reason=reason)
+            if edited is not None:
+                applied_nick = edited.nick
         else:
             raise RuntimeError(f"Unknown mass action: {action}")
-        return MassChange(target=target, previous_nick=previous_nick)
+        return MassChange(preview, reason, applied_nick)
+
+    @staticmethod
+    async def _can_restore_ban(
+        guild: discord.Guild, user: discord.Object, reason: str
+    ) -> bool:
+        # An absent ban alone cannot distinguish our unban from a later moderator's.
+        me = guild.me
+        if me is None or not me.guild_permissions.view_audit_log:
+            return False
+        # shortcut: skip older unbans; paginate if large runs need deeper undo.
+        async for entry in guild.audit_logs(
+            limit=100, action=discord.AuditLogAction.unban
+        ):
+            if getattr(entry.target, "id", None) == user.id:
+                if entry.user_id != me.id or entry.reason != reason:
+                    return False
+                break
+        else:
+            return False
+
+        try:
+            await guild.fetch_ban(user)
+        except discord.NotFound as error:
+            if error.code != 10026:  # Unknown Ban
+                raise
+        else:
+            return False
+        try:
+            await guild.fetch_member(user.id)
+        except discord.NotFound as error:
+            if error.code != 10007:  # Unknown Member
+                raise
+            return True
+        return False  # Never re-ban someone who has rejoined.
 
     async def _undo_mass_changes(
         self,
         ctx: GuildContext,
         action: str,
-        changes: Iterable[MassChange],
+        changes: list[MassChange],
     ) -> tuple[int, int]:
         if action == "kick":
-            return 0, len(list(changes))
+            return 0, len(changes)
         succeeded = failed = 0
         reason = _mass_reason(ctx, action, undo=True)
-        for change in reversed(list(changes)):
+        for change in reversed(changes):
+            preview = change.preview
+            user = discord.Object(id=preview.user_id)
             try:
                 if action == "ban":
-                    await ctx.guild.unban(change.target, reason=reason)
+                    ban = await ctx.guild.fetch_ban(user)
+                    if ban.reason != change.reason:
+                        continue
+                    self._ensure_mass_permissions(ctx, action, current=True)
+                    await ctx.guild.unban(user, reason=reason)
                 elif action == "unban":
-                    await ctx.guild.ban(
-                        change.target, reason=reason, delete_message_seconds=0
-                    )
-                elif action in {"nick", "unnick"} and isinstance(
-                    change.target, discord.Member
-                ):
-                    await change.target.edit(nick=change.previous_nick, reason=reason)
+                    if not await self._can_restore_ban(ctx.guild, user, change.reason):
+                        continue
+                    self._ensure_mass_permissions(ctx, action, current=True)
+                    await ctx.guild.ban(user, reason=reason, delete_message_seconds=0)
+                elif action in {"nick", "unnick"}:
+                    member = await ctx.guild.fetch_member(user.id)
+                    actor = self._ensure_mass_permissions(ctx, action, current=True)
+                    if (
+                        member.joined_at != preview.joined_at
+                        or member.nick != change.applied_nick
+                        or not self._member_is_manageable(actor, member)
+                    ):
+                        continue
+                    await member.edit(nick=preview.previous_nick, reason=reason)
                 else:
                     raise RuntimeError("Unsupported undo target")
-            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+            except commands.CheckFailure:
+                break
+            except discord.NotFound:
+                continue
+            except discord.HTTPException:
                 failed += 1
             else:
                 succeeded += 1
@@ -646,37 +734,46 @@ class Mass(Cog):
         self,
         ctx: GuildContext,
         action: str,
-        targets: list[MassTarget],
+        targets: list[MassPreview],
+        filters: MassFilters,
         nickname: str | None = None,
     ) -> None:
         action_label = {
-            "ban": "ban",
-            "unban": "unban",
-            "nick": "change nicknames for",
-            "unnick": "remove nicknames from",
-            "kick": "kick",
-        }[action]
+            "nick": "Nickname change",
+            "unnick": "Nickname removal",
+        }.get(action, f"Mass {action}")
         view = MassOperationView(self, ctx, action, [])
         view.message = await ctx.send(
-            f"Mass {action_label} started for **{len(targets):,}** users. "
-            "You can cancel the operation below.",
+            f"{action_label}: **0/{len(targets):,}**",
             view=view,
         )
         succeeded = failed = 0
-        for index, target in enumerate(targets, start=1):
+        status = "complete"
+        for index, preview in enumerate(targets, start=1):
             if view.cancel_requested.is_set():
                 break
-            # Re-check hierarchy immediately before each change. Roles can
-            # change after the preview, so the initial target list is not a
-            # sufficient safety boundary for a destructive operation.
-            if isinstance(target, discord.Member) and not self._member_is_manageable(
-                ctx, target
-            ):
-                failed += 1
-                continue
             try:
-                change = await self._apply_mass_change(ctx, action, target, nickname)
-            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                target = await self._current_target(ctx.guild, action, preview, filters)
+                actor = self._ensure_mass_permissions(ctx, action, current=True)
+                if view.cancel_requested.is_set():
+                    break
+                if target is None or (
+                    isinstance(target, discord.Member)
+                    and not self._member_is_manageable(actor, target)
+                ):
+                    continue
+                change = await self._apply_mass_change(
+                    ctx, action, target, preview, nickname
+                )
+            except commands.CheckFailure:
+                status = "stopped (could not verify permissions)"
+                break
+            except commands.BadArgument:
+                status = "stopped (could not verify targets)"
+                break
+            except discord.NotFound:
+                continue
+            except discord.HTTPException:
                 failed += 1
             else:
                 view.changes.append(change)
@@ -686,14 +783,9 @@ class Mass(Cog):
                 try:
                     await view.message.edit(
                         content=(
-                            f"Mass {action_label} in progress: **{index:,}/{len(targets):,}** "
-                            f"processed • **{succeeded:,}** changed"
-                            + (f" • **{failed:,}** failed" if failed else "")
-                            + (
-                                " • cancellation requested"
-                                if view.cancel_requested.is_set()
-                                else "."
-                            )
+                            f"{action_label}: **{index:,}/{len(targets):,}** processed"
+                            + (f", **{failed:,}** failed" if failed else "")
+                            + (" (cancelling)" if view.cancel_requested.is_set() else "")
                         ),
                         view=view,
                     )
@@ -704,26 +796,26 @@ class Mass(Cog):
         view.cancel_button.disabled = True
         if action != "kick" and not view.changes:
             view.undo_button.disabled = True
-        status = "cancelled" if view.cancel_requested.is_set() else "complete"
+        if view.cancel_requested.is_set():
+            status = "cancelled"
+        result = f"**{succeeded:,}** changed"
+        if failed:
+            result += f", **{failed:,}** failed"
+        if skipped := len(targets) - succeeded - failed:
+            result += f", **{skipped:,}** skipped"
         if view.message:
             await view.message.edit(
-                content=(
-                    f"Mass {action_label} {status}: **{succeeded:,}** changed"
-                    + (f", **{failed:,}** failed" if failed else ".")
-                ),
+                content=f"{action_label} {status}: {result}.",
                 view=view,
             )
         ctx.bot.dispatch(
             "logger_fishie_moderation",
             ctx.guild,
-            f"Mass {action} by Fishie",
-            (
-                f"Fishie mass {action} finished with {succeeded:,} changed and "
-                f"{failed:,} failed."
-            ),
+            f"{action_label} {status}",
+            result,
             None,
             ctx.author,
-            f"Fishie mass {action} command",
+            None,
         )
 
     async def _mass_command(
@@ -740,28 +832,26 @@ class Mass(Cog):
             raise commands.BadArgument("Nicknames cannot be longer than 32 characters.")
 
         async with ctx.typing():
-            targets = await self._find_targets(ctx, action, flags)
+            filters = await self._validate_flags(ctx, flags, action)
+            targets = await self._find_targets(ctx, action, filters)
         if not targets:
-            await ctx.send("No matching users could be acted on.")
+            await ctx.send("No eligible users matched.")
             return
 
-        preview = (
-            f"This will {action} **{len(targets):,}** matching user"
-            f"{'s' if len(targets) != 1 else ''}"
-            + (
-                " with nickname **"
-                + discord.utils.escape_mentions(discord.utils.escape_markdown(nickname))
-                + "**"
-                if nickname
-                else ""
-            )
-            + ". Continue?"
-        )
+        users = f"**{plural(len(targets)):user}**"
+        if nickname:
+            name = discord.utils.escape_mentions(discord.utils.escape_markdown(nickname))
+            preview = f"Set the nickname for {users} to **{name}**?"
+        elif action == "unnick":
+            preview = f"Remove nicknames from {users}?"
+        else:
+            preview = f"{action.capitalize()} {users}?"
         confirmed = await ctx.prompt(preview, confirm_label="Yes", cancel_label="No")
         if not confirmed:
             await ctx.send("Mass action cancelled.")
             return
-        await self._run_mass(ctx, action, targets, nickname)
+        self._ensure_mass_permissions(ctx, action, current=True)
+        await self._run_mass(ctx, action, targets, filters, nickname)
 
     @commands.hybrid_group(
         name="mass",
@@ -773,11 +863,7 @@ class Mass(Cog):
     @app_commands.allowed_installs(guilds=True)
     @app_commands.allowed_contexts(guilds=True)
     async def mass(self, ctx: GuildContext) -> None:
-        """Bulk ban, unban, nickname, unnickname, or kick matching members.
-
-        Use one of the subcommands and its filters to preview matching members
-        before confirming the action.
-        """
+        """Preview and confirm a moderation action for multiple users."""
         if ctx.invoked_subcommand is None:
             await ctx.send(
                 "Use `mass ban`, `mass unban`, `mass nick`, `mass unnick`, or `mass kick` "
@@ -787,8 +873,7 @@ class Mass(Cog):
     @mass.command(
         name="ban",
         description="Preview and ban matching members.",
-        extras={"usage": MASS_USAGE},
-        help="Ban every matching member.\n" + MASS_FLAGS_HELP,
+        extras={"usage": MASS_USAGE, "flags": MASS_FLAGS},
     )
     @commands.bot_has_guild_permissions(ban_members=True)
     @commands.guild_only()
@@ -803,8 +888,7 @@ class Mass(Cog):
     @mass.command(
         name="unban",
         description="Preview and unban matching users.",
-        extras={"usage": MASS_USAGE},
-        help="Unban every matching user.\n" + MASS_FLAGS_HELP,
+        extras={"usage": MASS_USAGE, "flags": MASS_UNBAN_FLAGS},
     )
     @commands.bot_has_guild_permissions(ban_members=True)
     @commands.guild_only()
@@ -819,8 +903,7 @@ class Mass(Cog):
     @mass.command(
         name="nick",
         description="Preview and set a nickname for matching members.",
-        extras={"usage": f"<nickname> {MASS_USAGE}"},
-        help="Set the same nickname for every matching member.\n" + MASS_FLAGS_HELP,
+        extras={"usage": f"<nickname> {MASS_USAGE}", "flags": MASS_FLAGS},
     )
     @commands.bot_has_guild_permissions(manage_nicknames=True)
     @commands.guild_only()
@@ -838,8 +921,7 @@ class Mass(Cog):
     @mass.command(
         name="unnick",
         description="Preview and remove nicknames from matching members.",
-        extras={"usage": MASS_USAGE},
-        help="Remove nicknames from every matching member.\n" + MASS_FLAGS_HELP,
+        extras={"usage": MASS_USAGE, "flags": MASS_FLAGS},
     )
     @commands.bot_has_guild_permissions(manage_nicknames=True)
     @commands.guild_only()
@@ -854,8 +936,7 @@ class Mass(Cog):
     @mass.command(
         name="kick",
         description="Preview and kick matching members.",
-        extras={"usage": MASS_USAGE},
-        help="Kick every matching member.\n" + MASS_FLAGS_HELP,
+        extras={"usage": MASS_USAGE, "flags": MASS_FLAGS},
     )
     @commands.bot_has_guild_permissions(kick_members=True)
     @commands.guild_only()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import secrets
 import time
+from functools import partial
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
@@ -9,7 +10,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils import lastfm_command
+from utils import AuthorLayoutView, emojis
 from utils.converters import normalize_letterboxd
 
 from .logging import Logging
@@ -29,6 +30,38 @@ ANILIST_CALLBACK_URL = "https://crygup.com/fishie"
 ANILIST_STATE_TTL = 10 * 60
 
 
+def _discord_state(
+    bot: Fishie,
+    store: str,
+    ttl: int,
+    user_id: int,
+    channel_id: int | None,
+    message_id: int | None,
+    *,
+    token_bytes: int = 24,
+    id_type: type[int] | type[str] = int,
+) -> str:
+    now = int(time.time())
+    states = getattr(bot, store, None)
+    if states is None:
+        states = {}
+        setattr(bot, store, states)
+    for token, state_data in list(states.items()):
+        if int(state_data.get("expires", 0)) < now:
+            states.pop(token, None)
+    token = secrets.token_urlsafe(token_bytes)
+    state_data: dict[str, int | str] = {
+        "user_id": int(user_id),
+        "source": "discord",
+        "expires": now + ttl,
+    }
+    if channel_id is not None and message_id is not None:
+        state_data["channel_id"] = id_type(channel_id)
+        state_data["message_id"] = id_type(message_id)
+    states[token] = state_data
+    return token
+
+
 def _lastfm_authorization_url(
     bot: Fishie,
     user_id: int,
@@ -36,23 +69,11 @@ def _lastfm_authorization_url(
     channel_id: int | None = None,
     message_id: int | None = None,
 ) -> str:
-    now = int(time.time())
-    states = getattr(bot, "_lastfm_oauth_states", None)
-    if states is None:
-        states = bot._lastfm_oauth_states = {}
-    for token, state_data in list(states.items()):
-        if int(state_data.get("expires", 0)) < now:
-            states.pop(token, None)
-    token = secrets.token_urlsafe(32)
-    state_data: dict[str, int | str] = {
-        "user_id": int(user_id),
-        "source": "discord",
-        "expires": now + LASTFM_STATE_TTL,
-    }
-    if channel_id is not None and message_id is not None:
-        state_data["channel_id"] = str(channel_id)
-        state_data["message_id"] = str(message_id)
-    states[token] = state_data
+    token = _discord_state(
+        bot, "_lastfm_oauth_states", LASTFM_STATE_TTL,
+        user_id, channel_id, message_id,
+        token_bytes=32, id_type=str,
+    )
     state = f"lastfm_{token}"
     callback = f"{LASTFM_CALLBACK_URL}?{urlencode({'lastfm_state': state})}"
     return "https://www.last.fm/api/auth/?" + urlencode(
@@ -67,23 +88,10 @@ def _steam_authorization_url(
     channel_id: int | None = None,
     message_id: int | None = None,
 ) -> str:
-    now = int(time.time())
-    states = getattr(bot, "_steam_oauth_states", None)
-    if states is None:
-        states = bot._steam_oauth_states = {}
-    for token, state_data in list(states.items()):
-        if int(state_data.get("expires", 0)) < now:
-            states.pop(token, None)
-    token = secrets.token_urlsafe(24)
-    state_data = {
-        "user_id": int(user_id),
-        "source": "discord",
-        "expires": now + STEAM_STATE_TTL,
-    }
-    if channel_id is not None and message_id is not None:
-        state_data["channel_id"] = int(channel_id)
-        state_data["message_id"] = int(message_id)
-    states[token] = state_data
+    token = _discord_state(
+        bot, "_steam_oauth_states", STEAM_STATE_TTL,
+        user_id, channel_id, message_id,
+    )
     callback = f"{STEAM_CALLBACK_URL}?{urlencode({'steam_state': token})}"
     return "https://steamcommunity.com/openid/login?" + urlencode(
         {
@@ -97,65 +105,6 @@ def _steam_authorization_url(
     )
 
 
-class SettingsLinkView(discord.ui.LayoutView):
-    """Components V2 authorization prompt used by account settings."""
-
-    def __init__(self, prompt: str, label: str, url: str) -> None:
-        super().__init__(timeout=10 * 60)
-        self.add_item(
-            discord.ui.Container(
-                discord.ui.TextDisplay(f"## Connected accounts\n{prompt}"),
-                discord.ui.ActionRow(
-                    discord.ui.Button(
-                        label=label,
-                        style=discord.ButtonStyle.link,
-                        url=url,
-                    )
-                ),
-            )
-        )
-
-
-def _lastfm_link_view(url: str) -> SettingsLinkView:
-    return SettingsLinkView(
-        "Authorize Fishie on Last.fm to connect your account.",
-        "Authorize on Last.fm",
-        url,
-    )
-
-
-def _steam_link_view(url: str) -> SettingsLinkView:
-    return SettingsLinkView(
-        "Authorize Fishie on Steam to connect your account.",
-        "Authorize on Steam",
-        url,
-    )
-
-
-def _anilist_link_view(url: str) -> SettingsLinkView:
-    return SettingsLinkView(
-        "Authorize Fishie on AniList to connect your account.",
-        "Authorize on AniList",
-        url,
-    )
-
-
-async def _send_lastfm_link(ctx: Context, interaction: discord.Interaction) -> None:
-    message = interaction.message
-    can_refresh = bool(message and not message.flags.ephemeral)
-    url = _lastfm_authorization_url(
-        ctx.bot,
-        interaction.user.id,
-        channel_id=message.channel.id if message and can_refresh else None,
-        message_id=message.id if message and can_refresh else None,
-    )
-    await interaction.response.send_message(
-        view=_lastfm_link_view(url),
-        ephemeral=True,
-        allowed_mentions=discord.AllowedMentions.none(),
-    )
-
-
 def _anilist_authorization_url(
     bot: Fishie,
     user_id: int,
@@ -163,23 +112,10 @@ def _anilist_authorization_url(
     channel_id: int | None = None,
     message_id: int | None = None,
 ) -> str:
-    now = int(time.time())
-    states = getattr(bot, "_anilist_oauth_states", None)
-    if states is None:
-        states = bot._anilist_oauth_states = {}
-    for token, state_data in list(states.items()):
-        if int(state_data.get("expires", 0)) < now:
-            states.pop(token, None)
-    token = secrets.token_urlsafe(24)
-    state_data = {
-        "user_id": int(user_id),
-        "source": "discord",
-        "expires": now + ANILIST_STATE_TTL,
-    }
-    if channel_id is not None and message_id is not None:
-        state_data["channel_id"] = int(channel_id)
-        state_data["message_id"] = int(message_id)
-    states[token] = state_data
+    token = _discord_state(
+        bot, "_anilist_oauth_states", ANILIST_STATE_TTL,
+        user_id, channel_id, message_id,
+    )
     return "https://anilist.co/api/v2/oauth/authorize?" + urlencode(
         {
             "client_id": bot.config["keys"]["anilist_id"],
@@ -187,38 +123,6 @@ def _anilist_authorization_url(
             "response_type": "code",
             "state": f"anilist_{token}",
         }
-    )
-
-
-async def _send_steam_link(ctx: Context, interaction: discord.Interaction) -> None:
-    message = interaction.message
-    can_refresh = bool(message and not message.flags.ephemeral)
-    url = _steam_authorization_url(
-        ctx.bot,
-        interaction.user.id,
-        channel_id=message.channel.id if message and can_refresh else None,
-        message_id=message.id if message and can_refresh else None,
-    )
-    await interaction.response.send_message(
-        view=_steam_link_view(url),
-        ephemeral=True,
-        allowed_mentions=discord.AllowedMentions.none(),
-    )
-
-
-async def _send_anilist_link(ctx: Context, interaction: discord.Interaction) -> None:
-    message = interaction.message
-    can_refresh = bool(message and not message.flags.ephemeral)
-    url = _anilist_authorization_url(
-        ctx.bot,
-        interaction.user.id,
-        channel_id=message.channel.id if message and can_refresh else None,
-        message_id=message.id if message and can_refresh else None,
-    )
-    await interaction.response.send_message(
-        view=_anilist_link_view(url),
-        ephemeral=True,
-        allowed_mentions=discord.AllowedMentions.none(),
     )
 
 
@@ -246,19 +150,29 @@ async def _disconnect_anilist(bot: Fishie, user_id: int) -> None:
     await bot.refresh_account_cache(user_id)
 
 
-def _accounts_text(row) -> str:
-    labels = {
-        "lastfm": "Last.fm",
-        "steam": "Steam",
-        "roblox": "Roblox",
-        "letterboxd": "Letterboxd",
-        "anilist": "AniList",
-    }
-    lines = []
-    for col, label in labels.items():
-        value = row[col] if row else None
-        lines.append(f"{'✅' if value else '❌'} **{label}**")
-    return "## Connected Accounts\n\n" + "\n".join(lines)
+_OAUTH_SERVICES = {
+    "lastfm": (
+        "Last.fm",
+        emojis.lfm_emoji,
+        _lastfm_authorization_url,
+        _disconnect_lastfm,
+    ),
+    "steam": ("Steam", emojis.steam, _steam_authorization_url, _disconnect_steam),
+    "anilist": (
+        "AniList",
+        emojis.anilist,
+        _anilist_authorization_url,
+        _disconnect_anilist,
+    ),
+}
+_PROFILE_SERVICES = {
+    "letterboxd": (
+        "Letterboxd",
+        emojis.letterboxd,
+        "Username, profile URL, or boxd.it link",
+    ),
+    "roblox": ("Roblox", emojis.roblox, "Username"),
+}
 
 
 class Settings(Logging, Server, Notify):
@@ -272,241 +186,157 @@ class Settings(Logging, Server, Notify):
 
     @commands.command(name="accounts")
     async def accounts(self, ctx: Context):
-        """View and manage your connected accounts"""
-        row = await self.bot.pool.fetchrow(
+        """Link or manage your Letterboxd, Roblox, Last.fm, Steam and AniList accounts."""
+        await send_accounts(ctx)
+
+
+async def send_accounts(ctx: Context) -> None:
+    await ctx.send(
+        view=await ManageAccountsView.load(ctx),
+        allowed_mentions=discord.AllowedMentions.none(),
+        ephemeral=ctx.interaction is not None,
+    )
+
+
+class ManageAccountsView(AuthorLayoutView):
+    def __init__(self, ctx: Context, row):
+        super().__init__(ctx, timeout=120)
+        oauth = discord.ui.ActionRow()
+        profiles = discord.ui.ActionRow()
+        for key, (name, emoji, _, _) in _OAUTH_SERVICES.items():
+            linked = bool(row and row[key])
+            button = discord.ui.Button(
+                label=f"Unlink {name}" if linked else f"Link {name}",
+                emoji=emoji,
+                style=discord.ButtonStyle.danger
+                if linked
+                else discord.ButtonStyle.success,
+            )
+            button.callback = partial(self._oauth, key, linked)
+            oauth.add_item(button)
+
+        for key, (name, emoji, _) in _PROFILE_SERVICES.items():
+            linked = bool(row and row[key])
+            button = discord.ui.Button(
+                label=f"Edit {name}" if linked else f"Link {name}",
+                emoji=emoji,
+                style=discord.ButtonStyle.primary
+                if linked
+                else discord.ButtonStyle.success,
+            )
+            button.callback = partial(self._profile, key)
+            profiles.add_item(button)
+
+        self.add_item(
+            discord.ui.Container(oauth, profiles, accent_color=ctx.bot.embedcolor)
+        )
+
+    @classmethod
+    async def load(cls, ctx: Context) -> ManageAccountsView:
+        row = await ctx.bot.pool.fetchrow(
             "SELECT lastfm, steam, roblox, letterboxd, anilist FROM accounts "
             "WHERE user_id = $1",
             ctx.author.id,
         )
-        lastfm_connected = bool(row and row["lastfm"])
-        steam_connected = bool(row and row["steam"])
-        anilist_connected = bool(row and row["anilist"])
-        view = ManageAccountsView(
-            ctx,
-            row=row,
-            lastfm_connected=lastfm_connected,
-            steam_connected=steam_connected,
-            anilist_connected=anilist_connected,
-        )
-        await ctx.send(
-            view=view,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        return cls(ctx, row)
 
-
-class ManageAccountsView(discord.ui.LayoutView):
-    def __init__(
-        self,
-        ctx: Context,
-        *,
-        row=None,
-        lastfm_connected: bool,
-        steam_connected: bool = False,
-        anilist_connected: bool = False,
-    ):
-        super().__init__(timeout=120)
-        self.ctx = ctx
-        self.row = row
-        self.lastfm_connected = lastfm_connected
-        self.steam_connected = steam_connected
-        self.anilist_connected = anilist_connected
-
-        self.status = discord.ui.TextDisplay(_accounts_text(row))
-        self.connect_lastfm = discord.ui.Button()
-        self.connect_steam = discord.ui.Button()
-        self.connect_anilist = discord.ui.Button()
-        self.manage = discord.ui.Button(label="Manage Other Accounts")
-        self.connect_lastfm.callback = self._on_lastfm
-        self.connect_steam.callback = self._on_steam
-        self.connect_anilist.callback = self._on_anilist
-        self.manage.callback = self._on_manage
-        self._update_buttons()
-
-        actions = discord.ui.ActionRow(
-            self.connect_lastfm,
-            self.connect_steam,
-            self.connect_anilist,
-            self.manage,
-        )
-        self.container = discord.ui.Container(
-            self.status,
-            actions,
-            accent_color=self.ctx.bot.embedcolor,
-        )
-        self.add_item(self.container)
-
-    def _update_buttons(self) -> None:
-        for button, label, connected in (
-            (self.connect_lastfm, "Last.fm", self.lastfm_connected),
-            (self.connect_steam, "Steam", self.steam_connected),
-            (self.connect_anilist, "AniList", self.anilist_connected),
-        ):
-            button.label = f"Disconnect {label}" if connected else f"Connect {label}"
-            button.style = (
-                discord.ButtonStyle.red if connected else discord.ButtonStyle.green
+    async def _oauth(
+        self, key: str, linked: bool, interaction: discord.Interaction
+    ) -> None:
+        name, emoji, authorize, disconnect = _OAUTH_SERVICES[key]
+        if linked:
+            await disconnect(self.ctx.bot, interaction.user.id)
+            await interaction.response.edit_message(
+                view=await self.load(self.ctx),
+                allowed_mentions=discord.AllowedMentions.none(),
             )
+            await interaction.followup.send(
+                f"{name} disconnected.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
 
-    def update_accounts(self, row) -> None:
-        self.row = row
-        self.lastfm_connected = bool(row and row["lastfm"])
-        self.steam_connected = bool(row and row["steam"])
-        self.anilist_connected = bool(row and row["anilist"])
-        self.status.content = _accounts_text(row)
-        self._update_buttons()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.ctx.author.id:
-            return True
+        message = interaction.message
+        public = message if message and not message.flags.ephemeral else None
+        url = authorize(
+            self.ctx.bot,
+            interaction.user.id,
+            channel_id=public.channel.id if public else None,
+            message_id=public.id if public else None,
+        )
+        view = discord.ui.View(timeout=600)
+        view.add_item(
+            discord.ui.Button(label=f"Authorize on {name}", emoji=emoji, url=url)
+        )
         await interaction.response.send_message(
-            "Run the accounts command yourself to manage your accounts.",
-            ephemeral=True,
+            view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+
+    async def _profile(self, key: str, interaction: discord.Interaction) -> None:
+        current = await self.ctx.bot.pool.fetchval(
+            f'SELECT "{key}" FROM accounts WHERE user_id = $1', interaction.user.id
+        )
+        await interaction.response.send_modal(AccountModal(self, key, current))
+
+
+class AccountModal(discord.ui.Modal):
+    def __init__(self, panel: ManageAccountsView, key: str, current: str | None):
+        name, _, placeholder = _PROFILE_SERVICES[key]
+        super().__init__(
+            title=f"Edit {name}" if current else f"Link {name}", timeout=300
+        )
+        self.panel = panel
+        self.key = key
+        self.current = current
+        self.username = discord.ui.TextInput(
+            default=current,
+            placeholder=placeholder,
+            required=not current,
+            max_length=100,
+        )
+        self.add_item(
+            discord.ui.Label(
+                text=name,
+                description="Clear to unlink." if current else None,
+                component=self.username,
+            )
+        )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await self.panel.interaction_check(interaction):
+            return
+        # A boxd.it profile may need several redirects before we can save it.
+        await interaction.response.defer()
+        ctx = self.panel.ctx
+        value = self.username.value.strip() or None
+        if value and self.key == "letterboxd":
+            try:
+                value = await normalize_letterboxd(ctx, value)
+            except commands.BadArgument as error:
+                await interaction.followup.send(
+                    str(error),
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+
+        name = _PROFILE_SERVICES[self.key][0]
+        notice = "No changes made."
+        if value != self.current:
+            await ctx.bot.pool.execute(
+                f'INSERT INTO accounts (user_id, "{self.key}") VALUES ($1, $2) '
+                f'ON CONFLICT (user_id) DO UPDATE SET "{self.key}" = $2',
+                interaction.user.id,
+                value,
+            )
+            notice = f"{name} linked: {value}" if value else f"{name} disconnected."
+        await interaction.edit_original_response(
+            view=await ManageAccountsView.load(ctx),
             allowed_mentions=discord.AllowedMentions.none(),
         )
-        return False
-
-    async def _on_lastfm(self, interaction: discord.Interaction):
-        if self.lastfm_connected:
-            await _disconnect_lastfm(self.ctx.bot, interaction.user.id)
-            row = await self._fetch_accounts(interaction.user.id)
-            self.update_accounts(row)
-            await interaction.response.edit_message(
-                view=self,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            await interaction.followup.send(
-                "Your Last.fm account has been disconnected.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        await _send_lastfm_link(self.ctx, interaction)
-
-    async def _on_steam(self, interaction: discord.Interaction):
-        if self.steam_connected:
-            await _disconnect_steam(self.ctx.bot, interaction.user.id)
-            row = await self._fetch_accounts(interaction.user.id)
-            self.update_accounts(row)
-            await interaction.response.edit_message(
-                view=self,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            await interaction.followup.send(
-                "Your Steam account has been disconnected.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        await _send_steam_link(self.ctx, interaction)
-
-    async def _on_anilist(self, interaction: discord.Interaction):
-        if self.anilist_connected:
-            await _disconnect_anilist(self.ctx.bot, interaction.user.id)
-            row = await self._fetch_accounts(interaction.user.id)
-            self.update_accounts(row)
-            await interaction.response.edit_message(
-                view=self,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            await interaction.followup.send(
-                "Your AniList account has been disconnected.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        await _send_anilist_link(self.ctx, interaction)
-
-    async def _fetch_accounts(self, user_id: int):
-        return await self.ctx.bot.pool.fetchrow(
-            "SELECT lastfm, steam, roblox, letterboxd, anilist FROM accounts WHERE user_id = $1",
-            user_id,
-        )
-
-    async def _on_manage(self, interaction: discord.Interaction):
-        row = await self.ctx.bot.pool.fetchrow(
-            "SELECT roblox, letterboxd FROM accounts WHERE user_id = $1",
-            interaction.user.id,
-        )
-        current = {col: row[col] for col in ("roblox", "letterboxd")} if row else {}
-        await interaction.response.send_modal(
-            ManageAccountsModal(self.ctx, current, self)
-        )
-
-
-class ManageAccountsModal(discord.ui.Modal, title="Manage Other Accounts"):
-    roblox = discord.ui.TextInput(
-        label="Roblox", required=False, max_length=100, placeholder="Clear to unlink"
-    )
-    letterboxd = discord.ui.TextInput(
-        label="Letterboxd",
-        required=False,
-        max_length=100,
-        placeholder="Username, profile URL, or boxd.it link (clear to unlink)",
-    )
-
-    def __init__(self, ctx: Context, current: dict, view: ManageAccountsView):
-        super().__init__()
-        self.ctx = ctx
-        self._current = current
-        self._view = view
-        self.roblox.default = current.get("roblox", "")
-        self.letterboxd.default = current.get("letterboxd", "")
-
-    async def on_submit(self, interaction):
-        # Resolving a boxd.it link may require a network request, so acknowledge
-        # the modal before validating the supplied account values.
-        await interaction.response.defer(ephemeral=True)
-        added = []
-        removed = []
-        COLS = {
-            "roblox": self.roblox,
-            "letterboxd": self.letterboxd,
-        }
-        for col, field in COLS.items():
-            v = (field.value or "").strip()
-            was_set = bool(self._current.get(col))
-            if v:
-                if col == "letterboxd":
-                    try:
-                        v = await normalize_letterboxd(self.ctx, v)
-                    except commands.BadArgument as error:
-                        await interaction.followup.send(str(error), ephemeral=True)
-                        return
-                await self.ctx.bot.pool.execute(
-                    f'INSERT INTO accounts (user_id, "{col}") VALUES ($1, $2) '
-                    f'ON CONFLICT (user_id) DO UPDATE SET "{col}" = $2',
-                    interaction.user.id,
-                    v,
-                )
-                added.append(f"{col}: {v}")
-            elif was_set:
-                await self.ctx.bot.pool.execute(
-                    f'UPDATE accounts SET "{col}" = NULL WHERE user_id = $1',
-                    interaction.user.id,
-                )
-                removed.append(col)
-        msg = []
-        if added:
-            msg.append("Linked: " + ", ".join(added))
-        if removed:
-            msg.append("Unlinked: " + ", ".join(removed))
-
-        # Update the original Components V2 account panel.
-        row = await self.ctx.bot.pool.fetchrow(
-            "SELECT lastfm, steam, roblox, letterboxd, anilist FROM accounts "
-            "WHERE user_id = $1",
-            interaction.user.id,
-        )
-        self._view.update_accounts(row)
-        if interaction.message:
-            await interaction.message.edit(
-                view=self._view,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-
         await interaction.followup.send(
-            "\n".join(msg) if msg else "No changes made.",
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
+            notice, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
 
 

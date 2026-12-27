@@ -7,8 +7,7 @@ import discord
 from discord.ext import commands, tasks
 
 from core import Cog, is_operational_guild
-from core.deletions import PRIVACY_LOCK
-from core.handoff import is_legacy_instance
+from services.privacy.deletions import PRIVACY_LOCK
 
 _RECORD = "SELECT record_presence($1, $2, $3, $4, $5)"
 Change = tuple[int, int, str | None, datetime, bool]
@@ -58,7 +57,7 @@ class StatusCog(Cog):
         # event.client_status is the individual dispatch, unlike the mutable
         # cached Member which may already contain the *next* update.
         if (
-            is_legacy_instance(self.bot)
+            self.bot.is_legacy_bot
             or event.guild_id is None
             or event.guild is None
             or event.guild.unavailable
@@ -82,7 +81,7 @@ class StatusCog(Cog):
 
     @commands.Cog.listener("on_raw_member_remove")
     async def _close_member_status(self, event: discord.RawMemberRemoveEvent) -> None:
-        if is_legacy_instance(self.bot) or is_operational_guild(event):
+        if self.bot.is_legacy_bot or is_operational_guild(event):
             return
         observed = discord.utils.utcnow()
         async with self._presence_lock:
@@ -91,7 +90,7 @@ class StatusCog(Cog):
     @commands.Cog.listener("on_guild_remove")
     @commands.Cog.listener("on_guild_unavailable")
     async def _close_guild_statuses(self, guild: discord.Guild) -> None:
-        if is_legacy_instance(self.bot) or is_operational_guild(guild):
+        if self.bot.is_legacy_bot or is_operational_guild(guild):
             return
         observed = discord.utils.utcnow()
         async with self._presence_lock:
@@ -155,7 +154,7 @@ class StatusCog(Cog):
     @commands.Cog.listener("on_guild_join")
     @commands.Cog.listener("on_guild_available")
     async def _sync_guild_presence(self, guild: discord.Guild) -> None:
-        if not is_legacy_instance(self.bot) and not is_operational_guild(guild):
+        if not self.bot.is_legacy_bot and not is_operational_guild(guild):
             await self._sync_statuses(guild.id)
 
     @commands.Cog.listener("on_disconnect")
@@ -165,7 +164,7 @@ class StatusCog(Cog):
     @commands.Cog.listener("on_ready")
     @commands.Cog.listener("on_resumed")
     async def _presence_connected(self) -> None:
-        if not is_legacy_instance(self.bot):
+        if not self.bot.is_legacy_bot:
             self._presence_disconnected = False
             self._last_presence_scan = None
             await self._check_presence()

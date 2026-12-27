@@ -6,7 +6,6 @@ import discord
 from discord.ext import commands
 
 from core import Cog, is_operational_guild
-from core.handoff import is_legacy_instance
 
 from .corn import (
     CORN_EMOJI,
@@ -28,7 +27,7 @@ class ReactionLogs(Cog):
 
     @commands.Cog.listener("on_raw_reaction_add")
     async def on_reaction_log(self, payload: discord.RawReactionActionEvent) -> None:
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         if is_operational_guild(payload):
             return

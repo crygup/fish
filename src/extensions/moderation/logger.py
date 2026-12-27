@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from dataclasses import dataclass
@@ -20,7 +21,8 @@ from utils.activities import (
     loggable_activities,
 )
 from utils.credentials import decrypt_credential, encrypt_credential
-from utils.formats import VOICE_ACTIVITIES, voice_duration
+from utils.formats import VOICE_ACTIVITIES, plural, voice_duration
+from utils.views import ChannelPages
 
 if TYPE_CHECKING:
     from extensions.context import GuildContext
@@ -28,24 +30,30 @@ if TYPE_CHECKING:
 
 LOGGER_EVENTS: dict[str, str] = {
     "avatar": "Avatar changes",
-    "member": "Member joins, leaves, name, and tag changes",
-    "activity": "Member game and activity changes",
-    "voice": "Voice joins, leaves, moves, screen sharing, mutes, deafens and durations",
-    "channel": "Channel, thread, and webhook changes",
+    "member": "Joins, leaves, names and tags",
+    "activity": "Games and activities",
+    "voice": "Voice activity and duration",
+    "channel": "Channels, threads and webhooks",
     "role": "Role changes",
-    "server": "Server, emoji, and sticker changes",
-    "moderation": "Bans, kicks, prunes, automod, and timeouts",
-    "message": "Message edits, deletions, pins, and purges",
+    "server": "Server settings, emojis and stickers",
+    "moderation": "Moderation and AutoMod",
+    "message": "Message edits, deletions and pins",
 }
 LOGGER_EVENT_ALIASES = {
     "vc": "voice",
-    "voice": "voice",
     "voice_channel": "voice",
     "voicechannel": "voice",
 }
 LOGGER_AVATAR_PATH = (
     Path(__file__).resolve().parents[2] / "files" / "images" / "pfp.jpg"
 )
+
+
+def _channel_error(exc: commands.CommandError | discord.HTTPException) -> str:
+    if isinstance(exc, discord.HTTPException):
+        logging.getLogger(__name__).warning("Could not set log channel", exc_info=True)
+        return "I couldn't set up that log channel."
+    return str(exc)
 
 
 def _asset_key(asset: discord.Asset | None) -> str | None:
@@ -57,6 +65,57 @@ def _display(value: object | None) -> str:
         return "None"
     value = discord.utils.escape_mentions(discord.utils.escape_markdown(str(value)))
     return value if len(value) <= 1000 else value[:997] + "..."
+
+
+_Change = tuple[str, object, object]
+
+
+def _attribute_changes(
+    before: object, after: object, attributes: Sequence[tuple[str, str]]
+) -> list[_Change]:
+    changes: list[_Change] = []
+    for attribute, label in attributes:
+        old = getattr(before, attribute, None)
+        new = getattr(after, attribute, None)
+        if old != new:
+            changes.append((label, old, new))
+    return changes
+
+
+def _add_changes(embed: discord.Embed, name: str, changes: Sequence[_Change]) -> None:
+    if changes:
+        embed.add_field(
+            name=name,
+            value="\n".join(
+                f"**{label}:** {_display(old)} -> {_display(new)}"
+                for label, old, new in changes
+            )[:1024],
+            inline=False,
+        )
+
+
+def _add_before_after(embed: discord.Embed, changes: Sequence[_Change]) -> None:
+    if changes:
+        embed.add_field(
+            name="Before",
+            value="\n".join(
+                f"**{label}:** {_display(old)}" for label, old, _ in changes
+            )[:1024],
+        )
+        embed.add_field(
+            name="After",
+            value="\n".join(
+                f"**{label}:** {_display(new)}" for label, _, new in changes
+            )[:1024],
+        )
+
+
+def _add_change(embed: discord.Embed, name: str, before: object, after: object) -> None:
+    embed.add_field(
+        name=name,
+        value=f"Before: {_display(before)}\nAfter: {_display(after)}",
+        inline=False,
+    )
 
 
 def _code_value(value: object | None) -> str:
@@ -91,6 +150,16 @@ def _message_sticker_signature(sticker: object) -> tuple[object, ...]:
     )
 
 
+def _message_metadata(message: discord.Message) -> tuple[object, ...]:
+    return (
+        getattr(message.flags, "value", None),
+        message.pinned,
+        message.tts,
+        repr(getattr(message, "components", None)),
+        repr(getattr(message, "poll", None)),
+    )
+
+
 def _attachment_lines(attachments: Sequence[discord.Attachment]) -> str:
     if not attachments:
         return "None"
@@ -104,6 +173,18 @@ def _attachment_lines(attachments: Sequence[discord.Attachment]) -> str:
 def _canonical_logger_event(event: str) -> str:
     normalized = event.strip().casefold().replace("-", "_")
     return LOGGER_EVENT_ALIASES.get(normalized, normalized)
+
+
+def _logger_choices(
+    current: str, configured: dict[str, int] | None = None
+) -> list[app_commands.Choice[str]]:
+    needle = current.casefold().strip()
+    return [
+        app_commands.Choice(name=label, value=event)
+        for event, label in LOGGER_EVENTS.items()
+        if (configured is None or event in configured)
+        and (needle in event.casefold() or needle in label.casefold())
+    ][:25]
 
 
 def _activity_identity_sort_key(
@@ -172,9 +253,7 @@ def _channel_permission_changes(
     for key in sorted(keys):
         previous_target = before_targets.get(key)
         current_target = after_targets.get(key)
-        target = current_target or previous_target
-        if target is None:
-            continue
+        target = current_target if current_target is not None else before_targets[key]
         previous = (
             before.overwrites_for(previous_target)
             if previous_target is not None
@@ -320,10 +399,13 @@ class _LoggerView(discord.ui.LayoutView):
     def __init__(self, ctx: GuildContext, *, timeout: float = 300) -> None:
         super().__init__(timeout=timeout)
         self.ctx = ctx
-        self.author_id = ctx.author.id
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await _authorize_logger_interaction(interaction, self.ctx)
+
+    async def _quit(self, interaction: discord.Interaction) -> None:
+        self.stop()
+        await interaction.response.edit_message(view=None)
 
 
 class LoggerChannelModal(discord.ui.Modal, title="Logger channel"):
@@ -359,7 +441,7 @@ class LoggerChannelModal(discord.ui.Modal, title="Logger channel"):
             commands.CheckFailure,
             discord.HTTPException,
         ) as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
+            await interaction.response.send_message(_channel_error(exc), ephemeral=True)
             return
         await interaction.response.send_message(
             f"{LOGGER_EVENTS[self.event]} will now be logged in {channel.mention}.",
@@ -381,10 +463,7 @@ class LoggerChannelPickerView(_LoggerView):
             label="Enter channel name/ID", style=discord.ButtonStyle.secondary
         )
         choose_text.callback = self._open_modal
-        current = discord.ui.Button(
-            label="Set to current channel", style=discord.ButtonStyle.success
-        )
-        current.callback = self._set_current
+        current = LoggerSetCurrentButton(cog, ctx, event)
         back = discord.ui.Button(label="Back", style=discord.ButtonStyle.secondary)
         back.callback = self._back
         quit_button = discord.ui.Button(
@@ -414,48 +493,11 @@ class LoggerChannelPickerView(_LoggerView):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    async def _set_current(self, interaction: discord.Interaction) -> None:
-        channel = self.ctx.channel
-        if not isinstance(channel, discord.TextChannel):
-            await interaction.response.send_message(
-                "The command must be run in a text channel to use this option.",
-                ephemeral=True,
-            )
-            return
-        try:
-            await self.cog._set_logger_channel(
-                self.ctx,
-                self.event,
-                channel,
-                announce=False,
-                actor_id=interaction.user.id,
-            )
-        except (
-            commands.BadArgument,
-            commands.CheckFailure,
-            discord.HTTPException,
-        ) as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
-            return
-        configured = await self.cog._configured_logger_channels(self.ctx.guild.id)
-        await interaction.response.edit_message(
-            view=LoggerPanelView(self.cog, self.ctx, configured),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
     async def _back(self, interaction: discord.Interaction) -> None:
-        configured = await self.cog._configured_logger_channels(self.ctx.guild.id)
-        await interaction.response.edit_message(
-            view=LoggerPanelView(self.cog, self.ctx, configured),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
-    async def _quit(self, interaction: discord.Interaction) -> None:
-        self.stop()
-        await interaction.response.edit_message(view=None)
+        await self.cog._show_logger_panel(self.ctx, interaction)
 
 
-class LoggerChannelPages(_LoggerView):
+class LoggerChannelPages(_LoggerView, ChannelPages):
     """Paginated text-channel picker used by the logger controls."""
 
     def __init__(self, cog: Logger, ctx: GuildContext, event: str) -> None:
@@ -466,59 +508,18 @@ class LoggerChannelPages(_LoggerView):
             (ch for ch in ctx.guild.text_channels if ch.permissions_for(ctx.author).view_channel),
             key=lambda channel: channel.position,
         )
-        self.page = 0
-        self.page_count = max(1, (len(self.channels) + 74) // 75)
         self._render()
 
     def _render(self) -> None:
-        self.clear_items()
-        page_channels = self.channels[self.page * 75 : (self.page + 1) * 75]
-        rows: list[discord.ui.Item[Any]] = []
-        for offset in range(0, len(page_channels), 25):
-            options = [
-                discord.SelectOption(
-                    label=channel.name[:100],
-                    value=str(channel.id),
-                    description=f"Position {channel.position}",
-                )
-                for channel in page_channels[offset : offset + 25]
-            ]
-            if not options:
-                continue
-            select = discord.ui.Select(
-                placeholder="Choose a text channel",
-                min_values=1,
-                max_values=1,
-                options=options,
-            )
-            select.callback = self._select_channel  # type: ignore[assignment]
-            rows.append(discord.ui.ActionRow(select))
-
-        previous = discord.ui.Button(label="<", style=discord.ButtonStyle.secondary)
-        previous.callback = self._previous
-        next_button = discord.ui.Button(label=">", style=discord.ButtonStyle.secondary)
-        next_button.callback = self._next
-        current = discord.ui.Button(
-            label="Set current channel", style=discord.ButtonStyle.secondary
-        )
-        current.callback = self._set_current
-        back = discord.ui.Button(label="Back", style=discord.ButtonStyle.secondary)
-        back.callback = self._back
-        quit_button = discord.ui.Button(
-            label="Quit", style=discord.ButtonStyle.secondary
-        )
-        quit_button.callback = self._quit
-        rows.append(
-            discord.ui.ActionRow(previous, next_button, current, back, quit_button)
-        )
-        self.add_item(
-            discord.ui.Container(
-                discord.ui.TextDisplay(
-                    f"## Choose {LOGGER_EVENTS[self.event]} channel\n"
-                    f"Page {self.page + 1}/{self.page_count} · {len(self.channels)} channels"
-                ),
-                *rows,
-            )
+        self._render_channels(
+            LOGGER_EVENTS[self.event],
+            select=self._select_channel,
+            current=LoggerSetCurrentButton(
+                self.cog, self.ctx, self.event,
+                label="Set current channel", style=discord.ButtonStyle.secondary,
+            ),
+            back=self._back,
+            quit=self._quit,
         )
 
     async def _select_channel(self, interaction: discord.Interaction) -> None:
@@ -548,88 +549,13 @@ class LoggerChannelPages(_LoggerView):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        try:
-            await self.cog._set_logger_channel(
-                self.ctx,
-                self.event,
-                channel,
-                announce=False,
-                actor_id=interaction.user.id,
-            )
-        except (
-            commands.BadArgument,
-            commands.CheckFailure,
-            discord.HTTPException,
-        ) as exc:
-            await interaction.response.send_message(
-                str(exc),
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        configured = await self.cog._configured_logger_channels(self.ctx.guild.id)
-        await interaction.response.edit_message(
-            view=LoggerPanelView(self.cog, self.ctx, configured),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
-    async def _previous(self, interaction: discord.Interaction) -> None:
-        self.page = (self.page - 1) % self.page_count
-        self._render()
-        await interaction.response.edit_message(
-            view=self, allowed_mentions=discord.AllowedMentions.none()
-        )
-
-    async def _next(self, interaction: discord.Interaction) -> None:
-        self.page = (self.page + 1) % self.page_count
-        self._render()
-        await interaction.response.edit_message(
-            view=self, allowed_mentions=discord.AllowedMentions.none()
-        )
-
-    async def _set_current(self, interaction: discord.Interaction) -> None:
-        channel = self.ctx.channel
-        if not isinstance(channel, discord.TextChannel):
-            await interaction.response.send_message(
-                "The command must be run in a text channel to use this option.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        try:
-            await self.cog._set_logger_channel(
-                self.ctx,
-                self.event,
-                channel,
-                announce=False,
-                actor_id=interaction.user.id,
-            )
-        except (
-            commands.BadArgument,
-            commands.CheckFailure,
-            discord.HTTPException,
-        ) as exc:
-            await interaction.response.send_message(
-                str(exc),
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        configured = await self.cog._configured_logger_channels(self.ctx.guild.id)
-        await interaction.response.edit_message(
-            view=LoggerPanelView(self.cog, self.ctx, configured),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self.cog._save_logger_channel(self.ctx, interaction, self.event, channel)
 
     async def _back(self, interaction: discord.Interaction) -> None:
         await interaction.response.edit_message(
             view=LoggerChannelPickerView(self.cog, self.ctx, self.event),
             allowed_mentions=discord.AllowedMentions.none(),
         )
-
-    async def _quit(self, interaction: discord.Interaction) -> None:
-        self.stop()
-        await interaction.response.edit_message(view=None)
 
 
 class LoggerConfigureButton(discord.ui.Button):
@@ -648,13 +574,19 @@ class LoggerConfigureButton(discord.ui.Button):
 
 
 class LoggerSetCurrentButton(discord.ui.Button):
-    def __init__(self, cog: Logger, ctx: GuildContext, event: str) -> None:
+    def __init__(
+        self,
+        cog: Logger,
+        ctx: GuildContext,
+        event: str,
+        *,
+        label: str = "Set to current channel",
+        style: discord.ButtonStyle = discord.ButtonStyle.success,
+    ) -> None:
         self.cog = cog
         self.ctx = ctx
         self.event = event
-        super().__init__(
-            label="Set to current channel", style=discord.ButtonStyle.success
-        )
+        super().__init__(label=label, style=style)
 
     async def callback(self, interaction: discord.Interaction) -> None:
         channel = self.ctx.channel
@@ -662,27 +594,10 @@ class LoggerSetCurrentButton(discord.ui.Button):
             await interaction.response.send_message(
                 "The command must be run in a text channel to use this option.",
                 ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        try:
-            await self.cog._set_logger_channel(
-                self.ctx,
-                self.event,
-                channel,
-                announce=False,
-                actor_id=interaction.user.id,
-            )
-        except (
-            commands.BadArgument,
-            commands.CheckFailure,
-            discord.HTTPException,
-        ) as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
-            return
-        configured = await self.cog._configured_logger_channels(self.ctx.guild.id)
-        await interaction.response.edit_message(
-            view=LoggerPanelView(self.cog, self.ctx, configured),
-        )
+        await self.cog._save_logger_channel(self.ctx, interaction, self.event, channel)
 
 
 class LoggerPanelView(_LoggerView):
@@ -722,7 +637,6 @@ class Logger(Cog):
 
     # Kept as a fallback for management scripts and tests that construct a
     # lightweight bot without the runtime identity properties.
-    LEGACY_BOT_ID = 876391494485950504
     REPLACEMENT_BOT_ID = 1537535633038381190
 
     _pending_purges: dict[tuple[int, int], float]
@@ -753,39 +667,6 @@ class Logger(Cog):
         except (TypeError, ValueError):
             return False
 
-    def _is_legacy_instance(self) -> bool:
-        return self.bot.is_legacy_bot
-
-    def _replacement_member_present(self, guild: discord.Guild) -> bool:
-        """Return whether the replacement application is in *guild*.
-
-        Bot members are normally cached even when a deployment has not
-        enabled privileged member chunking.  Iterate the cache as a fallback
-        for lightweight guild doubles used in tests.
-        """
-
-        replacement_id = self.REPLACEMENT_BOT_ID
-        marker = getattr(self.bot, "new_bot_id", None)
-        if marker is not None:
-            try:
-                replacement_id = int(
-                    cast(Any, marker() if callable(marker) else marker)
-                )
-            except (TypeError, ValueError):
-                pass
-        try:
-            if guild.get_member(replacement_id) is not None:
-                return True
-        except (AttributeError, TypeError):
-            pass
-        for member in list(getattr(guild, "members", ()) or ()):
-            try:
-                if int(getattr(member, "id", 0)) == replacement_id:
-                    return True
-            except (TypeError, ValueError):
-                continue
-        return False
-
     async def _logger_webhook_owner_id(self, url: object) -> int | None:
         """Resolve the account that owns a logger webhook, when possible."""
 
@@ -793,39 +674,10 @@ class Logger(Cog):
         if session is None:
             return None
         try:
-            # A webhook URL alone performs an unauthenticated token fetch.
-            # Discord omits the ``user`` field for that endpoint, which made
-            # every replacement-bot restart look like it was still pointing
-            # at a legacy webhook and caused another webhook to be created.
-            # Attach the bot client and its token so the owner is included in
-            # the response.  The token is passed directly to discord.py and
-            # is never included in logs or persisted here.
-            # ``Client.fetch_webhook`` always uses the bot's authenticated
-            # REST client and returns the creator in the webhook payload.  It
-            # also avoids passing the bot token through a partial webhook
-            # object, which can silently fall back to the webhook token when
-            # a client is not fully initialized during startup.
+            # Only an authenticated fetch includes the webhook creator.
             partial = discord.Webhook.from_url(str(url), session=session)
-            fetch_webhook = getattr(self.bot, "fetch_webhook", None)
-            if callable(fetch_webhook):
-                fetched = await cast(Any, fetch_webhook)(partial.id)
-            else:
-                bot_token = getattr(getattr(self.bot, "http", None), "token", None)
-                webhook = discord.Webhook.from_url(
-                    str(url),
-                    session=session,
-                    client=self.bot,
-                    bot_token=bot_token or None,
-                )
-                fetched = await webhook.fetch()
-        except (
-            discord.HTTPException,
-            discord.NotFound,
-            discord.Forbidden,
-            TypeError,
-            ValueError,
-            AttributeError,
-        ):
+            fetched = await self.bot.fetch_webhook(partial.id)
+        except (discord.HTTPException, TypeError, ValueError):
             # A deleted/invalid URL is handled by the normal lazy replacement
             # path when the first event is emitted.
             return None
@@ -1166,14 +1018,7 @@ class Logger(Cog):
                 f"{change.channel_label} was updated.",
                 color=discord.Colour.orange(),
             )
-            embed.add_field(
-                name="Position",
-                value=(
-                    f"Before: {_display(change.before_position)}\n"
-                    f"After: {_display(change.after_position)}"
-                ),
-                inline=False,
-            )
+            _add_change(embed, "Position", change.before_position, change.after_position)
             Logger._add_item_id(embed, discord.Object(change.channel_id))
             return embed
 
@@ -1212,14 +1057,7 @@ class Logger(Cog):
             f"{change.role_label} was moved.",
             color=discord.Colour.orange(),
         )
-        embed.add_field(
-            name="Position",
-            value=(
-                f"Before: {_display(change.before_position)}\n"
-                f"After: {_display(change.after_position)}"
-            ),
-            inline=False,
-        )
+        _add_change(embed, "Position", change.before_position, change.after_position)
         Logger._add_item_id(embed, discord.Object(change.role_id))
         return embed
 
@@ -1236,9 +1074,6 @@ class Logger(Cog):
             getattr(target, "channel_id", None),
             getattr(getattr(target, "channel", None), "id", None),
             getattr(getattr(entry, "extra", None), "channel", None),
-            getattr(
-                getattr(getattr(entry, "extra", None), "channel", None), "id", None
-            ),
         ):
             if isinstance(value, int):
                 return value
@@ -1432,11 +1267,8 @@ class Logger(Cog):
             ),
             inline=True,
         )
-        embed.add_field(
-            name="Reason",
-            value=_display(reason or "Not provided"),
-            inline=False,
-        )
+        if reason:
+            embed.add_field(name="Reason", value=_display(reason), inline=False)
 
     def _set_purge_pending(self, guild_id: int, channel_id: int) -> None:
         now = time.monotonic()
@@ -1449,20 +1281,6 @@ class Logger(Cog):
         expires_at = pending.pop((guild_id, channel_id), None)
         return expires_at is not None and expires_at > time.monotonic()
 
-    @staticmethod
-    def _bulk_delete_content(messages: Sequence[discord.Message]) -> str | None:
-        entries = [
-            f"`{message.id}`: {_display(message.content)}"
-            for message in messages
-            if message.content
-        ]
-        if not entries:
-            return None
-        content = "\n".join(entries)
-        if len(content) > 1024:
-            content = content[:1021].rsplit("\n", 1)[0] + "..."
-        return content
-
     def _bulk_delete_embed(
         self,
         channel: discord.abc.Messageable,
@@ -1471,58 +1289,91 @@ class Logger(Cog):
     ) -> discord.Embed:
         channel_name = getattr(channel, "mention", "this channel")
         embed = self._embed(
-            "Messages purged",
-            f"{len(message_ids):,} messages were bulk deleted in {channel_name}.",
+            f"Purged {plural(len(message_ids)):message} in {channel_name}",
+            None,
             color=discord.Colour.red(),
         )
-        embed.add_field(
-            name="Message IDs",
-            value=" ".join(f"`{message_id}`" for message_id in message_ids[:20])
-            + (" ..." if len(message_ids) > 20 else ""),
-            inline=False,
-        )
-        content = self._bulk_delete_content(messages)
-        if content:
-            embed.add_field(name="Content", value=content, inline=False)
+        preview: dict[int, str] = {}
+        remaining = 1024
+        for message in messages:
+            if not message.content:
+                continue
+            line = f"`{message.id}`: {_display(message.content)}"
+            if len(line) > remaining:
+                if not preview:
+                    preview[message.id] = line[:1021] + "..."
+                break
+            preview[message.id] = line
+            remaining -= len(line) + 1
+        if preview:
+            embed.add_field(name="Content", value="\n".join(preview.values()), inline=False)
+        other_ids = [message_id for message_id in message_ids if message_id not in preview]
+        if other_ids:
+            embed.add_field(
+                name="Other message IDs" if preview else "Message IDs",
+                value=" ".join(f"`{message_id}`" for message_id in other_ids[:20])
+                + (" ..." if len(other_ids) > 20 else ""),
+                inline=False,
+            )
         return embed
 
     async def _logger_list(self, ctx: GuildContext) -> None:
-        rows = await self.bot.pool.fetch(
-            "SELECT event, channel_id FROM guild_log_channels "
-            "WHERE guild_id = $1 ORDER BY event",
-            ctx.guild.id,
-        )
-        configured = {
-            _canonical_logger_event(str(row["event"])): int(row["channel_id"])
-            for row in rows
-        }
+        configured = await self._configured_logger_channels(ctx.guild.id)
         description = "\n".join(
-            f"**{label}** — <#{configured[event]}>"
+            f"**{label}:** <#{configured[event]}>"
             for event, label in LOGGER_EVENTS.items()
             if event in configured
         )
-        if not description:
-            description = "No event logging channels are configured."
-
         embed = discord.Embed(
-            title=f"Event logger for {ctx.guild.name}",
-            description=description,
+            title=f"Event logs for {ctx.guild.name}",
+            description=description or f"Set a log channel with `{ctx.get_prefix}logger set <event> #channel`.",
             color=self.bot.embedcolor,
-        )
-        embed.set_footer(
-            text="Use `fish logger set <event> #channel` to configure one."
         )
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     async def _configured_logger_channels(self, guild_id: int) -> dict[str, int]:
         rows = await self.bot.pool.fetch(
-            "SELECT event, channel_id FROM guild_log_channels WHERE guild_id = $1",
+            "SELECT event, channel_id FROM guild_log_channels "
+            "WHERE guild_id = $1 ORDER BY event",
             guild_id,
         )
         return {
             _canonical_logger_event(str(row["event"])): int(row["channel_id"])
             for row in rows
         }
+
+    async def _show_logger_panel(
+        self, ctx: GuildContext, interaction: discord.Interaction
+    ) -> None:
+        configured = await self._configured_logger_channels(ctx.guild.id)
+        await interaction.response.edit_message(
+            view=LoggerPanelView(self, ctx, configured),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def _save_logger_channel(
+        self,
+        ctx: GuildContext,
+        interaction: discord.Interaction,
+        event: str,
+        channel: discord.TextChannel,
+    ) -> None:
+        try:
+            await self._set_logger_channel(
+                ctx, event, channel, announce=False, actor_id=interaction.user.id
+            )
+        except (
+            commands.BadArgument,
+            commands.CheckFailure,
+            discord.HTTPException,
+        ) as exc:
+            await interaction.response.send_message(
+                _channel_error(exc),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await self._show_logger_panel(ctx, interaction)
 
     async def _set_logger_channel(
         self,
@@ -1846,12 +1697,7 @@ class Logger(Cog):
     async def logger_set_event_autocomplete(
         self, _interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
-        needle = current.casefold().strip()
-        return [
-            app_commands.Choice(name=label, value=event)
-            for event, label in LOGGER_EVENTS.items()
-            if not needle or needle in event.casefold() or needle in label.casefold()
-        ][:25]
+        return _logger_choices(current)
 
     @logger_clear.autocomplete("event")
     async def logger_clear_event_autocomplete(
@@ -1864,17 +1710,7 @@ class Logger(Cog):
         ):
             return []
         configured = await self._configured_logger_channels(interaction.guild_id)
-        needle = current.casefold().strip()
-        return [
-            app_commands.Choice(name=LOGGER_EVENTS[event], value=event)
-            for event in LOGGER_EVENTS
-            if event in configured
-            and (
-                not needle
-                or needle in event.casefold()
-                or needle in LOGGER_EVENTS[event].casefold()
-            )
-        ][:25]
+        return _logger_choices(current, configured)
 
     async def _emit_logger(
         self,
@@ -1899,7 +1735,7 @@ class Logger(Cog):
         # for the replacement member to appear in this guild: gateway events
         # can arrive in either order and emitting here would duplicate logs or
         # recreate legacy webhooks while the new process is taking ownership.
-        if self._is_legacy_instance():
+        if self.bot.is_legacy_bot:
             return
         # A server administrator can disable all logger writes from the
         # settings panel.  Check the in-memory setting before doing any
@@ -1933,35 +1769,9 @@ class Logger(Cog):
         webhook_url = decrypt_credential(row["webhook_url"])
         try:
             if not webhook_url:
-                async with self._webhook_lock(guild.id, event):
-                    # Re-read under the lock so simultaneous events cannot create duplicates.
-                    row = await self.bot.pool.fetchrow(
-                        "SELECT channel_id, webhook_url "
-                        "FROM guild_log_channels WHERE guild_id = $1 AND event = $2",
-                        guild.id,
-                        event,
-                    )
-                    if row is None:
-                        return
-                    locked_channel = guild.get_channel(int(row["channel_id"]))
-                    if not isinstance(locked_channel, discord.TextChannel):
-                        return
-                    channel = locked_channel
-                    webhook_url = decrypt_credential(row["webhook_url"])
-                    if not webhook_url:
-                        bot_id = self.bot.user.id if self.bot.user else None
-                        webhook_url = (
-                            await self._create_logger_webhook(
-                                channel, event, created_by=bot_id
-                            )
-                        ).url
-                        await self.bot.pool.execute(
-                            "UPDATE guild_log_channels SET webhook_url = $1 "
-                            "WHERE guild_id = $2 AND event = $3",
-                            encrypt_credential(webhook_url),
-                            guild.id,
-                            event,
-                        )
+                webhook_url = await self._replace_missing_logger_webhook(guild, event)
+                if webhook_url is None:
+                    return
             webhook = discord.Webhook.from_url(
                 str(webhook_url), session=self.bot.session
             )
@@ -1991,9 +1801,9 @@ class Logger(Cog):
             )
 
     async def _replace_missing_logger_webhook(
-        self, guild: discord.Guild, event: str, failed_url: object
+        self, guild: discord.Guild, event: str, failed_url: str | None = None
     ) -> str | None:
-        """Replace a deleted logger webhook without creating race duplicates."""
+        """Create a missing webhook once, or reuse a concurrent replacement."""
         async with self._webhook_lock(guild.id, event):
             row = await self.bot.pool.fetchrow(
                 "SELECT channel_id, webhook_url FROM guild_log_channels "
@@ -2003,12 +1813,12 @@ class Logger(Cog):
             )
             if row is None:
                 return None
-            current_url = decrypt_credential(row["webhook_url"])
-            if current_url and str(current_url) != str(failed_url):
-                return str(current_url)
             channel = guild.get_channel(int(row["channel_id"]))
             if not isinstance(channel, discord.TextChannel):
                 return None
+            current_url = decrypt_credential(row["webhook_url"])
+            if current_url and current_url != failed_url:
+                return current_url
             bot_id = self.bot.user.id if self.bot.user else None
             webhook = await self._create_logger_webhook(
                 channel, event, created_by=bot_id
@@ -2446,47 +2256,41 @@ class Logger(Cog):
         changes: list[str] = []
         channel_changed = before.channel != after.channel
         if channel_changed:
-            before_channel = (
-                before.channel.mention
-                if before.channel is not None
-                else "Not connected"
-            )
-            after_channel = (
-                after.channel.mention if after.channel is not None else "Not connected"
-            )
-            if before.channel is None:
-                changes.append(f"Joined {after_channel}")
-            elif after.channel is None:
-                changes.append(f"Left {before_channel}")
-            else:
-                changes.append(f"Moved from {before_channel} to {after_channel}")
+            if before.channel is None and after.channel is not None:
+                changes.append(f"joined {after.channel.mention}")
+            elif before.channel is not None and after.channel is None:
+                changes.append(f"left {before.channel.mention}")
+            elif before.channel is not None and after.channel is not None:
+                changes.append(f"moved from {before.channel.mention} to {after.channel.mention}")
 
         voice_flags = (
-            ("mute", "Server mute"),
-            ("deaf", "Server deafen"),
-            ("self_mute", "Self mute"),
-            ("self_deaf", "Self deafen"),
-            ("self_stream", "Screen share"),
-            ("self_video", "Camera"),
-            ("suppress", "Stage suppression"),
+            ("mute", "was server muted", "was server unmuted"),
+            ("deaf", "was server deafened", "was server undeafened"),
+            ("self_mute", "muted", "unmuted"),
+            ("self_deaf", "deafened", "undeafened"),
+            ("self_stream", "started streaming", "stopped streaming"),
+            ("self_video", "turned their camera on", "turned their camera off"),
+            ("suppress", "moved to the audience", "became a speaker"),
         )
         server_state_changed = False
-        for attribute, label in voice_flags:
+        for attribute, enabled, disabled in voice_flags:
             previous = getattr(before, attribute, False)
             current = getattr(after, attribute, False)
             if previous == current:
                 continue
-            state = "enabled" if current else "disabled"
-            changes.append(f"{label} {state}")
+            changes.append(enabled if current else disabled)
             if attribute in {"mute", "deaf", "suppress"}:
                 server_state_changed = True
 
         if not changes:
             return
 
+        summary = f"{member.mention} {', '.join(changes)}"
+        if not channel_changed and after.channel:
+            summary += f" in {after.channel.mention}"
         embed = self._embed(
-            "Voice channel updated",
-            f"{member.mention}'s voice state was updated.",
+            summary,
+            None,
             color=(
                 discord.Colour.green()
                 if before.channel is None and after.channel is not None
@@ -2511,33 +2315,18 @@ class Logger(Cog):
         elif server_state_changed:
             audit_action = discord.AuditLogAction.member_update
 
-        if audit_action is None:
-            embed.add_field(
-                name="Member",
-                value=f"{_display(member.name)}\n{member.mention}",
-                inline=True,
-            )
-        embed.add_field(
-            name="Changes",
-            value="\n".join(changes)[:1024],
-            inline=False,
-        )
         cache = self.bot.db_cache
         if (
             times
-            and cache.tracking_consent_given(member.id)
-            and cache.user_history_is_public(member.id)
-            and not cache.user_tracking_opted_out(member.id, "voice")
+            and cache.user_history_is_public(member.id, "voice")
             and cache.guild_history_is_public(member.guild.id)
             and cache.guild_tracking_enabled(member.guild.id, "voice")
         ):
-            embed.add_field(
-                name="Time in the previous channel" if channel_changed else "Duration",
-                value="\n".join(
-                    f"{label} · **{voice_duration(times[key])}**"
-                    for key, label in VOICE_ACTIVITIES if key in times
-                ),
-                inline=False,
+            duration_label = "Previous channel" if channel_changed and after.channel else "Duration"
+            embed.description = " · ".join(
+                f"{label}: **{voice_duration(times[key])}**"
+                for key, label in (("total", duration_label), *VOICE_ACTIVITIES)
+                if key in times
             )
         self._add_item_id(embed, member)
         await self._emit_logger(
@@ -2546,7 +2335,6 @@ class Logger(Cog):
             embed,
             audit_action=audit_action,
             audit_target_id=member.id if audit_action is not None else None,
-            audit_target=member if audit_action is not None else None,
             audit_actor_label="Moderator" if audit_action is not None else "Changed by",
         )
 
@@ -2554,16 +2342,11 @@ class Logger(Cog):
     async def logger_member_join(self, member: discord.Member) -> None:
         if member.bot:
             embed = self._embed(
-                "Bot added",
-                f"{member.mention} was added to the server.",
+                f"Bot added: {member.mention}",
+                None,
                 color=discord.Colour.green(),
             )
             embed.set_author(name=str(member), icon_url=member.display_avatar.url)
-            embed.add_field(
-                name="Bot",
-                value=f"{_display(member.name)}\n{member.mention}",
-                inline=True,
-            )
             self._add_item_id(embed, member)
             await self._emit_logger(
                 member.guild,
@@ -2576,8 +2359,8 @@ class Logger(Cog):
             return
 
         embed = self._embed(
-            "Member joined",
-            f"{member.mention} joined the server.",
+            f"{member.mention} joined the server",
+            None,
             color=discord.Colour.green(),
         )
         embed.set_author(name=str(member), icon_url=member.display_avatar.url)
@@ -2716,12 +2499,7 @@ class Logger(Cog):
             ("invitable", "Invitable"),
             ("applied_tags", "Applied tags"),
         )
-        changes: list[tuple[str, object, object]] = []
-        for attribute, label in attributes:
-            old = getattr(before, attribute, None)
-            new = getattr(after, attribute, None)
-            if old != new:
-                changes.append((label, old, new))
+        changes = _attribute_changes(before, after, attributes)
         before_parent = getattr(getattr(before, "parent", None), "id", None)
         after_parent = getattr(getattr(after, "parent", None), "id", None)
         if before_parent != after_parent:
@@ -2733,14 +2511,7 @@ class Logger(Cog):
             f"{after.mention} was updated.",
             color=discord.Colour.orange(),
         )
-        embed.add_field(
-            name="Changes",
-            value="\n".join(
-                f"**{label}:** {_display(old)} -> {_display(new)}"
-                for label, old, new in changes
-            )[:1024],
-            inline=False,
-        )
+        _add_changes(embed, "Changes", changes)
         self._add_item_id(embed, after)
         await self._emit_logger(
             after.guild,
@@ -2773,18 +2544,9 @@ class Logger(Cog):
             ("available_tags", "Available tags"),
             ("default_reaction_emoji", "Default reaction emoji"),
         )
-        metadata_changes = [
-            (
-                label,
-                getattr(before, attribute, None),
-                getattr(after, attribute, None),
-            )
-            for attribute, label in metadata_attributes
-            if getattr(before, attribute, None) != getattr(after, attribute, None)
-        ]
+        metadata_changes = _attribute_changes(before, after, metadata_attributes)
         if before_category != after_category:
             metadata_changes.append(("Category", before.category, after.category))
-        metadata_changed = bool(metadata_changes)
         before_position = getattr(before, "position", None)
         after_position = getattr(after, "position", None)
         position_changed = before_position != after_position
@@ -2792,40 +2554,18 @@ class Logger(Cog):
             before,
             after,
         )
-        if not metadata_changed and not position_changed and not permission_changes:
-            return
-        if position_changed and not metadata_changed and not permission_changes:
-            self._queue_channel_position_update(before, after)
+        if not metadata_changes and not permission_changes:
+            if position_changed:
+                self._queue_channel_position_update(before, after)
             return
         embed = self._embed(
             "Channel updated",
             f"{after.mention} was updated.",
             color=discord.Colour.orange(),
         )
-        if metadata_changed:
-            embed.add_field(
-                name="Before",
-                value="\n".join(
-                    f"**{label}:** {_display(old)}"
-                    for label, old, _ in metadata_changes
-                )[:1024],
-            )
-            embed.add_field(
-                name="After",
-                value="\n".join(
-                    f"**{label}:** {_display(new)}"
-                    for label, _, new in metadata_changes
-                )[:1024],
-            )
+        _add_before_after(embed, metadata_changes)
         if position_changed:
-            embed.add_field(
-                name="Position",
-                value=(
-                    f"Before: {_display(before_position)}\n"
-                    f"After: {_display(after_position)}"
-                ),
-                inline=False,
-            )
+            _add_change(embed, "Position", before_position, after_position)
         if permission_changes:
             permission_text = "\n\n".join(permission_changes)
             if len(permission_text) > 1024:
@@ -2936,18 +2676,7 @@ class Logger(Cog):
         before_unicode_emoji = getattr(before, "unicode_emoji", None)
         after_unicode_emoji = getattr(after, "unicode_emoji", None)
         unicode_emoji_changed = before_unicode_emoji != after_unicode_emoji
-        if (
-            before.name == after.name
-            and not permission_changes
-            and not color_changed
-            and not position_changed
-            and not hoist_changed
-            and not mentionable_changed
-            and not icon_changed
-            and not unicode_emoji_changed
-        ):
-            return
-        if position_changed and not (
+        if not (
             before.name != after.name
             or permission_changes
             or color_changed
@@ -2956,10 +2685,9 @@ class Logger(Cog):
             or icon_changed
             or unicode_emoji_changed
         ):
-            # Reordering one role causes Discord to dispatch position-only
-            # updates for every role shifted around it.  Batch those updates
-            # and emit only the first changed role after the reorder settles.
-            self._queue_role_position_update(before, after)
+            if position_changed:
+                # A single reorder shifts every role between the old and new positions.
+                self._queue_role_position_update(before, after)
             return
         embed = self._embed(
             "Role updated",
@@ -2979,23 +2707,9 @@ class Logger(Cog):
                 inline=False,
             )
         if color_changed:
-            embed.add_field(
-                name="Color",
-                value=(
-                    f"Before: {_display(before.colour)}\n"
-                    f"After: {_display(after.colour)}"
-                ),
-                inline=False,
-            )
+            _add_change(embed, "Color", before.colour, after.colour)
         if position_changed:
-            embed.add_field(
-                name="Position",
-                value=(
-                    f"Before: {_display(before.position)}\n"
-                    f"After: {_display(after.position)}"
-                ),
-                inline=False,
-            )
+            _add_change(embed, "Position", before.position, after.position)
         if hoist_changed:
             embed.add_field(
                 name="Hoisted",
@@ -3011,23 +2725,12 @@ class Logger(Cog):
                 inline=False,
             )
         if icon_changed:
-            embed.add_field(
-                name="Role icon",
-                value=f"Before: {_display(before_icon)}\nAfter: {_display(after_icon)}",
-                inline=False,
-            )
+            _add_change(embed, "Role icon", before_icon, after_icon)
             role_icon = getattr(after, "icon", None)
             if role_icon is not None:
                 embed.set_thumbnail(url=role_icon.url)
         if unicode_emoji_changed:
-            embed.add_field(
-                name="Unicode emoji",
-                value=(
-                    f"Before: {_display(before_unicode_emoji)}\n"
-                    f"After: {_display(after_unicode_emoji)}"
-                ),
-                inline=False,
-            )
+            _add_change(embed, "Unicode emoji", before_unicode_emoji, after_unicode_emoji)
         self._add_item_id(embed, after)
         await self._emit_logger(
             after.guild,
@@ -3067,11 +2770,7 @@ class Logger(Cog):
             ("system_channel_flags", "System channel flags"),
             ("preferred_locale", "Preferred locale"),
         )
-        scalar_changes = [
-            (label, getattr(before, attribute, None), getattr(after, attribute, None))
-            for attribute, label in scalar_attributes
-            if getattr(before, attribute, None) != getattr(after, attribute, None)
-        ]
+        scalar_changes = _attribute_changes(before, after, scalar_attributes)
         channel_attributes = (
             ("afk_channel", "AFK channel"),
             ("rules_channel", "Rules channel"),
@@ -3079,11 +2778,7 @@ class Logger(Cog):
             ("public_updates_channel", "Public updates channel"),
             ("safety_alerts_channel", "Safety alerts channel"),
         )
-        channel_changes = [
-            (label, getattr(before, attribute, None), getattr(after, attribute, None))
-            for attribute, label in channel_attributes
-            if getattr(before, attribute, None) != getattr(after, attribute, None)
-        ]
+        channel_changes = _attribute_changes(before, after, channel_attributes)
         if not asset_changes and not scalar_changes and not channel_changes:
             return
         embed = self._embed(
@@ -3091,37 +2786,9 @@ class Logger(Cog):
             None,
             color=discord.Colour.orange(),
         )
-        if scalar_changes:
-            embed.add_field(
-                name="Before",
-                value="\n".join(
-                    f"**{label}:** {_display(old)}" for label, old, _ in scalar_changes
-                )[:1024],
-            )
-            embed.add_field(
-                name="After",
-                value="\n".join(
-                    f"**{label}:** {_display(new)}" for label, _, new in scalar_changes
-                )[:1024],
-            )
-        if channel_changes:
-            embed.add_field(
-                name="Channel changes",
-                value="\n".join(
-                    f"**{label}:** {_display(old)} -> {_display(new)}"
-                    for label, old, new in channel_changes
-                )[:1024],
-                inline=False,
-            )
-        if asset_changes:
-            embed.add_field(
-                name="Asset changes",
-                value="\n".join(
-                    f"**{label}:** {_display(old)} -> {_display(new)}"
-                    for label, old, new in asset_changes
-                )[:1024],
-                inline=False,
-            )
+        _add_before_after(embed, scalar_changes)
+        _add_changes(embed, "Channel changes", channel_changes)
+        _add_changes(embed, "Asset changes", asset_changes)
         if after.icon:
             embed.set_thumbnail(url=after.icon.url)
         if after.banner:
@@ -3133,6 +2800,19 @@ class Logger(Cog):
             embed,
             audit_action=discord.AuditLogAction.guild_update,
             audit_target_id=after.id,
+        )
+
+    async def _emit_expression_change(
+        self,
+        guild: discord.Guild,
+        embed: discord.Embed,
+        item: discord.Emoji | discord.GuildSticker,
+        action: discord.AuditLogAction,
+    ) -> None:
+        embed.set_thumbnail(url=item.url)
+        self._add_item_id(embed, discord.Object(item.id))
+        await self._emit_logger(
+            guild, "server", embed, audit_action=action, audit_target_id=item.id
         )
 
     @staticmethod
@@ -3161,14 +2841,8 @@ class Logger(Cog):
                 f"{emoji} `{_display(emoji.name)}` was created.",
                 color=discord.Colour.green(),
             )
-            embed.set_thumbnail(url=emoji.url)
-            self._add_item_id(embed, discord.Object(emoji.id))
-            await self._emit_logger(
-                guild,
-                "server",
-                embed,
-                audit_action=discord.AuditLogAction.emoji_create,
-                audit_target_id=emoji.id,
+            await self._emit_expression_change(
+                guild, embed, emoji, discord.AuditLogAction.emoji_create
             )
 
         for emoji_id in before_by_id.keys() - after_by_id.keys():
@@ -3178,14 +2852,8 @@ class Logger(Cog):
                 f"`{_display(emoji.name)}` was deleted.",
                 color=discord.Colour.red(),
             )
-            embed.set_thumbnail(url=emoji.url)
-            self._add_item_id(embed, discord.Object(emoji.id))
-            await self._emit_logger(
-                guild,
-                "server",
-                embed,
-                audit_action=discord.AuditLogAction.emoji_delete,
-                audit_target_id=emoji.id,
+            await self._emit_expression_change(
+                guild, embed, emoji, discord.AuditLogAction.emoji_delete
             )
 
         for emoji_id in before_by_id.keys() & after_by_id.keys():
@@ -3208,14 +2876,8 @@ class Logger(Cog):
                 name="Before", value=self._emoji_summary(old_emoji), inline=True
             )
             embed.add_field(name="After", value=self._emoji_summary(emoji), inline=True)
-            embed.set_thumbnail(url=emoji.url)
-            self._add_item_id(embed, discord.Object(emoji.id))
-            await self._emit_logger(
-                guild,
-                "server",
-                embed,
-                audit_action=discord.AuditLogAction.emoji_update,
-                audit_target_id=emoji.id,
+            await self._emit_expression_change(
+                guild, embed, emoji, discord.AuditLogAction.emoji_update
             )
 
     @staticmethod
@@ -3243,14 +2905,8 @@ class Logger(Cog):
                 f"`{_display(sticker.name)}` was created.",
                 color=discord.Colour.green(),
             )
-            embed.set_thumbnail(url=sticker.url)
-            self._add_item_id(embed, discord.Object(sticker.id))
-            await self._emit_logger(
-                guild,
-                "server",
-                embed,
-                audit_action=discord.AuditLogAction.sticker_create,
-                audit_target_id=sticker.id,
+            await self._emit_expression_change(
+                guild, embed, sticker, discord.AuditLogAction.sticker_create
             )
 
         for sticker_id in before_by_id.keys() - after_by_id.keys():
@@ -3260,14 +2916,8 @@ class Logger(Cog):
                 f"`{_display(sticker.name)}` was deleted.",
                 color=discord.Colour.red(),
             )
-            embed.set_thumbnail(url=sticker.url)
-            self._add_item_id(embed, discord.Object(sticker.id))
-            await self._emit_logger(
-                guild,
-                "server",
-                embed,
-                audit_action=discord.AuditLogAction.sticker_delete,
-                audit_target_id=sticker.id,
+            await self._emit_expression_change(
+                guild, embed, sticker, discord.AuditLogAction.sticker_delete
             )
 
         for sticker_id in before_by_id.keys() & after_by_id.keys():
@@ -3290,14 +2940,8 @@ class Logger(Cog):
             embed.add_field(
                 name="After", value=self._sticker_summary(sticker), inline=True
             )
-            embed.set_thumbnail(url=sticker.url)
-            self._add_item_id(embed, discord.Object(sticker.id))
-            await self._emit_logger(
-                guild,
-                "server",
-                embed,
-                audit_action=discord.AuditLogAction.sticker_update,
-                audit_target_id=sticker.id,
+            await self._emit_expression_change(
+                guild, embed, sticker, discord.AuditLogAction.sticker_update
             )
 
     @commands.Cog.listener("on_message_edit")
@@ -3316,35 +2960,30 @@ class Logger(Cog):
         stickers_changed = tuple(
             _message_sticker_signature(item) for item in before.stickers
         ) != tuple(_message_sticker_signature(item) for item in after.stickers)
-        metadata_before = (
-            getattr(before.flags, "value", None),
-            before.pinned,
-            before.tts,
-            repr(getattr(before, "components", None)),
-            repr(getattr(before, "poll", None)),
-        )
-        metadata_after = (
-            getattr(after.flags, "value", None),
-            after.pinned,
-            after.tts,
-            repr(getattr(after, "components", None)),
-            repr(getattr(after, "poll", None)),
-        )
-        metadata_changed = metadata_before != metadata_after
+        metadata_changes = [
+            (label, old, new)
+            for label, old, new in zip(
+                ("Flags", "Pinned", "TTS", "Components", "Poll"),
+                _message_metadata(before),
+                _message_metadata(after),
+                strict=True,
+            )
+            if old != new
+        ]
         if not any(
             (
                 content_changed,
                 attachments_changed,
                 embeds_changed,
                 stickers_changed,
-                metadata_changed,
+                metadata_changes,
             )
         ):
             return
         channel_name = getattr(after.channel, "mention", "this channel")
         embed = self._embed(
-            "Message edited",
-            f"A message in {channel_name} was edited.",
+            f"Message edited in {channel_name}",
+            None,
             color=discord.Colour.orange(),
         )
         embed.add_field(
@@ -3382,25 +3021,7 @@ class Logger(Cog):
                 ),
                 inline=True,
             )
-        if metadata_changed:
-            metadata_changes = []
-            for label, old, new in (
-                ("Flags", metadata_before[0], metadata_after[0]),
-                ("Pinned", metadata_before[1], metadata_after[1]),
-                ("TTS", metadata_before[2], metadata_after[2]),
-                ("Components", metadata_before[3], metadata_after[3]),
-                ("Poll", metadata_before[4], metadata_after[4]),
-            ):
-                if old != new:
-                    metadata_changes.append(
-                        f"**{label}:** {_display(old)} -> {_display(new)}"
-                    )
-            if metadata_changes:
-                embed.add_field(
-                    name="Metadata changes",
-                    value="\n".join(metadata_changes)[:1024],
-                    inline=False,
-                )
+        _add_changes(embed, "Metadata changes", metadata_changes)
         self._add_item_id(embed, after)
         await self._emit_logger(before.guild, "message", embed)
 
@@ -3421,8 +3042,7 @@ class Logger(Cog):
         # in large batches.
         if cached is None:
             return
-        description = f"A message in {channel_name} was deleted."
-        embed = self._embed("Message deleted", description, color=discord.Colour.red())
+        embed = self._embed(f"Message deleted in {channel_name}", None, color=discord.Colour.red())
         embed.add_field(
             name="Author",
             value=f"{cached.author.mention} (`ID: {cached.author.id}`)",
@@ -3490,7 +3110,6 @@ class Logger(Cog):
             color = discord.Colour.green() if pinned else discord.Colour.red()
         embed = self._embed(title, description, color=color)
         if message_id is not None:
-            embed.add_field(name="Message", value=f"`{message_id}`", inline=False)
             self._add_item_id(embed, discord.Object(message_id))
         else:
             self._add_item_id(embed, channel)
@@ -3502,9 +3121,8 @@ class Logger(Cog):
                 value=f"{actor.mention} (`ID: {actor.id}`)",
                 inline=True,
             )
-            embed.add_field(
-                name="Reason", value=_display(reason or "Not provided"), inline=False
-            )
+            if reason:
+                embed.add_field(name="Reason", value=_display(reason), inline=False)
         await self._emit_logger(channel.guild, "message", embed)
 
     @commands.Cog.listener("on_raw_bulk_message_delete")
@@ -3824,10 +3442,9 @@ class Logger(Cog):
                 value=f"{moderator.name}\n{moderator.mention}",
                 inline=True,
             )
-        embed.add_field(name="Source", value="Fishie moderation command", inline=True)
-        embed.add_field(
-            name="Reason", value=_display(reason or "Not provided"), inline=False
-        )
+        embed.add_field(name="Source", value="Fishie", inline=True)
+        if reason:
+            embed.add_field(name="Reason", value=_display(reason), inline=False)
         self._add_item_id(embed, target or guild)
         await self._emit_logger(guild, "moderation", embed)
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Optional, cast
 
@@ -10,6 +11,7 @@ from discord.ext import commands
 
 from core import Cog
 from utils import AuthorLayoutView, LayoutPager
+from utils.views import ChannelPages
 
 if TYPE_CHECKING:
     from core import Fishie
@@ -31,9 +33,9 @@ async def _authorize_server_interaction(
     """
 
     if interaction.guild_id != guild.id:
-        message = "These server settings can only be used in their original server."
+        message = "Open settings in the original server."
     elif interaction.user.id != ctx.author.id:
-        message = "Only the person who opened these server settings can use them."
+        message = "Open your own settings with `fish settings server`."
     else:
         member: discord.Member | None = (
             interaction.user if isinstance(interaction.user, discord.Member) else None
@@ -55,9 +57,7 @@ async def _authorize_server_interaction(
         )
         if allowed:
             return True
-        message = (
-            "You no longer have Manage Server permission to change these settings."
-        )
+        message = "You need Manage Server to change these settings."
 
     if interaction.response.is_done():
         await interaction.followup.send(
@@ -88,12 +88,12 @@ class Dropdown(discord.ui.ChannelSelect):
         channel: discord.TextChannel = self.values[0]  # type: ignore
 
         if self.ctx.bot.settings is None:
-            raise commands.BadArgument("Settings cog could not be found somehow.")
+            raise commands.BadArgument("Settings are unavailable right now.")
 
         await self.ctx.bot.settings.add_adl_channel(channel)
 
         if isinstance(self.view, DropdownView):
-            self.view.status.content = f"## Auto-download settings\nAuto-download channel set to {channel.mention}."
+            self.view.status.content = f"Auto-downloads enabled in {channel.mention}."
             self.disabled = True
             await interaction.response.edit_message(
                 view=self.view,
@@ -102,7 +102,7 @@ class Dropdown(discord.ui.ChannelSelect):
             return
 
         await interaction.response.send_message(
-            f"Auto-download channel set to {channel.mention}.",
+            f"Auto-downloads enabled in {channel.mention}.",
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -112,7 +112,7 @@ class DropdownView(AuthorLayoutView):
     def __init__(self, ctx: GuildContext):
         super().__init__(ctx, timeout=180)
         self.status = discord.ui.TextDisplay(
-            "## Auto-download settings\nChoose the channel for automatic downloads."
+            "Choose a channel for automatic downloads."
         )
         self.dropdown = Dropdown(ctx)
         self.add_item(
@@ -370,7 +370,7 @@ class _LegacyServerSettingsView(AuthorLayoutView):
 
 _SERVER_CHANNEL_LABELS = {
     "auto_upload": "auto-upload",
-    "hourly_posts": "hourly-posts",
+    "hourly_posts": "scheduled posts",
     "auto_download": "auto-download",
     "poketwo": "Pokétwo",
     "auto_reactions": "auto-reactions",
@@ -468,7 +468,11 @@ class _ServerChannelModal(discord.ui.Modal, title="Server channel"):
             )
             await self.picker.set_channel(channel)
         except (commands.BadArgument, discord.HTTPException) as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
+            if isinstance(exc, discord.HTTPException):
+                self.picker.ctx.bot.logger.warning("Could not set server channel", exc_info=True)
+                await interaction.response.send_message("I couldn't set that channel.", ephemeral=True)
+            else:
+                await interaction.response.send_message(str(exc), ephemeral=True)
             return
         self.picker._render()
         if self.picker.message is not None:
@@ -564,16 +568,12 @@ class _ServerChannelPicker(AuthorLayoutView):
         ]
 
         description = (
-            "Hourly posts sends approved library media to this channel. Choose the "
-            "channel first, then select the media types, repeat interval, and "
-            "blocked users."
+            "Choose where to post approved media. You can set the schedule next."
             if self.kind == "hourly_posts"
             else (
-                "Choose one or more channels for automatic reactions, or use "
-                "the server-wide option."
+                "Choose channels or enable reactions server-wide."
                 if self.kind == "auto_reactions"
-                else "Enter a channel name, ID, or mention, choose from the channel "
-                "picker, or use this command's channel."
+                else "Choose a text channel."
             )
         )
         self.add_item(
@@ -603,7 +603,7 @@ class _ServerChannelPicker(AuthorLayoutView):
     async def _set_current(self, interaction: discord.Interaction) -> None:
         if not isinstance(self.ctx.channel, discord.TextChannel):
             await interaction.response.send_message(
-                "The command must be run in a text channel to use this option.",
+                "Run this command in a text channel.",
                 ephemeral=True,
             )
             return
@@ -617,12 +617,11 @@ class _ServerChannelPicker(AuthorLayoutView):
         guild = self.parent_view.guild
         try:
             channel = await guild.create_text_channel(
-                name=_SERVER_CHANNEL_LABELS[self.kind]
+                name="hourly-posts" if self.kind == "hourly_posts" else _SERVER_CHANNEL_LABELS[self.kind]
             )
         except discord.HTTPException:
             await interaction.response.send_message(
-                "I could not create a channel. Please choose an existing channel or "
-                "grant me Manage Channels.",
+                "I couldn't create a channel. Choose one or check my Manage Channels permission.",
                 ephemeral=True,
             )
             return
@@ -633,10 +632,7 @@ class _ServerChannelPicker(AuthorLayoutView):
         )
 
     async def _back(self, interaction: discord.Interaction) -> None:
-        self.parent_view._render()
-        await interaction.response.edit_message(
-            view=self.parent_view, allowed_mentions=discord.AllowedMentions.none()
-        )
+        await self.parent_view._show(interaction)
 
     async def _quit(self, interaction: discord.Interaction) -> None:
         self.stop()
@@ -674,7 +670,7 @@ class _ServerChannelPicker(AuthorLayoutView):
         return self.parent_view
 
 
-class _ServerChannelPages(AuthorLayoutView):
+class _ServerChannelPages(AuthorLayoutView, ChannelPages):
     """Three dropdowns per page, with 75 text channels available per page."""
 
     def __init__(self, picker: _ServerChannelPicker) -> None:
@@ -684,8 +680,6 @@ class _ServerChannelPages(AuthorLayoutView):
         self.channels = sorted(
             picker.parent_view.guild.text_channels, key=lambda c: c.position
         )
-        self.page = 0
-        self.page_count = max(1, (len(self.channels) + 74) // 75)
         self._render()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -694,56 +688,14 @@ class _ServerChannelPages(AuthorLayoutView):
         )
 
     def _render(self) -> None:
-        self.clear_items()
-        page_channels = self.channels[self.page * 75 : (self.page + 1) * 75]
-        rows: list[discord.ui.Item[Any]] = []
-        for offset in range(0, len(page_channels), 25):
-            options = [
-                discord.SelectOption(
-                    label=channel.name[:100],
-                    value=str(channel.id),
-                    description=f"Position {channel.position}",
-                )
-                for channel in page_channels[offset : offset + 25]
-            ]
-            if not options:
-                continue
-            select = discord.ui.Select(
-                placeholder="Choose a text channel",
-                min_values=1,
-                max_values=(
-                    min(25, len(options)) if self.picker.kind == "auto_reactions" else 1
-                ),
-                options=options,
-            )
-            select.callback = self._select_channel  # type: ignore[assignment]
-            rows.append(discord.ui.ActionRow(select))
-        previous = discord.ui.Button(label="<", style=discord.ButtonStyle.secondary)
-        previous.callback = self._previous
-        next_button = discord.ui.Button(label=">", style=discord.ButtonStyle.secondary)
-        next_button.callback = self._next
-        current = discord.ui.Button(
-            label="Set current channel", style=discord.ButtonStyle.secondary
-        )
-        current.callback = self._set_current
-        back = discord.ui.Button(label="Back", style=discord.ButtonStyle.secondary)
-        back.callback = self._back
-        quit_button = discord.ui.Button(
-            label="Quit", style=discord.ButtonStyle.secondary
-        )
-        quit_button.callback = self._quit
-        rows.append(
-            discord.ui.ActionRow(previous, next_button, current, back, quit_button)
-        )
-        self.add_item(
-            discord.ui.Container(
-                discord.ui.TextDisplay(
-                    f"## Choose {_SERVER_CHANNEL_LABELS[self.picker.kind]} channel\n"
-                    f"Page {self.page + 1}/{self.page_count} · {len(self.channels)} channels"
-                ),
-                *rows,
-                accent_color=self.ctx.bot.embedcolor,
-            )
+        self._render_channels(
+            _SERVER_CHANNEL_LABELS[self.picker.kind],
+            select=self._select_channel,
+            current=self.picker._set_current,
+            back=self._back,
+            quit=self._quit,
+            multiple=self.picker.kind == "auto_reactions",
+            accent=self.ctx.bot.embedcolor,
         )
 
     async def _select_channel(self, interaction: discord.Interaction) -> None:
@@ -775,46 +727,7 @@ class _ServerChannelPages(AuthorLayoutView):
             return
         await self.picker.set_channel(channel)
         await interaction.response.edit_message(
-            view=(
-                _ServerMediaView(self.picker.parent_view, self.picker.kind)
-                if self.picker.kind in {"auto_upload", "hourly_posts"}
-                else (
-                    _AutoReactionChannelsView(self.picker.parent_view)
-                    if self.picker.kind == "auto_reactions"
-                    else self.picker.parent_view
-                )
-            ),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
-    async def _previous(self, interaction: discord.Interaction) -> None:
-        self.page = (self.page - 1) % self.page_count
-        self._render()
-        await interaction.response.edit_message(
-            view=self, allowed_mentions=discord.AllowedMentions.none()
-        )
-
-    async def _next(self, interaction: discord.Interaction) -> None:
-        self.page = (self.page + 1) % self.page_count
-        self._render()
-        await interaction.response.edit_message(
-            view=self, allowed_mentions=discord.AllowedMentions.none()
-        )
-
-    async def _set_current(self, interaction: discord.Interaction) -> None:
-        if not isinstance(self.ctx.channel, discord.TextChannel):
-            await interaction.response.send_message(
-                "The command must be run in a text channel to use this option.",
-                ephemeral=True,
-            )
-            return
-        await self.picker.set_channel(self.ctx.channel)
-        await interaction.response.edit_message(
-            view=(
-                _ServerMediaView(self.picker.parent_view, self.picker.kind)
-                if self.picker.kind in {"auto_upload", "hourly_posts"}
-                else self.picker.parent_view
-            ),
+            view=self.picker._after_channel_view(),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -1017,10 +930,7 @@ class _AutoReactionChannelsView(AuthorLayoutView):
         )
 
     async def _back(self, interaction: discord.Interaction) -> None:
-        self.parent_view._render()
-        await interaction.response.edit_message(
-            view=self.parent_view, allowed_mentions=discord.AllowedMentions.none()
-        )
+        await self.parent_view._show(interaction)
 
     async def _disable(self, interaction: discord.Interaction) -> None:
         await self.parent_view._clear_channel("auto_reactions")
@@ -1096,12 +1006,10 @@ class _ServerMediaView(AuthorLayoutView):
         if block_button is not None:
             actions.append(block_button)
 
+        channel = self.parent_view._channel_mention(self.parent_view.values.get(self.kind))
         content: list[discord.ui.Item[Any]] = [
-            discord.ui.TextDisplay(f"## {_SERVER_CHANNEL_LABELS[self.kind]} media"),
+            discord.ui.TextDisplay(f"## {_SERVER_CHANNEL_LABELS[self.kind].capitalize()} in {channel}"),
             *([discord.ui.TextDisplay(self.notice)] if self.notice else []),
-            discord.ui.TextDisplay(
-                "Choose which media types may be sent automatically."
-            ),
             discord.ui.ActionRow(*buttons),
         ]
         if self.kind == "hourly_posts":
@@ -1134,14 +1042,7 @@ class _ServerMediaView(AuthorLayoutView):
                 )
 
             interval_select.callback = set_interval
-            content.extend(
-                [
-                    discord.ui.TextDisplay(
-                        f"Repeat: **{_HOURLY_POST_INTERVAL_LABELS.get(interval, 'Every hour')}**"
-                    ),
-                    discord.ui.ActionRow(interval_select),
-                ]
-            )
+            content.append(discord.ui.ActionRow(interval_select))
         content.append(discord.ui.ActionRow(*actions))
         self.add_item(
             discord.ui.Container(
@@ -1151,10 +1052,7 @@ class _ServerMediaView(AuthorLayoutView):
         )
 
     async def _done(self, interaction: discord.Interaction) -> None:
-        self.parent_view._render()
-        await interaction.response.edit_message(
-            view=self.parent_view, allowed_mentions=discord.AllowedMentions.none()
-        )
+        await self.parent_view._show(interaction)
 
     async def _change_channel(self, interaction: discord.Interaction) -> None:
         await self.parent_view._open_channel_picker(interaction, self.kind)
@@ -1187,6 +1085,12 @@ class _ServerSettingsView(AuthorLayoutView):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await _authorize_server_interaction(interaction, self.ctx, self.guild)
+
+    async def _show(self, interaction: discord.Interaction) -> None:
+        self._render()
+        await interaction.response.edit_message(
+            view=self, allowed_mentions=discord.AllowedMentions.none()
+        )
 
     @classmethod
     async def create(cls, ctx: GuildContext) -> "_ServerSettingsView":
@@ -1263,10 +1167,7 @@ class _ServerSettingsView(AuthorLayoutView):
 
     @property
     def content(self) -> str:
-        return (
-            f"## Server settings · {self.guild.name}\n"
-            "Enable/Disable server settings with the buttons below."
-        )
+        return f"## Server settings · {self.guild.name}"
 
     def _render(self) -> None:
         self.clear_items()
@@ -1302,11 +1203,13 @@ class _ServerSettingsView(AuthorLayoutView):
             if kind == "auto_reactions":
                 value = bool(self.values.get("auto_reactions"))
             label = _SERVER_CHANNEL_LABELS[kind]
+            opens_editor = kind in {"auto_upload", "hourly_posts", "auto_reactions"}
+            action = "Set" if not value else "Edit" if opens_editor else "Disable"
             button = discord.ui.Button(
-                label=f"Disable {label}" if value else f"Set {label}",
+                label=f"{action} {label}",
                 style=(
                     discord.ButtonStyle.danger
-                    if value
+                    if value and not opens_editor
                     else discord.ButtonStyle.secondary
                 ),
             )
@@ -1316,7 +1219,7 @@ class _ServerSettingsView(AuthorLayoutView):
             ) -> None:
                 selected_key = _SERVER_CHANNEL_VALUE_KEYS.get(selected, selected)
                 if self.values.get(selected_key):
-                    if selected == "hourly_posts":
+                    if selected in {"auto_upload", "hourly_posts"}:
                         await self._open_media_editor(interaction, selected)
                         return
                     if selected == "auto_reactions":
@@ -1359,7 +1262,7 @@ class _ServerSettingsView(AuthorLayoutView):
         honeypots.callback = self._open_honeypots
 
         sections: list[tuple[str, list[list[discord.ui.Button]]]] = [
-            ("### Server tracking/history", [rows[0]]),
+            ("### Tracking and privacy", [rows[0]]),
             (
                 "### Server uploads",
                 [[channel_button("auto_upload"), channel_button("hourly_posts")]],
@@ -1475,59 +1378,40 @@ class _ServerSettingsView(AuthorLayoutView):
             view=panel, ephemeral=True, wait=True, allowed_mentions=discord.AllowedMentions.none()
         )
 
-    async def _open_channel_picker(
-        self, interaction: discord.Interaction, kind: str
+    async def _open_channel_view(
+        self, interaction: discord.Interaction, create: Callable[[], AuthorLayoutView]
     ) -> None:
-        """Open a fresh ephemeral picker after acknowledging the button click.
-
-        Ephemeral component views do not notify the bot when a user dismisses
-        them. Stopping the previous view before creating the next one prevents
-        stale picker callbacks from remaining registered after dismissal.
-        Deferring first also gives Discord an acknowledgement before sending
-        the Components V2 follow-up.
-        """
+        # Discord doesn't notify us when an ephemeral panel is dismissed.
         if self._active_channel_view is not None:
             self._active_channel_view.stop()
-
-        picker = _ServerChannelPicker(self, kind)
-        self._active_channel_view = picker
+        panel = create()
+        self._active_channel_view = panel
         await interaction.response.defer(ephemeral=True, thinking=True)
-        picker.message = await interaction.followup.send(
-            view=picker,
+        panel.message = await interaction.followup.send(
+            view=panel,
             ephemeral=True,
             wait=True,
             allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def _open_channel_picker(
+        self, interaction: discord.Interaction, kind: str
+    ) -> None:
+        await self._open_channel_view(
+            interaction, lambda: _ServerChannelPicker(self, kind)
         )
 
     async def _open_auto_reaction_editor(
         self, interaction: discord.Interaction
     ) -> None:
-        if self._active_channel_view is not None:
-            self._active_channel_view.stop()
-        editor = _AutoReactionChannelsView(self)
-        self._active_channel_view = editor
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        editor.message = await interaction.followup.send(
-            view=editor,
-            ephemeral=True,
-            wait=True,
-            allowed_mentions=discord.AllowedMentions.none(),
+        await self._open_channel_view(
+            interaction, lambda: _AutoReactionChannelsView(self)
         )
 
     async def _open_media_editor(
         self, interaction: discord.Interaction, kind: str
     ) -> None:
-        if self._active_channel_view is not None:
-            self._active_channel_view.stop()
-        media_view = _ServerMediaView(self, kind)
-        self._active_channel_view = media_view
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        media_view.message = await interaction.followup.send(
-            view=media_view,
-            ephemeral=True,
-            wait=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._open_channel_view(interaction, lambda: _ServerMediaView(self, kind))
 
     async def _set_channel(self, kind: str, channel_id: int) -> None:
         guild_id = self.guild.id
@@ -1859,12 +1743,13 @@ class Server(Cog):
     async def auto_download(
         self, ctx: GuildContext, *, channel: Optional[discord.TextChannel] = None
     ):
-        """Add a channel to auto-download videos from"""
+        """Choose a channel for automatic video downloads."""
         sql = """SELECT auto_download FROM guild_settings WHERE guild_id = $1"""
         channel_id: int = await self.bot.pool.fetchval(sql, ctx.guild.id)
         if channel_id:
             raise commands.BadArgument(
-                f"An auto-download channel is already set in this server, if you would like to change or remove it please run the command `{ctx.get_prefix}auto-download remove`"
+                f"Auto-downloads are already on in <#{channel_id}>. "
+                f"Run `{ctx.get_prefix}auto-download remove` first."
             )
 
         if not channel:
@@ -1878,7 +1763,7 @@ class Server(Cog):
         await ctx.send(
             view=SettingsMessageView(
                 ctx,
-                f"## Auto-download settings\nSet auto-download channel to {channel.mention}.",
+                f"Auto-downloads enabled in {channel.mention}.",
             ),
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -1890,33 +1775,19 @@ class Server(Cog):
     @commands.has_guild_permissions(manage_guild=True)
     @commands.guild_only()
     async def auto_download_remove(self, ctx: GuildContext):
-        """Add a channel to auto-download videos from"""
+        """Turn off automatic video downloads."""
         sql = """SELECT auto_download FROM guild_settings WHERE guild_id = $1"""
         channel_id: int = await self.bot.pool.fetchval(sql, ctx.guild.id)
 
         if not channel_id:
-            raise commands.BadArgument(
-                f"No auto-download channel found. You may set one with `{ctx.get_prefix}auto-download`"
-            )
+            raise commands.BadArgument("Auto-downloads are already off.")
 
         channel = self.bot.get_channel(channel_id)
         if channel is None:
             try:
                 channel = await self.bot.fetch_channel(channel_id)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                await self.bot.pool.execute(
-                    "UPDATE guild_settings SET auto_download = NULL WHERE guild_id = $1",
-                    ctx.guild.id,
-                )
-                self.bot.db_cache.remove_adl(channel_id)
-                await ctx.send(
-                    view=SettingsMessageView(
-                        ctx,
-                        "## Auto-download settings\nThe missing channel was removed from the settings.",
-                    ),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
+            except discord.HTTPException:
+                channel = None
 
         if (
             not isinstance(channel, discord.TextChannel)
@@ -1930,7 +1801,7 @@ class Server(Cog):
             await ctx.send(
                 view=SettingsMessageView(
                     ctx,
-                    "## Auto-download settings\nThe unavailable channel was removed from the settings.",
+                    "Auto-downloads disabled.",
                 ),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -1940,7 +1811,7 @@ class Server(Cog):
         await ctx.send(
             view=SettingsMessageView(
                 ctx,
-                f"## Auto-download settings\nRemoved auto-downloads from {channel.mention}.",
+                f"Auto-downloads disabled in {channel.mention}.",
             ),
             allowed_mentions=discord.AllowedMentions.none(),
         )

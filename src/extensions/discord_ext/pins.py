@@ -6,7 +6,6 @@ import discord
 from discord.ext import commands
 
 from core import Cog, is_operational_guild
-from core.handoff import is_legacy_instance
 from utils import AuthorView
 
 if TYPE_CHECKING:
@@ -18,18 +17,10 @@ async def add_pinboard_channel(ctx: GuildContext, channel: discord.TextChannel):
         INSERT INTO guild_settings (guild_id, pinboard) VALUES ($1, $2) 
         ON CONFLICT (guild_id) DO UPDATE
         SET pinboard = $2
-        WHERE guild_settings.guild_id = $1
         """
 
     await ctx.pool.execute(sql, channel.guild.id, channel.id)
     ctx.bot.db_cache.add_pinboard(ctx.guild.id, channel.id)
-
-
-async def remove_pinboard_channel(ctx: GuildContext, channel: discord.TextChannel):
-    sql = """UPDATE guild_settings SET pinboard = NULL WHERE guild_id = $1"""
-
-    await ctx.pool.execute(sql, channel.guild.id)
-    ctx.bot.db_cache.remove_pinboard(ctx.guild.id, channel.id)
 
 
 class Dropdown(discord.ui.ChannelSelect):
@@ -101,26 +92,19 @@ class DeletePinBoardView(AuthorView):
             "SELECT pinboard FROM guild_settings WHERE guild_id = $1",
             self.ctx.guild.id,
         )
-        item = int(stored_channel_id or 0)
-        channel: discord.TextChannel | None = self.ctx.bot.get_channel(item)  # type: ignore
-
-        if channel is None:
-            await self.ctx.pool.execute(
-                "UPDATE guild_settings SET pinboard = NULL WHERE guild_id = $1",
-                self.ctx.guild.id,
-            )
-            self.ctx.bot.db_cache.remove_pinboard(self.ctx.guild.id, item)
-            await interaction.response.edit_message(
-                content="The missing Pinboard channel was removed from the settings.",
-                view=None,
-                embeds=[],
-            )
-            return
-
-        await remove_pinboard_channel(self.ctx, channel)
-
+        channel_id = int(stored_channel_id or 0)
+        channel = self.ctx.guild.get_channel(channel_id)
+        await self.ctx.pool.execute(
+            "UPDATE guild_settings SET pinboard = NULL WHERE guild_id = $1",
+            self.ctx.guild.id,
+        )
+        self.ctx.bot.db_cache.remove_pinboard(self.ctx.guild.id, channel_id)
         await interaction.response.edit_message(
-            content=f"Unlinked Pinboard from: {channel.mention}. New pins will no longer be added.",
+            content=(
+                "The missing Pinboard channel was removed from the settings."
+                if channel is None
+                else f"Unlinked Pinboard from: {channel.mention}. New pins will no longer be added."
+            ),
             view=None,
             embeds=[],
         )
@@ -130,7 +114,7 @@ class Pinboard(Cog):
 
     @commands.Cog.listener("on_message_edit")
     async def on_pin(self, old_message: discord.Message, message: discord.Message):
-        if is_legacy_instance(self.bot):
+        if self.bot.is_legacy_bot:
             return
         guild = old_message.guild
 
